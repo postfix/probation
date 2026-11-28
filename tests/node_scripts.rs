@@ -1670,20 +1670,86 @@ fn the_kind_lane_pull_secret_through_the_service_checks_the_registry_the_policy_
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     };
     let work = root.join("lane");
+    let front_file = root.join("front.jsonl");
     std::fs::create_dir_all(work.join("logs")).unwrap();
     std::fs::write(work.join("tls.crt"), "cert").unwrap();
-    let registry_log = |extra: &str| {
+    // The registry's log in registry 2.8.3's own shapes (hosted run 46138963893, private-registry.log): `auth.user.name` appears only on a request
+    // that ends in an error (here the lane's fill through localhost, from the host's 172.18.0.1); an authorized request that succeeds names no user.
+    // Behind the front (registry-proxy.mjs) a client's address is the X-Forwarded-For the front sets: a bare address, no port, unquoted.
+    let fill = "echo 'level=error msg=\"response completed with error\" auth.user.name=puller err.code=\"blob unknown\" http.request.host=\"localhost:5000\" http.request.method=HEAD http.request.remoteaddr=\"172.18.0.1:58688\" http.request.useragent=\"skopeo/1.13.3\" http.response.status=404'";
+    let service_pull = "echo 'level=info msg=\"authorized request\" http.request.host=\"private.kind.test:5000\" http.request.method=HEAD http.request.remoteaddr=172.18.0.3 http.request.uri=\"/v2/private/app/manifests/1\" http.request.useragent=\"probation/0.2.2\" vars.name=\"private/app\"'";
+    // The requests the service forwards WITHOUT a credential, which the registry refuses as "invalid authorization credential" (the shape of a
+    // request with no Authorization, or a Bearer one): the route probe, the client's first try before its challenge, the pods with no matching secret.
+    let no_credential = "echo 'level=warning msg=\"error authorizing context: basic authentication challenge for realm \"probation-lane\": invalid authorization credential\" http.request.host=\"private.kind.test:5000\" http.request.method=HEAD http.request.remoteaddr=172.18.0.3 http.request.uri=\"/v2/private/app/manifests/1\" http.request.useragent=\"probation/0.2.2\"'";
+    let registry_log = |extra: &str| format!("{fill}\n{no_credential}\n{service_pull}\n{extra}");
+    // A refused Basic credential in 2.8.3's shape: the registry names whatever user was presented and says "authentication failure".
+    let refused_basic = |user: &str| {
         format!(
-            "echo 'msg=\"authorized request\" http.request.remoteaddr=\"172.18.0.3:40001\" auth.user.name=puller'\n{extra}"
+            "echo 'level=error msg=\"error authenticating user \"{user}\": authentication failure\" http.request.host=\"private.kind.test:5000\" http.request.method=HEAD http.request.remoteaddr=172.18.0.3 http.request.uri=\"/v2/private/app/manifests/1\" http.request.useragent=\"probation/0.2.2\"'"
         )
     };
-    // docker: addresses, the registry's log, the node-side curl (the registry route answers 401), htpasswd.
-    let docker = |log_extra: &str| {
+    // The front's record (registry-proxy.mjs), one JSON object per request: the service's first try with no credential, refused, and its request
+    // with the pull secret's credential (user puller; the password is the lane's random one, PWSHA is replaced by its digest), authorized (200).
+    let front_line = |source: &str,
+                      scheme: &str,
+                      credential: &str,
+                      user: &str,
+                      password: &str,
+                      status: u16| {
         format!(
-            "case \"$*\" in\n *\"inspect -f\"*) echo 172.18.0.9; exit 0 ;;\n *logs*) {} exit 0 ;;\n *htpasswd*) echo 'puller:hash'; exit 0 ;;\n *curl*) printf 401; exit 0 ;;\nesac\nexit 0",
-            registry_log(log_extra).replace('\n', "; ")
+            "{{\"method\":\"HEAD\",\"path\":\"/v2/private/app/manifests/1\",\"source\":\"{source}\",\"user_agent\":\"probation/0.2.2\",\"scheme\":\"{scheme}\",\"credential_sha256\":{credential},\"basic_user_sha256\":{user},\"basic_password_sha256\":{password},\"header_sha256\":{{\"host\":\"f0e653f1de85c0e74e5f492ba7b855c74fe7aac6662ad8b22b2d7ab86a9c60d0\"}},\"status\":{status}}}"
         )
     };
+    let puller = "\"7d50272344170d8661cc5d2fbc67e4950fd1ee7f04143774597b93c14903e6bc\"";
+    let key = "\"eb2624f41dd30dec33e92703942522af58b7332b934d3a4335f9751d4068c1b2\""; // sha256("prb_THEKEY")
+    let service_front = format!(
+        "{}\n{}",
+        front_line("172.18.0.3", "none", "null", "null", "null", 401),
+        front_line(
+            "172.18.0.3",
+            "Basic",
+            "\"c0ffee\"",
+            puller,
+            "\"PWSHA\"",
+            200
+        )
+    );
+    // docker: addresses, the registry's and the front's logs, the node-side curls (the registry route answers 401; worker 2's own request to the
+    // registry, the control, shows up in the registry's log and in the front's record as `w2_registry` and `w2_front` say), htpasswd (whose
+    // password, the lane's random one, the stub keeps for the front's record).
+    let docker_full = |log: &str,
+                       front: &str,
+                       htpasswd: &str,
+                       w2_registry: bool,
+                       w2_front: bool| {
+        let w2_line = |seen: bool, line: &str| {
+            if seen {
+                format!("[ -e \"$REG_MARK\" ] && echo '{line}';")
+            } else {
+                String::new()
+            }
+        };
+        let w2_log = w2_line(
+            w2_registry,
+            "level=warning msg=\"error authorizing context\" http.request.remoteaddr=172.18.0.4 http.request.useragent=\"curl/8.14.1\"",
+        );
+        let w2_record = w2_line(
+            w2_front,
+            "{\"method\":\"GET\",\"path\":\"/v2/\",\"source\":\"172.18.0.4\",\"user_agent\":\"curl/8.14.1\",\"scheme\":\"none\",\"status\":401}",
+        );
+        std::fs::write(&front_file, front).unwrap();
+        format!(
+            "case \"$*\" in\n *\"inspect -f\"*) echo 172.18.0.9; exit 0 ;;\n *logs*front*) sed \"s/PWSHA/$(sha256sum < \"$PW_FILE\" | cut -c1-64)/\" \"$FRONT_FILE\"\n  {w2_record} exit 0 ;;\n *logs*) {}\n  {w2_log} exit 0 ;;\n *\"--entrypoint htpasswd\"*) for a in \"$@\"; do pw=$a; done; printf %s \"$pw\" > \"$PW_FILE\"; {htpasswd}; exit 0 ;;\n *curl*https://private.kind.test:5000/v2/*) touch \"$REG_MARK\"; printf 401; exit 0 ;;\n *curl*) printf 401; exit 0 ;;\nesac\nexit 0",
+            log.replace('\n', "; ")
+        )
+    };
+    let docker_with = |log: &str, htpasswd: &str, w2_reaches: bool| {
+        docker_full(log, &service_front, htpasswd, w2_reaches, w2_reaches)
+    };
+    let docker =
+        |log_extra: &str| docker_with(&registry_log(log_extra), "echo 'puller:hash'", true);
+    let docker_front =
+        |front: &str| docker_full(&registry_log(""), front, "echo 'puller:hash'", true, true);
     let kubectl = |refused: bool| {
         let event = if refused {
             "echo 'Failed: Failed to pull image \"x\": 401 Unauthorized'"
@@ -1709,6 +1775,7 @@ fn the_kind_lane_pull_secret_through_the_service_checks_the_registry_the_policy_
     let run = |docker_body: &str, kubectl_body: &str| {
         stub("docker", docker_body);
         stub("kubectl", kubectl_body);
+        std::fs::remove_file(root.join("w2-asked-the-registry")).ok();
         // the lane edits its copy of the manifests once: every run starts from a fresh one
         std::fs::remove_dir_all(work.join("k")).ok();
         assert!(
@@ -1735,6 +1802,9 @@ fn the_kind_lane_pull_secret_through_the_service_checks_the_registry_the_policy_
             .arg(script)
             .env("PATH", path)
             .env("CA", &ca)
+            .env("REG_MARK", root.join("w2-asked-the-registry"))
+            .env("FRONT_FILE", &front_file)
+            .env("PW_FILE", root.join("pull-password"))
             .env("POLL_SECONDS", "0.02")
             .output()
             .unwrap()
@@ -1747,8 +1817,8 @@ fn the_kind_lane_pull_secret_through_the_service_checks_the_registry_the_policy_
         text(&ok)
     );
     assert!(
-        out.contains("ran=11"),
-        "the eleven assertions of the check ran: {out}"
+        out.contains("ran=13"),
+        "the thirteen assertions of the check ran: {out}"
     );
     // The manifest copy now points the service at the policy server, trusts its CA and may reach it and the registry.
     let read = |name: &str| std::fs::read_to_string(work.join("k").join(name)).unwrap();
@@ -1823,17 +1893,202 @@ fn the_kind_lane_pull_secret_through_the_service_checks_the_registry_the_policy_
         &kubectl(true),
         "through the service: the registry saw only the user puller",
     );
+    // Only puller, never the service key: a credential the service presented that htpasswd refuses is named by the registry (any user) and is an
+    // "authentication failure"; the key as the user, or as the password of puller, each fails the check. (No credential at all is the ok run's.)
+    broken(
+        "the service presented the service key as the user of a Basic credential",
+        &docker(&refused_basic("prb_THEKEY")),
+        &kubectl(true),
+        "through the service: the registry saw only the user puller",
+    );
+    broken(
+        "the service presented the service key as puller's password",
+        &docker(&refused_basic("puller")),
+        &kubectl(true),
+        "through the service: the registry saw only the user puller",
+    );
+    // Worker 2 never asked the registry, and it could have: its own request is seen (the control), so the check above can see worker 2.
+    broken(
+        "worker 2 cannot reach the registry, so not seeing it proves nothing",
+        &docker_with(&registry_log(""), "echo 'puller:hash'", false),
+        &kubectl(true),
+        "through the service, control: worker 2's own request to the registry IS seen",
+    );
     broken(
         "the registry sees worker 2 itself",
         &docker("echo 'remoteaddr=\"172.18.0.4:5\"'"),
         &kubectl(true),
         "through the service: the registry never saw worker 2",
     );
+    // The pull secret's credential from worker 1: the registry authorized the service's request from worker 1, and puller is the one user it accepts.
+    broken(
+        "the service's authorized request comes from another address than worker 1",
+        &docker_with(
+            &format!(
+                "{fill}\n{}",
+                service_pull.replace("remoteaddr=172.18.0.3", "remoteaddr=172.18.0.1")
+            ),
+            "echo 'puller:hash'",
+            true,
+        ),
+        &kubectl(true),
+        "through the service: the registry authorized the credential of the pull secret",
+    );
+    broken(
+        "worker 1's request is authorized but is not the service's",
+        &docker_with(
+            &format!(
+                "{fill}\n{}",
+                service_pull.replace("probation/0.2.2", "containerd/2.1.4")
+            ),
+            "echo 'puller:hash'",
+            true,
+        ),
+        &kubectl(true),
+        "through the service: the registry authorized the credential of the pull secret",
+    );
+    broken(
+        "the registry accepts a second user, so an authorized request need not be puller's",
+        &docker_with(
+            &registry_log(""),
+            "echo 'puller:hash'; echo 'other:hash'",
+            true,
+        ),
+        &kubectl(true),
+        "through the service: the registry authorized the credential of the pull secret",
+    );
     broken(
         "a pod without a secret is not refused",
         &docker(""),
         &kubectl(false),
         "through the service: the same image with NO pull secret is refused",
+    );
+    // The front's record: the service key in ANY scheme fails "never reached". As Bearer the registry logs it exactly like no credential ("invalid
+    // authorization credential"), so only the front can see it.
+    let key_never = "through the service: the service key itself never reached the registry";
+    let with_front = |line: String| format!("{service_front}\n{line}");
+    broken(
+        "the service sent its key as Bearer",
+        &docker_front(&with_front(front_line(
+            "172.18.0.3",
+            "Bearer",
+            key,
+            "null",
+            "null",
+            401,
+        ))),
+        &kubectl(true),
+        key_never,
+    );
+    broken(
+        "the service sent its key as puller's Basic password",
+        &docker_front(&with_front(front_line(
+            "172.18.0.3",
+            "Basic",
+            "\"0b\"",
+            puller,
+            key,
+            401,
+        ))),
+        &kubectl(true),
+        key_never,
+    );
+    broken(
+        "the service sent its key as a Basic user",
+        &docker_front(&with_front(front_line(
+            "172.18.0.3",
+            "Basic",
+            "\"0c\"",
+            key,
+            "\"0d\"",
+            401,
+        ))),
+        &kubectl(true),
+        key_never,
+    );
+    broken(
+        "the service sent its key in another header",
+        &docker_front(&with_front(
+            front_line("172.18.0.3", "none", "null", "null", "null", 401).replace(
+                "\"header_sha256\":{",
+                &format!("\"header_sha256\":{{\"x-api-key\":{key},"),
+            ),
+        )),
+        &kubectl(true),
+        key_never,
+    );
+    // An empty record proves nothing: no request went through the front.
+    broken(
+        "the front recorded nothing",
+        &docker_full(&registry_log(""), "", "echo 'puller:hash'", true, true),
+        &kubectl(true),
+        key_never,
+    );
+    // The front saw the pull secret's credential from worker 1, and the registry authorized it.
+    let credential = "through the service: the registry's front recorded the service's request from worker 1 with the pull secret's credential";
+    for (what, front) in [
+        ("the front recorded nothing", String::new()),
+        (
+            "the credential came from another address than worker 1",
+            service_front.replace("172.18.0.3", "172.18.0.1"),
+        ),
+        (
+            "the registry refused the credential",
+            service_front.replace(",\"status\":200", ",\"status\":401"),
+        ),
+        (
+            "the password is not the pull secret's",
+            service_front.replace("PWSHA", "0e"),
+        ),
+        (
+            "the user is not puller",
+            service_front.replace(puller, "\"0f\""),
+        ),
+        (
+            "the request is not the service's",
+            service_front.replace("probation/0.2.2", "containerd/2.1.4"),
+        ),
+    ] {
+        broken(
+            what,
+            &docker_full(&registry_log(""), &front, "echo 'puller:hash'", true, true),
+            &kubectl(true),
+            credential,
+        );
+    }
+    // Worker 2 at the front alone (the registry's own log would not show it) fails "never saw worker 2"; the control wants worker 2 in both.
+    broken(
+        "the front recorded worker 2 itself",
+        &docker_front(&with_front(
+            front_line("172.18.0.4", "none", "null", "null", "null", 401)
+                .replace("probation/0.2.2", "containerd/2.1.4"),
+        )),
+        &kubectl(true),
+        "through the service: the registry never saw worker 2",
+    );
+    broken(
+        "worker 2's control request reached the registry's log but not the front",
+        &docker_full(
+            &registry_log(""),
+            &service_front,
+            "echo 'puller:hash'",
+            true,
+            false,
+        ),
+        &kubectl(true),
+        "through the service, control: worker 2's own request to the registry IS seen",
+    );
+    broken(
+        "worker 2's control request reached the front but not the registry's log",
+        &docker_full(
+            &registry_log(""),
+            &service_front,
+            "echo 'puller:hash'",
+            false,
+            true,
+        ),
+        &kubectl(true),
+        "through the service, control: worker 2's own request to the registry IS seen",
     );
 }
 

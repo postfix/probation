@@ -715,4 +715,89 @@ mod tests {
             "committed revocation is a distinct verified status, never a grant"
         );
     }
+
+    /// A self-signed certificate's DER: enough for the decoders and the request builder.
+    fn self_signed_der() -> Vec<u8> {
+        let temp = tempfile::tempdir().expect("fixture directory");
+        let dir = temp.path();
+        openssl(
+            dir,
+            &[
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-subj",
+                "/CN=decode-only",
+                "-days",
+                "2",
+                "-keyout",
+                "k.pem",
+                "-out",
+                "c.pem",
+            ],
+        );
+        openssl(
+            dir,
+            &["x509", "-in", "c.pem", "-outform", "DER", "-out", "c.der"],
+        );
+        fs::read(dir.join("c.der")).unwrap()
+    }
+
+    #[test]
+    fn a_certificate_must_decode_and_use_every_byte_it_is_given() {
+        let der = self_signed_der();
+        assert!(Cert::decode(&der).is_ok());
+        assert!(matches!(Cert::decode(&[]), Err(EnterpriseRefusal::Invalid)));
+        let mut trailing = der.clone();
+        trailing.push(0);
+        assert!(matches!(
+            Cert::decode(&trailing),
+            Err(EnterpriseRefusal::Invalid)
+        ));
+        assert!(matches!(
+            ocsp_request(&[1, 2, 3], &der),
+            Err(EnterpriseRefusal::Invalid)
+        ));
+        assert!(matches!(
+            ocsp_request(&der, &[1, 2, 3]),
+            Err(EnterpriseRefusal::Invalid)
+        ));
+        assert!(
+            ocsp_request(&der, &der).is_ok(),
+            "two decodable certificates are enough to build a request"
+        );
+    }
+
+    #[test]
+    fn a_response_that_is_not_a_complete_basic_answer_is_invalid() {
+        let der = self_signed_der();
+        let request = ocsp_request(&der, &der).unwrap();
+        let verify = |request: &[u8], response: &[u8]| {
+            verify_ocsp_response(request, response, &der, &der, &der)
+        };
+        let invalid = |result: Result<VerifiedIssuerStatus, EnterpriseRefusal>| {
+            matches!(result, Err(EnterpriseRefusal::Invalid))
+        };
+        // An empty and an oversized answer.
+        assert!(invalid(verify(&request, &[])));
+        assert!(invalid(verify(&request, &vec![0u8; MAX_OCSP_BYTES + 1])));
+        // A request that does not decode, or leaves bytes over.
+        assert!(invalid(verify(&[1, 2, 3], &[0x30, 0x03, 0x0a, 0x01, 0x00])));
+        let mut padded = request.clone();
+        padded.push(0);
+        assert!(invalid(verify(&padded, &[0x30, 0x03, 0x0a, 0x01, 0x00])));
+        // Garbage, then `tryLater` (status 3), then `successful` carrying no basic response.
+        assert!(invalid(verify(&request, b"not an ocsp response")));
+        assert!(invalid(verify(&request, &[0x30, 0x03, 0x0a, 0x01, 0x03])));
+        assert!(invalid(verify(&request, &[0x30, 0x03, 0x0a, 0x01, 0x00])));
+        // Trailing bytes after a well-formed answer.
+        assert!(invalid(verify(
+            &request,
+            &[0x30, 0x03, 0x0a, 0x01, 0x03, 0x00]
+        )));
+    }
 }

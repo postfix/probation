@@ -8,7 +8,10 @@ BUSYBOX=docker.io/library/busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb
 REGISTRY_IMAGE=docker.io/library/registry:2.8.3@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
 PRELOAD_IMAGE=docker.io/library/registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
 HTPASSWD_IMAGE=docker.io/library/httpd:2.4.66-alpine@sha256:968c8b4098fcecb473762b45f6c541a3b2b2cfab2caccb1edbd2cece071ef160
+# The registry's front (registry-proxy.mjs) runs in the node image the e2e harness's bridge already uses (tests/e2e/compose/compose.yml), pinned here.
+FRONT_IMAGE=docker.io/library/node:24.22.1-bookworm-slim@sha256:be8204d4bd327363357f532187b752ff62759c31bedf98e9e18fc08c9cbd605c
 REG=$CLUSTER-private-registry
+REG_FRONT=$CLUSTER-private-registry-front
 PRIVATE=private.kind.test:5000
 PRIV_IMAGE=$PRIVATE/private/app:1
 registry_up() { [ "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:5000/v2/)" = 401 ]; }
@@ -31,6 +34,17 @@ private_registry_up() {
   wait_until 60 registry_up || fail "the private registry did not come up (it must answer 401 without a credential)"
   skopeo copy --override-os linux --override-arch amd64 --dest-creds "puller:$PULL_PW" --dest-cert-dir "$WORK_DIR/registry/ca" "docker://$BUSYBOX" docker://localhost:5000/private/app:1
   REGIP=$(node_ip "$REG")
+}
+front_up() { [ "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:5001/v2/)" = 401 ]; }
+# The header-recording front of the private registry (registry-proxy.mjs, LANE=cluster's pull through the service): it terminates TLS with the
+# registry's own leaf (reg.crt, under the lane CA, so every client's trust stays as it is), forwards each request to the registry and records it
+# (method, path, the client's address, user agent, the Authorization scheme and SHA-256 digests of the credential and of every header, never a raw
+# header) in its log. It hands the client's address to the registry as X-Forwarded-For, which registry 2.8 logs as http.request.remoteaddr (bare
+# address, no port). Sets REGIP to the FRONT's address: what private.kind.test names from here on. finish removes it.
+registry_front_up() {
+  docker run -d --name "$REG_FRONT" --network kind -p 127.0.0.1:5001:5000 -v "$WORK_DIR/registry:/auth:ro" -v "$ROOT/tests/e2e/cluster/registry-proxy.mjs:/registry-proxy.mjs:ro" "$FRONT_IMAGE" node /registry-proxy.mjs --listen 0.0.0.0:5000 --upstream "$REGIP:5000" --name private.kind.test --cert /auth/reg.crt --key /auth/reg.key --ca /auth/ca/ca.crt >/dev/null
+  wait_until 60 front_up || fail "the private registry's front did not come up (it must pass the registry's 401 through)"
+  REGIP=$(node_ip "$REG_FRONT")
 }
 
 # A pod of the default namespace, for the kubelet's own pulls: on the node LANE_POD_NODE when set, else wherever the scheduler puts it.
@@ -57,11 +71,65 @@ POD
 # The policy server's own helpers: the JSON `policy-server.mjs up` wrote, the users and the peers the registry's log shows.
 policy_value() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$POLICY" "$1"; }
 registry_log() { docker logs "$REG" 2>&1; }
-registry_users() { registry_log | grep -o 'auth\.user\.name="\?[A-Za-z0-9_]*' | sed 's/.*=//; s/"//' | sort -u; }
+# The users the registry NAMES (registry 2.8.3): `auth.user.name` on a request that ends in an error, and `error authenticating user "NAME":
+# authentication failure` on a Basic credential htpasswd refuses (NAME is whatever user was presented). A request with no credential, or a Bearer
+# one, is "invalid authorization credential" and names nobody.
+registry_users() {
+  local log
+  log=$(registry_log)
+  { grep -o 'auth\.user\.name="\?[A-Za-z0-9_.@-]*' <<<"$log" | sed 's/.*=//; s/"//' || true
+    grep -o 'error authenticating user "[^"]*"' <<<"$log" | sed 's/^error authenticating user "//; s/"$//' || true; } | sort -u
+}
 registry_users_are() { [ "$(registry_users)" = "$1" ]; }
-registry_saw_user_from() { registry_log | grep "auth\.user\.name=\"\?$1" | grep -q "remoteaddr=\"\?$2:"; } # registry_saw_user_from USER ADDRESS
-registry_saw_address() { registry_log | grep -q "remoteaddr=\"\?$1:"; }
+# A credential the SERVICE (user agent probation/) presented and htpasswd refused. htpasswd holds only puller, so the service key, presented as
+# the user or as puller's password, would be refused here.
+service_credential_refused() {
+  local log
+  log=$(registry_log | grep -F 'useragent="probation/' || true)
+  grep -qE 'error authenticating user|authentication failure' <<<"$log"
+}
+registry_saw_only_user() { registry_users_are "$1" && ! service_credential_refused; } # registry_saw_only_user USER
+# registry 2.8 names the user (auth.user.name) only on a request that ends in an error: an authorized request that succeeds names none (hosted run
+# 46138963893). So the credential is shown by what the registry ACCEPTS: htpasswd holds exactly USER, and the registry authorized a request of the
+# service (user agent probation/) from ADDRESS. No other credential can be authorized.
+htpasswd_users_are() { [ "$(cut -d: -f1 "$WORK_DIR/registry/htpasswd")" = "$1" ]; }
+registry_authorized_user_from() { # registry_authorized_user_from USER ADDRESS
+  local log
+  htpasswd_users_are "$1" || return 1
+  log=$(registry_log | grep -F 'msg="authorized request"' | grep -E "$(remoteaddr_of "$2")" || true)  # captured: `| grep -q` under pipefail can fail on SIGPIPE
+  grep -qF 'useragent="probation/' <<<"$log"
+}
+# ... and the address of a client in the registry's log: "IP:port" for a direct client, a bare IP (X-Forwarded-For) behind the front.
+remoteaddr_of() { printf 'remoteaddr="?%s([:" ]|$)' "${1//./\\.}"; }
+registry_log_saw_address() { local log; log=$(registry_log); grep -qE "$(remoteaddr_of "$1")" <<<"$log"; } # captured: no SIGPIPE under pipefail
 registry_never_saw() { ! registry_log | grep -qF -- "$1"; }
+# The front's record (registry-proxy.mjs): one JSON object per request.
+front_record() { docker logs "$REG_FRONT" 2>/dev/null | grep '^{' || true; }
+sha256_of() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+front_saw_address() { local record; record=$(front_record); grep -qF "\"source\":\"$1\"" <<<"$record"; }
+# A client's address is seen if the front recorded it or the registry logged it; the control wants both.
+registry_saw_address() { front_saw_address "$1" || registry_log_saw_address "$1"; }
+front_and_registry_saw_address() { front_saw_address "$1" && registry_log_saw_address "$1"; }
+# The front recorded a request of the service (user agent probation/) from ADDRESS with the Basic credential USER:PASSWORD (by digest), and the
+# registry answered it 200: it authorized exactly that credential, from that client.
+front_saw_credential_from() { # front_saw_credential_from USER PASSWORD ADDRESS
+  front_record | python3 -c '
+import json, sys
+user, password, source = sys.argv[1:]
+for line in sys.stdin:
+    r = json.loads(line)
+    if (r.get("source") == source and r.get("user_agent", "").startswith("probation/") and r.get("scheme", "").lower() == "basic"
+            and r.get("basic_user_sha256") == user and r.get("basic_password_sha256") == password and r.get("status") == 200):
+        sys.exit(0)
+sys.exit(1)' "$(sha256_of "$1")" "$(sha256_of "$2")" "$3"
+}
+# KEY never reached the registry: the front recorded requests of the service (user agent probation/; else none went through it), and none of its
+# records carries KEY, raw or as the digest of a credential (Bearer, Basic user or password) or of any header; nor is it raw in the registry's log.
+service_key_never_reached() { # service_key_never_reached KEY
+  local record
+  record=$(front_record)
+  grep -qF '"user_agent":"probation/' <<<"$record" && ! grep -qF -e "$1" -e "$(sha256_of "$1")" <<<"$record" && registry_never_saw "$1"
+}
 # The service answers on the registry's route (401 or 200 once the policy has synced; before that the route is unknown).
 registry_route() { # registry_route NODE ENDPOINT_ADDRESS REGISTRY_ID
   local code
@@ -71,7 +139,8 @@ registry_route() { # registry_route NODE ENDPOINT_ADDRESS REGISTRY_ID
 
 # The cluster lane's pull-secret check THROUGH the service. Needs: WORK_DIR ROOT W1 W2 IP1 IP2 ENDPOINT_NAME NODEPORT and a running service
 # (`$WORK_DIR/k` is the manifest copy the lane applied). It
-#   * starts the private registry on the kind network and the harness's policy server (policy-server.mjs: the e2e compose stack, an organisation with a
+#   * starts the private registry on the kind network with its header-recording front (every request to private.kind.test goes through the front),
+#     and the harness's policy server (policy-server.mjs: the e2e compose stack, an organisation with a
 #     registry whose target is the private registry, an operator-approved private address, a service key), connected to the kind network;
 #   * points the service at that policy server (config, key, CA bundle, host aliases, egress), which rolls the Deployment;
 #   * installs the node scripts on worker 2 (the approved node) mapping the registry to the policy server's registry, so its kubelet pulls THROUGH the
@@ -80,6 +149,7 @@ pull_through_service() {
   POLICY=$WORK_DIR/policy.json
   POLICY_STACK=$WORK_DIR/policy-stack
   private_registry_up
+  registry_front_up
   node "$ROOT/tests/e2e/cluster/policy-server.mjs" up --work "$POLICY_STACK" --registry-host "$PRIVATE" --registry-cidr "$REGIP/32" --out "$POLICY"
   local registry_id service_key gateway gwip
   registry_id=$(policy_value registryId); service_key=$(policy_value serviceKey); gateway=$(policy_value gateway)
@@ -116,6 +186,8 @@ PY
   kubectl -n probation rollout status deployment/probation --timeout=300s
   # Worker 2 is the approved node: its runtime goes to the endpoint on worker 1 (the endpoint has no pod on worker 2, so the name is pinned to worker 1).
   docker exec "$W2" sh -c "echo '$IP1 $ENDPOINT_NAME' >> /etc/hosts"
+  # ... and the registry's name resolves on worker 2 too: a pull that went around the endpoint would reach the registry and show (the control below).
+  docker exec "$W2" sh -c "echo '$REGIP private.kind.test' >> /etc/hosts"
   docker cp "$ROOT/deploy/kubernetes/node" "$W2:/opt/probation-node"
   docker cp "$WORK_DIR/tls.crt" "$W2:/opt/probation-ca.pem"
   expect "through the service: install-node.sh on worker 2 maps $PRIVATE to the policy server's registry $registry_id" docker exec "$W2" sh /opt/probation-node/install-node.sh --endpoint "https://$ENDPOINT_NAME:$NODEPORT" --ca /opt/probation-ca.pem --registry "$PRIVATE=$registry_id"
@@ -132,10 +204,15 @@ PY
   unset LANE_POD_NODE
   local auth_failed='Failed to pull image.*(401|unauthorized|authoriz|authenticat|credential)'
   expect "through the service: a pod on worker 2 whose imagePullSecrets name $PRIVATE is pulled through the endpoint and runs" wait_until 180 pod_phase_is default svc-secret-ok Running
-  expect "through the service: the registry saw the credential of the pull secret (user puller) from worker 1, where the service runs" registry_saw_user_from puller "$IP1"
-  expect "through the service: the registry never saw worker 2 (its kubelet did not go to the registry itself)" not registry_saw_address "$IP2"
-  expect "through the service: the registry saw only the user puller, never the service key's user" registry_users_are puller
-  expect "through the service: the service key itself never reached the registry" registry_never_saw "$service_key"
+  expect "through the service: the registry authorized the credential of the pull secret (puller, the one user it accepts) on a request of the service from worker 1, where the service runs" registry_authorized_user_from puller "$IP1"
+  expect "through the service: the registry's front recorded the service's request from worker 1 with the pull secret's credential (Basic, user puller and its password, by digest), which the registry authorized (200)" front_saw_credential_from puller "$PULL_PW" "$IP1"
+  expect "through the service: the registry never saw worker 2, neither at its front nor in its own log (its kubelet did not go to the registry itself)" not registry_saw_address "$IP2"
+  # The control: worker 2 resolves private.kind.test to the registry (added before the pods), so a runtime that went around the endpoint would
+  # have reached it. Its own request now must be seen, or not seeing it above proved nothing.
+  docker exec "$W2" curl -sk -o /dev/null https://private.kind.test:5000/v2/ || true
+  expect "through the service, control: worker 2's own request to the registry IS seen, at its front and in its own log (worker 2 could reach it, so the check above discriminates)" front_and_registry_saw_address "$IP2"
+  expect "through the service: the registry saw only the user puller, never the service key's user (no user it named is another, and it refused no credential the service presented)" registry_saw_only_user puller
+  expect "through the service: the service key itself never reached the registry (no request its front recorded carried it, raw or as the digest of a Bearer, a Basic user or password, or any header; nor is it raw in the registry's log)" service_key_never_reached "$service_key"
   expect "through the service: the same image with NO pull secret is refused for authorization" wait_until 180 pod_event_matches default svc-secret-none "$auth_failed"
   expect "through the service: a secret of ANOTHER server (other.kind.test:5000) is refused the same way (matching is by the image's host)" wait_until 180 pod_event_matches default svc-secret-other "$auth_failed"
   expect "through the service: the pod with no secret does not run" not pod_phase_is default svc-secret-none Running
@@ -143,5 +220,6 @@ PY
   # The service pod of this block is replaced by the later rollout and the registry is removed by finish: keep their logs now.
   kubectl -n probation logs deployment/probation --all-containers --timestamps > "$WORK_DIR/logs/through-service-probation.log" 2>&1 || true
   registry_log > "$WORK_DIR/logs/private-registry.log" || true
+  front_record > "$WORK_DIR/logs/private-registry-front.jsonl" || true
   kubectl delete pod svc-secret-ok svc-secret-none svc-secret-other --ignore-not-found --wait=false
 }

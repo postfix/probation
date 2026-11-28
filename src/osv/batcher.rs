@@ -827,4 +827,26 @@ mod tests {
         drop(tx);
         drop(server);
     }
+    /// What an operator reads in the log for each way a lookup batch can fail.
+    #[test]
+    fn every_send_failure_says_why() {
+        let decode = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        for (failure, text) in [
+            (
+                SendError::Decode(decode),
+                "the response could not be decoded: EOF while parsing",
+            ),
+            (SendError::Status(503), "the server answered 503"),
+            (SendError::Oversize, "the answer was larger than its bound"),
+            (
+                SendError::Credential,
+                "the credential cannot be sent as a header",
+            ),
+        ] {
+            assert!(
+                failure.to_string().starts_with(text),
+                "{failure:?}: {failure}"
+            );
+        }
+    }
 }

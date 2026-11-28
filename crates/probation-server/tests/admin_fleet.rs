@@ -378,7 +378,9 @@ async fn turn_totp_on(browser: &mut Browser) {
     let setup = browser.submit("/account", "/account/totp/setup", &[]).await;
     assert_eq!(setup.status, StatusCode::OK, "{}", setup.body);
     let secret = between(&setup.body, "<code id=\"totp-key\">", "</code>").to_owned();
-    let code = totp_code(&secret, now_unix() - 30);
+    // The current step: the server (one step of skew) accepts it even after its clock
+    // enters the next step. The step before is refused once that happens.
+    let code = totp_code(&secret, now_unix());
     let csrf = setup.csrf();
     let on = browser
         .post_raw("/account/totp/enable", &[("code", &code), ("csrf", &csrf)])

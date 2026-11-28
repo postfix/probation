@@ -925,4 +925,23 @@ mod tests {
             assert!(failure.to_string().contains(text), "{failure}");
         }
     }
+    /// A credential-read temporary file that refuses the body maps by why: too large is
+    /// `413`'s row, a busy total is retryable overload, anything else is local capacity.
+    #[test]
+    fn a_refused_temporary_file_maps_by_its_reason() {
+        use crate::http::credential_temp::TempError;
+        for (refusal, row) in [
+            (TempError::TooLarge, ApiError::PayloadTooLarge),
+            (TempError::Busy, ApiError::Overloaded),
+            (TempError::NoSpace, ApiError::CapacityExhausted),
+            (TempError::Io, ApiError::CapacityExhausted),
+        ] {
+            let failure = DownloadError::Temp(refusal);
+            assert_eq!(download_error(&failure, 0), row, "{failure}");
+        }
+        assert_eq!(
+            DownloadError::Temp(TempError::TooLarge).to_string(),
+            "the credential-read temporary file refused the body: TooLarge"
+        );
+    }
 }

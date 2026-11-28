@@ -1880,4 +1880,101 @@ mod tests {
             .expect("shutdown, and therefore the batcher's join, completes promptly")
             .expect("a clean shutdown");
     }
+    fn key(name: &str) -> Key {
+        (Ecosystem::Npm, name.to_owned(), "1.0.0".to_owned())
+    }
+
+    fn managed(stale: StdDuration, path: Option<PathBuf>) -> (OsvCache, Arc<UpstreamHealth>) {
+        let health = Arc::new(UpstreamHealth::default());
+        let cache = OsvCache::managed(StdDuration::from_secs(1), stale, path, Arc::clone(&health));
+        (cache, health)
+    }
+
+    /// What a `put` hook sees: a live match, a live no-match, and nothing for an
+    /// unknown key.
+    #[test]
+    fn the_put_view_reports_live_matches_and_no_matches_only() {
+        let (cache, _health) = managed(StdDuration::from_secs(10), None);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        *cache.put_hook.lock().unwrap() = Some(Box::new(move |view| {
+            let mut sink = sink.lock().unwrap();
+            for name in ["hit", "clear", "unknown"] {
+                sink.push(view.get(Ecosystem::Npm, name, "1.0.0"));
+            }
+        }));
+
+        cache.put(key("hit"), true);
+        cache.put(key("clear"), false);
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            [
+                Some(true),
+                None,
+                None, // after the first put: only "hit" is known
+                Some(true),
+                Some(false),
+                None,
+            ]
+        );
+    }
+
+    /// A match past its stale window stops refusing and is counted as expired.
+    #[test]
+    fn a_stale_match_past_its_window_is_dropped_and_counted() {
+        let (cache, health) = managed(StdDuration::from_secs(10), None);
+        cache.put(key("evil"), true);
+        assert!(cache.stale_match(&key("evil")), "inside TTL plus window");
+
+        cache.advance(StdDuration::from_secs(12));
+
+        assert!(!cache.stale_match(&key("evil")));
+        assert_eq!(health.osv_stale_matches_expired(), 1);
+        assert!(!cache.stale_match(&key("evil")), "and it is gone");
+        assert_eq!(health.osv_stale_matches_expired(), 1, "counted once");
+    }
+
+    #[test]
+    fn a_standalone_cache_has_nothing_to_persist() {
+        let cache = OsvCache::new(StdDuration::from_secs(60));
+        cache.put(key("evil"), true);
+        cache.persist();
+        assert!(cache.get(&key("evil")).is_some());
+    }
+
+    /// A matches file that cannot be written is counted, and the change stays dirty so
+    /// the next call tries again.
+    #[test]
+    fn an_unwritable_matches_file_is_counted_and_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing-dir").join("osv-matches");
+        let (cache, health) = managed(StdDuration::from_secs(10), Some(path.clone()));
+        cache.put(key("evil"), true);
+
+        cache.persist();
+        assert_eq!(health.osv_matches_file_degraded(), 1);
+        cache.persist();
+        assert_eq!(
+            health.osv_matches_file_degraded(),
+            2,
+            "retried because still dirty"
+        );
+
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        cache.persist();
+        assert_eq!(health.osv_matches_file_degraded(), 2);
+        assert!(path.exists(), "written once the folder exists");
+    }
+
+    /// A matches path that exists but cannot be read as a file is a degraded start, not a
+    /// failure: the cache comes up empty.
+    #[test]
+    fn an_unreadable_matches_file_starts_empty_and_degraded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, health) = managed(StdDuration::from_secs(10), Some(dir.path().to_path_buf()));
+        assert_eq!(health.osv_matches_file_degraded(), 1);
+        assert!(!cache.stale_match(&key("evil")));
+    }
 }

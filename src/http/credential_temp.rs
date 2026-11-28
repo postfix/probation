@@ -545,4 +545,117 @@ mod tests {
             "the fallback leaves no name behind"
         );
     }
+    #[test]
+    fn io_errors_map_to_no_space_only_when_the_disk_is_full() {
+        use super::TempError;
+        use std::io::{Error, ErrorKind};
+        assert_eq!(
+            TempError::from_io(&Error::from(ErrorKind::StorageFull)),
+            TempError::NoSpace
+        );
+        assert_eq!(
+            TempError::from_io(&Error::from_raw_os_error(28)),
+            TempError::NoSpace
+        );
+        assert_eq!(
+            TempError::from_io(&Error::from(ErrorKind::PermissionDenied)),
+            TempError::Io
+        );
+        assert_eq!(TempError::NoSpace.status(), 503);
+        assert!(!TempError::NoSpace.retry_after());
+    }
+
+    /// Two bodies that each fit the total alone but not together: the second write is
+    /// refused as busy (retryable) and gives back what it had reserved.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_past_the_shared_total_is_busy_and_releases_its_reservation() {
+        use super::{CredentialTemp, Limits, TempError};
+        let dir = tempfile::tempdir().unwrap();
+        let temp = CredentialTemp::open(
+            dir.path(),
+            Limits {
+                max_request_bytes: None,
+                max_total_bytes: Some(10),
+            },
+        )
+        .unwrap();
+        let mut first = temp.begin(None).unwrap();
+        first.write(b"12345678").unwrap();
+        let mut second = temp.begin(None).unwrap();
+
+        let refused = second.write(b"12345").unwrap_err();
+
+        assert_eq!(refused, TempError::Busy);
+        assert!(refused.retry_after());
+        assert_eq!(temp.used_bytes(), 8, "only the first body is still counted");
+        drop(first);
+        second.write(b"12345").expect("fits once the first is gone");
+        assert_eq!(temp.used_bytes(), 5);
+    }
+
+    /// A data directory this process cannot search is an I/O failure, not an unsafe parent.
+    #[cfg(unix)]
+    #[test]
+    fn an_unsearchable_data_dir_is_an_io_error() {
+        use super::{CredentialTemp, Limits, TempError};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let outcome = CredentialTemp::open(&data, Limits::default());
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Where the permission bits do not bind this user (root) the failure cannot be staged.
+        if let Err(error) = outcome {
+            assert_eq!(error, TempError::Io);
+        }
+    }
+
+    /// The start-up sweep removes a dead process's folder with everything nested inside it.
+    #[cfg(unix)]
+    #[test]
+    fn the_sweep_removes_a_dead_process_folder_with_nested_directories() {
+        use super::{CredentialTemp, Limits};
+        let dir = tempfile::tempdir().unwrap();
+        let dead = dir.path().join("credential-reads").join("999999-dead");
+        std::fs::create_dir_all(dead.join("nested/deeper")).unwrap();
+        std::fs::write(dead.join("lock"), b"").unwrap();
+        std::fs::write(dead.join("nested/deeper/body"), b"secret").unwrap();
+        std::os::unix::fs::symlink("/nonexistent-target", dead.join("nested/link")).unwrap();
+
+        let _live = CredentialTemp::open(dir.path(), Limits::default()).unwrap();
+
+        assert!(!dead.exists(), "the orphan and all it held are gone");
+    }
+    /// The sweep touches only real subdirectories whose lock it can take: a stray file, and a
+    /// folder whose lock file it cannot open, are both left exactly where they are.
+    #[cfg(unix)]
+    #[test]
+    fn the_sweep_leaves_stray_files_and_folders_with_an_unopenable_lock() {
+        use super::{CredentialTemp, Limits};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let reads = dir.path().join("credential-reads");
+        std::fs::create_dir(&reads).unwrap();
+        let stray = reads.join("not-a-folder");
+        std::fs::write(&stray, b"x").unwrap();
+        let guarded = reads.join("999998-guarded");
+        std::fs::create_dir(&guarded).unwrap();
+        let lock = guarded.join("lock");
+        std::fs::write(&lock, b"").unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::File::open(&lock).is_ok();
+
+        let _live = CredentialTemp::open(dir.path(), Limits::default()).unwrap();
+
+        assert!(stray.exists(), "a file is not a process folder");
+        if !readable {
+            assert!(
+                guarded.exists(),
+                "a lock that cannot be opened is not taken"
+            );
+        }
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 }

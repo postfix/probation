@@ -2693,4 +2693,13 @@ mod tests {
             assert!(parse_result(bad).is_none(), "{bad}");
         }
     }
+
+    /// The default tables allow judging half of the default of 32 upstream calls at once.
+    #[test]
+    fn the_default_tables_judge_with_sixteen_lanes() {
+        let shared = Shared::default();
+        assert_eq!(shared.judging_total.available_permits(), 16);
+        assert_eq!(shared.refresh.available_permits(), REFRESHES);
+        assert_eq!(Shared::new(1).judging_total.available_permits(), 1);
+    }
 }

@@ -579,7 +579,7 @@ pub async fn forward_revision_put(
 
 #[cfg(test)]
 mod tests {
-    use super::{LEASE_LIFETIME_MICROS, unambiguous_raw_path, within_prefix};
+    use super::*;
 
     #[test]
     fn unpublish_lease_lives_for_exactly_24_hours() {
@@ -604,5 +604,925 @@ mod tests {
         ] {
             assert!(!unambiguous_raw_path(candidate), "{candidate}");
         }
+    }
+
+    use crate::artifacts::reference::ArtifactReference;
+    use crate::clock::SystemClock;
+    use crate::config::Config;
+    use crate::policy::{Ecosystem, PublicationTime};
+    use crate::upstream::{
+        ArtifactBody, ArtifactRequest, MetadataRequest, MetadataResponse, OriginSet, Transport,
+    };
+    use crate::{AppDeps, Running};
+    use probation_policy::{
+        Layer, LayerKind, PlaceRef,
+        api::{KeyId, LimitSource, OrgId, RegistryDeletionScope},
+    };
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    /// Method, URL, authorization and body of one sent action.
+    type Sent = (String, String, Option<String>, Vec<u8>);
+
+    const REGISTRY: u64 = 3;
+    const MEMBER: u32 = 5;
+
+    /// Records every action it is asked to send and answers from a queue (`200 {}` when the queue is empty).
+    struct Stub {
+        replies: Mutex<VecDeque<Result<ActionResponse, UpstreamError>>>,
+        sent: Mutex<Vec<Sent>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for Stub {
+        async fn fetch_metadata(
+            &self,
+            _: MetadataRequest,
+        ) -> Result<MetadataResponse, UpstreamError> {
+            Err(UpstreamError::Status(404))
+        }
+        async fn open_artifact(&self, _: ArtifactRequest) -> Result<ArtifactBody, UpstreamError> {
+            Err(UpstreamError::Status(404))
+        }
+        async fn send_action(
+            &self,
+            mut request: ActionRequest,
+        ) -> Result<ActionResponse, UpstreamError> {
+            let mut body = Vec::new();
+            request.body.read_to_end(&mut body).await.unwrap();
+            self.sent.lock().unwrap().push((
+                request.method.to_string(),
+                request.url.to_string(),
+                request.authorization.clone(),
+                body,
+            ));
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(ActionResponse {
+                    status: 200,
+                    content_type: None,
+                    body: bytes::Bytes::from_static(b"{}"),
+                }))
+        }
+    }
+
+    struct Fixture {
+        running: Running,
+        stub: Arc<Stub>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn app(&self) -> &Arc<App> {
+            self.running.app()
+        }
+        fn reply(&self, status: u16, body: &str) {
+            self.stub
+                .replies
+                .lock()
+                .unwrap()
+                .push_back(Ok(ActionResponse {
+                    status,
+                    content_type: None,
+                    body: bytes::Bytes::from(body.to_owned()),
+                }));
+        }
+        fn fail(&self, error: UpstreamError) {
+            self.stub.replies.lock().unwrap().push_back(Err(error));
+        }
+        fn sent(&self) -> Vec<Sent> {
+            self.stub.sent.lock().unwrap().clone()
+        }
+    }
+
+    async fn fixture(tune: impl FnOnce(&mut Config)) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let mut text = std::fs::read_to_string("config.sample.toml").unwrap();
+        for (old, file) in [
+            ("data_dir = \"/var/lib/probation\"", "data"),
+            (
+                "blocklist_file = \"/etc/probation/blocklist.json\"",
+                "blocklist.json",
+            ),
+        ] {
+            assert!(text.contains(old), "config.sample.toml changed: {old}");
+            let key = old.split(' ').next().unwrap();
+            text = text.replace(
+                old,
+                &format!("{key} = '{}'", dir.path().join(file).display()),
+            );
+        }
+        let mut config = Config::from_toml_str(&text).unwrap();
+        config.listen = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        tune(&mut config);
+        let stub = Arc::new(Stub {
+            replies: Mutex::new(VecDeque::new()),
+            sent: Mutex::new(Vec::new()),
+        });
+        let origin = |host: &str| Url::parse(host).unwrap();
+        // The release constructor with the three origins the tests name configured.
+        config.npm_upstream_url = Some(origin("https://npm.example"));
+        config.pypi_upstream_url = Some(origin("https://pypi.example"));
+        config.pypi_artifacts_url = Some(origin("https://files.example"));
+        let origins = OriginSet::configured(&config);
+        let running = App::start(AppDeps {
+            config,
+            clock: Arc::new(SystemClock),
+            transport: stub.clone(),
+            origins,
+            osv_client: crate::osv::unreachable_client(),
+            osv_base_url: None,
+            osv_server_origin_override: None,
+        })
+        .await
+        .expect("the app starts");
+        Fixture {
+            running,
+            stub,
+            _dir: dir,
+        }
+    }
+
+    fn principal(member: u32, scopes: Vec<RegistryDeletionScope>) -> Principal {
+        let platform = PlaceRef {
+            kind: LayerKind::Platform,
+            id: 1,
+        };
+        let place = PlaceRef {
+            kind: LayerKind::Org,
+            id: member,
+        };
+        Principal {
+            authority: None,
+            place,
+            key_id: KeyId(0),
+            policy: Arc::new(crate::policy::CompiledPolicy::managed(
+                probation_policy::resolve(&[
+                    Layer::empty(LayerKind::Platform),
+                    Layer::empty(LayerKind::Org),
+                ]),
+            )),
+            account: place,
+            rate_limit: None,
+            rate_limit_source: LimitSource::Default,
+            org: Some(OrgId(member)),
+            chain: Arc::from([platform, place]),
+            registry_origin: Some(Url::parse("https://npm.example").unwrap()),
+            registry_archive_origin: None,
+            registry_resource_prefix: None,
+            registry_token_origin: None,
+            registry_read_authorization: None,
+            registry_trusted: false,
+            registry_private_cidrs: vec![],
+            deletion_scopes: scopes,
+        }
+    }
+
+    fn scope(origin: &str, prefix: &str, bearer: bool) -> RegistryDeletionScope {
+        RegistryDeletionScope {
+            origin: origin.into(),
+            path_prefix: prefix.into(),
+            forward_bearer: bearer,
+        }
+    }
+
+    fn entry(package: &str, version: &str, url: &str) -> VersionEntry {
+        let filename = format!("{package}-{version}.tgz");
+        let reference = ArtifactReference {
+            ecosystem: Ecosystem::Npm,
+            name: package.into(),
+            version: version.into(),
+            filename,
+            upstream_url: Url::parse(url).unwrap(),
+            expected: vec![],
+        };
+        VersionEntry {
+            id: ReferenceId::compute_in_registry(REGISTRY, &reference),
+            record: serde_json::json!({"dist": {"tarball": url}}),
+            publication: PublicationTime::Unknown,
+            reference,
+        }
+    }
+
+    fn canonical(package: &str, version: &str) -> String {
+        format!("https://npm.example/{package}/-/{package}-{version}.tgz")
+    }
+
+    /// Leases for `versions` of `pkg` on the canonical selected-registry URLs.
+    async fn leased(
+        fx: &Fixture,
+        who: &Principal,
+        pkg: &str,
+        versions: &[&str],
+    ) -> Vec<VersionEntry> {
+        let entries: Vec<_> = versions
+            .iter()
+            .map(|v| entry(pkg, v, &canonical(pkg, v)))
+            .collect();
+        prepare_leases(fx.app(), who, REGISTRY, pkg, &entries)
+            .await
+            .expect("canonical leases are prepared");
+        entries
+    }
+
+    #[test]
+    fn lease_aad_separates_service_and_member_namespaces() {
+        let id = ReferenceId::from_bytes([0xab; 32]);
+        assert_eq!(
+            lease_aad(3, 0, id),
+            format!("npm-service-unpublish:3:{}", "ab".repeat(32))
+        );
+        assert_eq!(
+            lease_aad(3, 7, id),
+            format!("npm-unpublish:3:7:{}", "ab".repeat(32))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_sealing_key_is_made_once_reused_and_never_silently_replaced() {
+        let fx = fixture(|_| {}).await;
+        let dir = fx.app().config.data_dir.clone();
+        let first = data_key(fx.app()).unwrap();
+        assert_eq!(data_key(fx.app()).unwrap(), first, "the same key is reused");
+        assert_eq!(std::fs::read(dir.join("npm-unpublish.key")).unwrap(), first);
+        assert_eq!(
+            std::fs::read(dir.join("npm-unpublish-key-created")).unwrap(),
+            b"v1"
+        );
+        // A truncated key file is refused rather than padded.
+        std::fs::write(dir.join("npm-unpublish.key"), b"short").unwrap();
+        assert_eq!(data_key(fx.app()), Err(ApiError::StorageUnusable));
+        // A vanished key whose creation marker remains would orphan every sealed URL: refuse.
+        std::fs::remove_file(dir.join("npm-unpublish.key")).unwrap();
+        assert_eq!(data_key(fx.app()), Err(ApiError::StorageUnusable));
+        // With both gone the store starts over with a fresh key.
+        std::fs::remove_file(dir.join("npm-unpublish-key-created")).unwrap();
+        assert_ne!(data_key(fx.app()).unwrap(), first);
+    }
+
+    #[tokio::test]
+    async fn a_key_path_that_cannot_be_created_is_refused() {
+        let fx = fixture(|_| {}).await;
+        // A directory squatting on the key path makes the key unreadable and uncreatable.
+        let key = fx.app().config.data_dir.join("npm-unpublish.key");
+        std::fs::create_dir(&key).unwrap();
+        assert_eq!(data_key(fx.app()), Err(ApiError::StorageUnusable));
+    }
+
+    #[tokio::test]
+    async fn a_sealed_url_opens_only_with_its_own_binding() {
+        let fx = fixture(|_| {}).await;
+        let who = principal(MEMBER, vec![]);
+        let entries = leased(&fx, &who, "pkg", &["1.0.0"]).await;
+        let lease = fx
+            .app()
+            .store()
+            .get_action_lease(REGISTRY, MEMBER, entries[0].id, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            open_url(fx.app(), &lease).unwrap().as_str(),
+            canonical("pkg", "1.0.0")
+        );
+        let mut moved = lease.clone();
+        moved.member_id = MEMBER + 1;
+        assert_eq!(open_url(fx.app(), &moved), Err(ApiError::StorageUnusable));
+        let mut short = lease;
+        short.sealed_url = vec![1, 2, 3];
+        assert_eq!(open_url(fx.app(), &short), Err(ApiError::StorageUnusable));
+    }
+
+    #[test]
+    fn raw_advertised_url_without_a_path_is_ambiguous() {
+        assert!(
+            !unambiguous_raw_path("registry.example/a/b.tgz"),
+            "no scheme"
+        );
+        assert!(!unambiguous_raw_path("https://registry.example"), "no path");
+        assert!(unambiguous_raw_path(
+            "https://registry.example/a/b.tgz?x=//"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_stored_destination_that_no_longer_passes_the_url_rules_is_refused_before_sending() {
+        let fx = fixture(|_| {}).await;
+        let who = principal(MEMBER, vec![]);
+        let entry = entry("pkg", "1.0.0", &canonical("pkg", "1.0.0"));
+        // A persisted lease whose sealed URL does not end in the lease's file name.
+        let tampered = Url::parse("https://npm.example/pkg/-/other.tgz").unwrap();
+        let lease = ActionLease {
+            registry_id: REGISTRY,
+            member_id: MEMBER,
+            reference_id: entry.id,
+            package: "pkg".into(),
+            version: "1.0.0".into(),
+            filename: "pkg-1.0.0.tgz".into(),
+            sealed_url: seal_url(fx.app(), REGISTRY, MEMBER, entry.id, &tampered).unwrap(),
+            expires_at_micros: i64::MAX,
+        };
+        let store = fx.app().store();
+        store
+            .commit_action_leases(REGISTRY, MEMBER, "pkg", vec![lease], 0)
+            .await
+            .unwrap();
+        store
+            .mark_removed_leases(REGISTRY, MEMBER, vec![entry.id], "2".into())
+            .await
+            .unwrap();
+        let refused = send_unpublish_delete(
+            fx.app(),
+            &who,
+            REGISTRY,
+            entry.id,
+            "pkg-1.0.0.tgz",
+            "2",
+            "Bearer dev".into(),
+        )
+        .await;
+        assert!(matches!(
+            refused,
+            Err(ApiError::InvalidInput("invalid stored destination"))
+        ));
+        assert!(fx.sent().is_empty());
+        assert!(
+            store
+                .consume_action_marker(REGISTRY, MEMBER, entry.id, "2".into(), 0)
+                .await
+                .unwrap(),
+            "the marker survives a refusal that happened before it was consumed"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_leases_refuses_anonymous_and_unlistable_versions() {
+        let fx = fixture(|_| {}).await;
+        let good = entry("pkg", "1.0.0", &canonical("pkg", "1.0.0"));
+        let anonymous = principal(0, vec![]);
+        assert_eq!(
+            prepare_leases(
+                fx.app(),
+                &anonymous,
+                REGISTRY,
+                "pkg",
+                std::slice::from_ref(&good)
+            )
+            .await,
+            Err(ApiError::Unauthenticated),
+            "place 0 is the service namespace, not a member"
+        );
+        let who = principal(MEMBER, vec![]);
+        let mut no_tarball = entry("pkg", "1.0.0", &canonical("pkg", "1.0.0"));
+        no_tarball.record = serde_json::json!({"dist": {}});
+        let mut ambiguous = entry("pkg", "1.0.0", &canonical("pkg", "1.0.0"));
+        ambiguous.record =
+            serde_json::json!({"dist": {"tarball": "https://npm.example/a/../b/pkg-1.0.0.tgz"}});
+        for bad in [no_tarball, ambiguous] {
+            assert_eq!(
+                prepare_leases(fx.app(), &who, REGISTRY, "pkg", &[bad]).await,
+                Err(ApiError::UpstreamInvalid)
+            );
+        }
+        let foreign = entry(
+            "pkg",
+            "1.0.0",
+            "https://foreign.example/pkg/-/pkg-1.0.0.tgz",
+        );
+        assert!(matches!(
+            prepare_leases(fx.app(), &who, REGISTRY, "pkg", &[foreign]).await,
+            Err(ApiError::InvalidInput(_))
+        ));
+        assert!(
+            fx.app()
+                .store()
+                .get_action_lease(REGISTRY, MEMBER, good.id, 0)
+                .await
+                .unwrap()
+                .is_none(),
+            "a refused listing stores nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn deletion_scope_approval_names_the_origin_and_whether_the_bearer_follows() {
+        let fx = fixture(|_| {}).await;
+        let lease = ActionLease {
+            registry_id: REGISTRY,
+            member_id: MEMBER,
+            reference_id: ReferenceId::from_bytes([1; 32]),
+            package: "pkg".into(),
+            version: "1.0.0".into(),
+            filename: "pkg-1.0.0.tgz".into(),
+            sealed_url: vec![],
+            expires_at_micros: 0,
+        };
+        let who = principal(
+            MEMBER,
+            vec![
+                scope("not a url", "/", true),
+                scope("https://cdn.example", "/files", false),
+                scope("https://npm.example", "/mirror", false),
+                scope("https://other.example", "/files", true),
+            ],
+        );
+        let approve =
+            |url: &str| approve_deletion_scope(fx.app(), &who, &lease, &Url::parse(url).unwrap());
+        let (origin, bearer) = approve(&canonical("pkg", "1.0.0")).unwrap();
+        assert_eq!((origin.as_str(), bearer), ("https://npm.example/", true));
+        let (origin, bearer) = approve("https://cdn.example/files/x/pkg-1.0.0.tgz").unwrap();
+        assert_eq!((origin.as_str(), bearer), ("https://cdn.example/", false));
+        let (_, bearer) = approve("https://npm.example/mirror/pkg-1.0.0.tgz").unwrap();
+        assert!(
+            bearer,
+            "a scope on the selected origin always carries the bearer"
+        );
+        let (_, bearer) = approve("https://other.example/files/pkg-1.0.0.tgz").unwrap();
+        assert!(bearer, "forward_bearer opts a foreign scope in");
+        for refused in [
+            "http://npm.example/pkg/-/pkg-1.0.0.tgz",
+            "https://npm.example/pkg/-/other-1.0.0.tgz",
+            "https://user@npm.example/pkg/-/pkg-1.0.0.tgz",
+            "https://npm.example/a%2fb/pkg-1.0.0.tgz",
+            "https://cdn.example/elsewhere/pkg-1.0.0.tgz",
+            "https://cdn.example/filesx/pkg-1.0.0.tgz",
+            "https://unlisted.example/files/pkg-1.0.0.tgz",
+        ] {
+            assert!(
+                matches!(approve(refused), Err(ApiError::InvalidInput(_))),
+                "{refused}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_accepted_removal_marker_sends_one_delete_with_the_stored_destination() {
+        let fx = fixture(|_| {}).await;
+        let who = principal(MEMBER, vec![]);
+        let entries = leased(&fx, &who, "pkg", &["1.0.0", "1.0.1"]).await;
+        let store = fx.app().store();
+        store
+            .mark_removed_leases(REGISTRY, MEMBER, vec![entries[0].id], "2-abc".into())
+            .await
+            .unwrap();
+        fx.reply(200, r#"{"ok":true}"#);
+        let send = |id, name: &'static str, rev: &'static str| {
+            send_unpublish_delete(fx.app(), &who, REGISTRY, id, name, rev, "Bearer dev".into())
+        };
+        let response = send(entries[0].id, "pkg-1.0.0.tgz", "2-abc").await.unwrap();
+        assert_eq!(response.status(), 200);
+        let sent = fx.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "DELETE");
+        assert_eq!(
+            sent[0].1,
+            "https://npm.example/pkg/-/pkg-1.0.0.tgz/-rev/2-abc"
+        );
+        assert_eq!(sent[0].2.as_deref(), Some("Bearer dev"));
+        assert!(sent[0].3.is_empty(), "a DELETE carries no body");
+        // One marker, one send: the replay, a wrong file name, an unmarked lease and a bad revision all refuse.
+        assert_eq!(
+            send(entries[0].id, "pkg-1.0.0.tgz", "2-abc")
+                .await
+                .err()
+                .unwrap(),
+            ApiError::NotFound
+        );
+        assert_eq!(
+            send(entries[0].id, "other.tgz", "2-abc")
+                .await
+                .err()
+                .unwrap(),
+            ApiError::NotFound
+        );
+        assert_eq!(
+            send(entries[1].id, "pkg-1.0.1.tgz", "2-abc")
+                .await
+                .err()
+                .unwrap(),
+            ApiError::NotFound
+        );
+        assert!(matches!(
+            send(entries[1].id, "pkg-1.0.1.tgz", "bad/rev").await,
+            Err(ApiError::InvalidInput("invalid revision"))
+        ));
+        assert_eq!(
+            send(ReferenceId::from_bytes([9; 32]), "x.tgz", "1")
+                .await
+                .err()
+                .unwrap(),
+            ApiError::NotFound
+        );
+        assert_eq!(fx.sent().len(), 1, "no refusal reached the registry");
+    }
+
+    #[tokio::test]
+    async fn delete_transport_failures_map_to_gateway_errors_and_foreign_scope_withholds_the_bearer()
+     {
+        let fx = fixture(|_| {}).await;
+        let who = principal(MEMBER, vec![scope("https://cdn.example", "/files", false)]);
+        let versions = ["1.0.0", "1.0.1", "1.0.2", "1.0.3"];
+        let mut entries: Vec<_> = versions
+            .iter()
+            .map(|v| entry("pkg", v, &canonical("pkg", v)))
+            .collect();
+        entries[3] = entry("pkg", "1.0.3", "https://cdn.example/files/pkg-1.0.3.tgz");
+        prepare_leases(fx.app(), &who, REGISTRY, "pkg", &entries)
+            .await
+            .unwrap();
+        let ids: Vec<_> = entries.iter().map(|e| e.id).collect();
+        fx.app()
+            .store()
+            .mark_removed_leases(REGISTRY, MEMBER, ids.clone(), "9".into())
+            .await
+            .unwrap();
+        fx.fail(UpstreamError::Timeout);
+        fx.fail(UpstreamError::Status(500));
+        fx.reply(0, "");
+        fx.reply(204, "");
+        let mut got = Vec::new();
+        for (index, version) in versions.iter().enumerate() {
+            got.push(
+                send_unpublish_delete(
+                    fx.app(),
+                    &who,
+                    REGISTRY,
+                    ids[index],
+                    &format!("pkg-{version}.tgz"),
+                    "9",
+                    "Bearer dev".into(),
+                )
+                .await
+                .map(|r| r.status().as_u16()),
+            );
+        }
+        assert_eq!(
+            got,
+            vec![
+                Err(ApiError::UpstreamTimeout),
+                Err(ApiError::UpstreamFailure),
+                Err(ApiError::UpstreamInvalid),
+                Ok(204)
+            ]
+        );
+        assert_eq!(
+            fx.sent()[3].2,
+            None,
+            "the foreign scope does not receive the developer bearer"
+        );
+    }
+
+    fn put_action(fx: &Fixture, body: &str, declared: Option<u64>) -> ActionRequest {
+        let mut file = tempfile::tempfile_in(&fx.app().config.data_dir).unwrap();
+        file.write_all(body.as_bytes()).unwrap();
+        std::io::Seek::rewind(&mut file).unwrap();
+        ActionRequest {
+            url: Url::parse("https://npm.example/pkg/-rev/1").unwrap(),
+            origin: Url::parse("https://npm.example").unwrap(),
+            private_cidrs: vec![],
+            method: Method::PUT,
+            authorization: Some("Bearer dev".into()),
+            content_type: None,
+            otp: None,
+            api_key: None,
+            body: tokio::fs::File::from_std(file),
+            body_len: declared.unwrap_or(body.len() as u64),
+            max_bytes: 1 << 20,
+        }
+    }
+
+    fn local_link(fx: &Fixture, entry: &VersionEntry) -> String {
+        let mut public = fx.app().config.public_url.clone();
+        public.set_path(&format!("/registry/npm/{REGISTRY}/"));
+        crate::npm::render::artifact_url(
+            &public,
+            Ecosystem::Npm,
+            &entry.id,
+            &entry.reference.filename,
+        )
+    }
+
+    fn document(name: &str, versions: &[(&str, &str)]) -> String {
+        let versions: serde_json::Map<_, _> = versions
+            .iter()
+            .map(|(v, link)| {
+                (
+                    (*v).to_owned(),
+                    serde_json::json!({"dist": {"tarball": link}}),
+                )
+            })
+            .collect();
+        serde_json::json!({"name": name, "versions": versions}).to_string()
+    }
+
+    #[tokio::test]
+    async fn a_revision_put_without_versions_is_forwarded_untouched() {
+        let fx = fixture(|_| {}).await;
+        let who = principal(MEMBER, vec![]);
+        let body = r#"{"name":"pkg","maintainers":[]}"#;
+        fx.reply(201, r#"{"ok":true}"#);
+        let result =
+            forward_revision_put(fx.app(), &who, REGISTRY, "pkg", put_action(&fx, body, None))
+                .await
+                .unwrap();
+        assert_eq!(
+            (result.status, &result.body[..]),
+            (201, &br#"{"ok":true}"#[..])
+        );
+        assert_eq!(
+            fx.sent()[0].3,
+            body.as_bytes(),
+            "the owner document goes through byte for byte"
+        );
+        fx.fail(UpstreamError::Timeout);
+        assert_eq!(
+            forward_revision_put(fx.app(), &who, REGISTRY, "pkg", put_action(&fx, body, None))
+                .await
+                .err()
+                .unwrap(),
+            ApiError::UpstreamTimeout
+        );
+        fx.fail(UpstreamError::Status(502));
+        assert_eq!(
+            forward_revision_put(fx.app(), &who, REGISTRY, "pkg", put_action(&fx, body, None))
+                .await
+                .err()
+                .unwrap(),
+            ApiError::UpstreamFailure
+        );
+    }
+
+    #[tokio::test]
+    async fn a_revision_put_that_drops_a_version_restores_links_and_records_the_removal() {
+        let fx = fixture(|_| {}).await;
+        let who = principal(MEMBER, vec![]);
+        let entries = leased(&fx, &who, "pkg", &["1.0.0", "1.0.1"]).await;
+        let body = document(
+            "pkg",
+            &[
+                ("1.0.1", &local_link(&fx, &entries[1])),
+                // A tarball that is not served here is left exactly as written.
+                ("2.0.0", "https://elsewhere.example/pkg-2.0.0.tgz"),
+            ],
+        );
+        fx.reply(201, r#"{"rev":"4-def"}"#);
+        let result = forward_revision_put(
+            fx.app(),
+            &who,
+            REGISTRY,
+            "pkg",
+            put_action(&fx, &body, None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.status, 201);
+        let forwarded: serde_json::Value = serde_json::from_slice(&fx.sent()[0].3).unwrap();
+        assert_eq!(
+            forwarded["versions"]["1.0.1"]["dist"]["tarball"],
+            canonical("pkg", "1.0.1")
+        );
+        assert_eq!(
+            forwarded["versions"]["2.0.0"]["dist"]["tarball"],
+            "https://elsewhere.example/pkg-2.0.0.tgz"
+        );
+        let store = fx.app().store();
+        assert!(
+            store
+                .consume_action_marker(REGISTRY, MEMBER, entries[0].id, "4-def".into(), 0)
+                .await
+                .unwrap(),
+            "the dropped version holds a marker for the accepted revision"
+        );
+        assert!(
+            !store
+                .consume_action_marker(REGISTRY, MEMBER, entries[1].id, "4-def".into(), 0)
+                .await
+                .unwrap(),
+            "the kept version holds none"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_revision_put_the_registry_refuses_or_leaves_unchanged_records_no_removal() {
+        let fx = fixture(|_| {}).await;
+        let who = principal(MEMBER, vec![]);
+        let entries = leased(&fx, &who, "pkg", &["1.0.0", "1.0.1"]).await;
+        let dropped = document("pkg", &[("1.0.1", &canonical("pkg", "1.0.1"))]);
+        let unchanged = document(
+            "pkg",
+            &[
+                ("1.0.0", &canonical("pkg", "1.0.0")),
+                ("1.0.1", &canonical("pkg", "1.0.1")),
+            ],
+        );
+        fx.reply(403, "{}");
+        let refused = forward_revision_put(
+            fx.app(),
+            &who,
+            REGISTRY,
+            "pkg",
+            put_action(&fx, &dropped, None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refused.status, 403);
+        fx.reply(201, "not even parsed");
+        let kept = forward_revision_put(
+            fx.app(),
+            &who,
+            REGISTRY,
+            "pkg",
+            put_action(&fx, &unchanged, None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(kept.status, 201);
+        assert!(
+            !fx.app()
+                .store()
+                .consume_action_marker(REGISTRY, MEMBER, entries[0].id, "1".into(), 0)
+                .await
+                .unwrap()
+        );
+        // An accepted removal whose reply has no usable revision is flagged, never guessed.
+        for reply in ["not json", r#"{"rev":"bad/rev"}"#, "{}"] {
+            fx.reply(201, reply);
+            assert_eq!(
+                forward_revision_put(
+                    fx.app(),
+                    &who,
+                    REGISTRY,
+                    "pkg",
+                    put_action(&fx, &dropped, None)
+                )
+                .await
+                .err()
+                .unwrap(),
+                ApiError::PartialWriteUncertain,
+                "{reply}"
+            );
+        }
+        fx.fail(UpstreamError::Timeout);
+        assert_eq!(
+            forward_revision_put(
+                fx.app(),
+                &who,
+                REGISTRY,
+                "pkg",
+                put_action(&fx, &dropped, None)
+            )
+            .await
+            .err()
+            .unwrap(),
+            ApiError::UpstreamTimeout
+        );
+        fx.fail(UpstreamError::Transport("reset".into()));
+        assert_eq!(
+            forward_revision_put(
+                fx.app(),
+                &who,
+                REGISTRY,
+                "pkg",
+                put_action(&fx, &dropped, None)
+            )
+            .await
+            .err()
+            .unwrap(),
+            ApiError::UpstreamFailure
+        );
+    }
+
+    #[tokio::test]
+    async fn a_revision_put_with_bad_links_or_shape_is_refused_before_sending() {
+        let fx = fixture(|_| {}).await;
+        let who = principal(MEMBER, vec![]);
+        let entries = leased(&fx, &who, "pkg", &["1.0.0"]).await;
+        let local = local_link(&fx, &entries[0]);
+        let cases: Vec<(String, &str)> = vec![
+            ("not json".into(), "invalid revision JSON"),
+            (
+                document("other", &[("1.0.0", &local)]),
+                "revision package mismatch",
+            ),
+            (
+                r#"{"name":"pkg","versions":5}"#.into(),
+                "revision has no versions",
+            ),
+            (
+                r#"{"name":"pkg","versions":{"1.0.0":{}}}"#.into(),
+                "revision tarball missing",
+            ),
+            (
+                document("pkg", &[("1.0.0", "https://npm.example/stolen.tgz")]),
+                "revision link has no lease",
+            ),
+            (
+                document(
+                    "pkg",
+                    &[(
+                        "9.9.9",
+                        &format!(
+                            "{}/registry/npm/3/artifacts/x/y.tgz",
+                            fx.app().config.public_url.as_str().trim_end_matches('/')
+                        ),
+                    )],
+                ),
+                "revision link has no lease",
+            ),
+            (
+                document("pkg", &[("9.9.9", "::not a url::")]),
+                "invalid local tarball link",
+            ),
+        ];
+        for (body, want) in cases {
+            assert_eq!(
+                forward_revision_put(
+                    fx.app(),
+                    &who,
+                    REGISTRY,
+                    "pkg",
+                    put_action(&fx, &body, None)
+                )
+                .await
+                .err()
+                .unwrap(),
+                ApiError::InvalidInput(want),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            forward_revision_put(
+                fx.app(),
+                &who,
+                REGISTRY,
+                "pkg",
+                put_action(&fx, "{}", Some(u64::MAX))
+            )
+            .await
+            .err()
+            .unwrap(),
+            ApiError::InvalidInput("revision body too large")
+        );
+        assert!(
+            fx.sent().is_empty(),
+            "every refusal happened before the registry was contacted"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_revision_put_over_the_reference_or_size_cap_is_refused() {
+        let fx = fixture(|config| {
+            config.max_references_per_project = std::num::NonZeroU32::new(1).unwrap();
+        })
+        .await;
+        let who = principal(MEMBER, vec![]);
+        let two = document(
+            "pkg",
+            &[
+                ("1.0.0", "https://elsewhere.example/a.tgz"),
+                ("1.0.1", "https://elsewhere.example/b.tgz"),
+            ],
+        );
+        assert_eq!(
+            forward_revision_put(fx.app(), &who, REGISTRY, "pkg", put_action(&fx, &two, None))
+                .await
+                .err()
+                .unwrap(),
+            ApiError::InvalidInput("too many revision references")
+        );
+        // The rewritten document must still fit: a long upstream link grows it past the cap.
+        let long_origin = "https://cdn.example";
+        let long_path = format!("/files/{}", "a".repeat(600));
+        let who = principal(MEMBER, vec![scope(long_origin, "/files", true)]);
+        let url = format!("{long_origin}{long_path}/pkg-1.0.0.tgz");
+        let entries = vec![entry("pkg", "1.0.0", &url)];
+        prepare_leases(fx.app(), &who, REGISTRY, "pkg", &entries)
+            .await
+            .unwrap();
+        let body = document("pkg", &[("1.0.0", &local_link(&fx, &entries[0]))]);
+        let limit = body.len() as u64;
+        let tight = fixture(move |config| {
+            config.max_metadata_bytes = std::num::NonZeroU64::new(limit).unwrap();
+        })
+        .await;
+        prepare_leases(tight.app(), &who, REGISTRY, "pkg", &entries)
+            .await
+            .unwrap();
+        assert_eq!(
+            forward_revision_put(
+                tight.app(),
+                &who,
+                REGISTRY,
+                "pkg",
+                put_action(&tight, &body, None)
+            )
+            .await
+            .err()
+            .unwrap(),
+            ApiError::InvalidInput("revision body too large")
+        );
     }
 }

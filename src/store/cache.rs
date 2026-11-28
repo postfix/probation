@@ -729,4 +729,87 @@ mod tests {
             "a backward wall-clock jump cannot extend an entry past its monotonic deadline"
         );
     }
+    /// A thread that panics while it holds a shard's write lock poisons that shard.
+    fn poisoned(cache: &ShardedCache<&'static str, u32>, key: &'static str) {
+        std::thread::scope(|scope| {
+            let panicked = scope
+                .spawn(|| {
+                    let _held = cache.shard(&key).write().expect("a healthy shard");
+                    panic!("poisoning the shard on purpose");
+                })
+                .join();
+            assert!(panicked.is_err());
+        });
+    }
+
+    /// A poisoned shard stops caching rather than panicking: reads miss, writes are
+    /// dropped, and the invalidation count it hands out refuses every guarded insert.
+    #[test]
+    fn a_poisoned_shard_serves_nothing_and_accepts_nothing() {
+        let cache: ShardedCache<&'static str, u32> = ShardedCache::new(1 << 20);
+        cache.insert("kept", Arc::new(1), 1);
+        poisoned(&cache, "kept");
+
+        assert!(cache.get(&"kept").is_none());
+        assert_eq!(cache.get_with_seen(&"kept").0, u64::MAX);
+        assert!(cache.get_with_seen(&"kept").1.is_none());
+        cache.insert("kept", Arc::new(2), 1);
+        cache.insert_if_current("kept", Arc::new(3), 1, u64::MAX);
+        cache.remove(&"kept");
+        assert!(
+            cache.get(&"kept").is_none(),
+            "nothing was cached behind the poison"
+        );
+        assert_eq!(cache.len(), 0, "a poisoned shard is not counted");
+    }
+
+    #[test]
+    fn a_gated_cache_reports_its_size() {
+        let gated: GatedCache<&'static str, u32> = GatedCache::new(1 << 20);
+        assert!(gated.is_empty());
+        gated.insert(
+            &crate::http::credential_read::CacheToken::for_test_support(),
+            "one",
+            Arc::new(1),
+            1,
+        );
+        assert_eq!(gated.len(), 1);
+        assert!(!gated.is_empty());
+        gated.remove(&"one");
+        assert!(gated.is_empty());
+    }
+
+    /// An entry that fits the budget but finds nothing to reclaim (an empty ring holding
+    /// bytes it cannot account for) is left out rather than looped on.
+    #[test]
+    fn an_insert_that_cannot_make_room_is_dropped() {
+        let mut shard = shard();
+        shard.used_bytes = 10;
+        shard.install("late", Arc::new(1), 5, 10);
+        assert!(shard.entries.is_empty());
+        assert!(shard.ring.is_empty());
+        assert_eq!(shard.used_bytes, 10);
+    }
+
+    /// A ring key with no entry is dropped and the sweep carries on to a real victim.
+    #[test]
+    fn a_ring_key_without_an_entry_is_repaired_by_the_sweep() {
+        let mut shard = shard();
+        shard.ring.push("ghost");
+        put(&mut shard, "live");
+        shard
+            .entries
+            .get("live")
+            .unwrap()
+            .referenced
+            .store(false, Ordering::Relaxed);
+
+        assert!(shard.reclaim_one());
+        assert!(
+            shard.ring.is_empty(),
+            "the ghost and the victim are both gone"
+        );
+        assert!(shard.entries.is_empty());
+        assert_eq!(shard.used_bytes, 0);
+    }
 }

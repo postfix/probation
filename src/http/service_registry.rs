@@ -681,3 +681,158 @@ mod ns_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use axum::body::Body;
+    use probation_policy::{
+        Layer, LayerKind, PlaceRef,
+        api::{ChainLink, KeyId, LimitSource, OrgId, PlaceLayer},
+    };
+
+    fn snapshot(registries: Vec<RegistryDescriptor>) -> ServicePolicySnapshot {
+        let account = PlaceRef {
+            kind: LayerKind::Org,
+            id: 10,
+        };
+        ServicePolicySnapshot {
+            version: 1,
+            key_id: KeyId(7),
+            org: OrgId(10),
+            account,
+            revision: 1,
+            place_chain: vec![ChainLink {
+                place: account,
+                layer_revision: 1,
+            }],
+            layers: vec![PlaceLayer {
+                place: account,
+                layer: Layer::empty(account.kind),
+                revision: 1,
+            }],
+            rate_limit: None,
+            rate_limit_source: LimitSource::Default,
+            registries,
+        }
+    }
+
+    fn descriptor(id: u64, ecosystem: Ecosystem) -> RegistryDescriptor {
+        RegistryDescriptor {
+            registry: RegistryId(id),
+            ecosystem,
+            target_url: None,
+            trusted: false,
+            registry_private_cidrs: vec![],
+            deletion_scopes: vec![],
+            osv_scope: None,
+            archive_origin: None,
+            resource_path_prefix: None,
+            token_origin: None,
+        }
+    }
+
+    fn request(method: Method, uri: &str) -> Request {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    fn refused(request: &Request, policy: &ServicePolicySnapshot) -> ApiError {
+        match classify_selected_registry(request, policy) {
+            Err(error) => error,
+            Ok(_) => panic!("{} {} was admitted", request.method(), request.uri()),
+        }
+    }
+
+    #[test]
+    fn a_method_outside_the_proxy_verbs_or_an_unknown_ecosystem_is_refused_before_policy() {
+        let policy = snapshot(vec![]);
+        assert!(matches!(
+            refused(&request(Method::TRACE, "/registry/npm/3/left-pad"), &policy),
+            ApiError::MethodNotAllowed
+        ));
+        assert!(matches!(
+            refused(&request(Method::GET, "/registry/zig/3/left-pad"), &policy),
+            ApiError::NotFound
+        ));
+    }
+
+    #[test]
+    fn a_patch_outside_oci_and_a_query_on_a_rubygems_read_are_refused() {
+        let policy = snapshot(vec![
+            descriptor(3, Ecosystem::Npm),
+            descriptor(4, Ecosystem::RubyGems),
+        ]);
+        assert!(matches!(
+            refused(&request(Method::PATCH, "/registry/npm/3/left-pad"), &policy),
+            ApiError::MethodNotAllowed
+        ));
+        assert!(matches!(
+            refused(
+                &request(Method::GET, "/registry/rubygems/4/info/rails?x=1"),
+                &policy
+            ),
+            ApiError::NotFound
+        ));
+        assert!(matches!(
+            refused(
+                &request(Method::PUT, "/registry/rubygems/4/info/rails"),
+                &policy
+            ),
+            ApiError::MethodNotAllowed
+        ));
+    }
+
+    #[test]
+    fn oci_host_names_come_from_the_target_or_default_to_docker_hub() {
+        let hub = oci_hosts(None);
+        assert_eq!(
+            hub,
+            ["docker.io", "registry-1.docker.io", "index.docker.io"]
+        );
+        assert!(oci_hosts(Some("not a url")).is_empty());
+        assert!(oci_hosts(Some("mailto:ops@example.org")).is_empty());
+    }
+
+    #[test]
+    fn a_delete_route_is_refused_unless_it_is_a_plain_delete_with_a_valid_target() {
+        let reference = "ab".repeat(32);
+        for (method, path, expected) in [
+            (
+                Method::GET,
+                "/registry/npm/3/example/-rev/1-old".to_owned(),
+                "method",
+            ),
+            (
+                Method::DELETE,
+                "/registry/npm/3/example?x=1".to_owned(),
+                "method",
+            ),
+            (
+                Method::DELETE,
+                "/registry/npm/3/example/-rev/".to_owned(),
+                "missing",
+            ),
+            (
+                Method::DELETE,
+                format!("/registry/npm/3/artifacts/{reference}/-rev/1-old"),
+                "missing",
+            ),
+            (
+                Method::DELETE,
+                format!("/registry/npm/3/artifacts/{reference}//-rev/1-old"),
+                "missing",
+            ),
+        ] {
+            let outcome = classify_direct_or_whole_package_delete(&request(method, &path));
+            match (expected, outcome) {
+                ("method", Err(ApiError::MethodNotAllowed)) => {}
+                ("missing", Err(ApiError::NotFound)) => {}
+                (_, other) => panic!("{path}: {other:?}"),
+            }
+        }
+    }
+}

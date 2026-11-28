@@ -697,3 +697,79 @@ fn path_is_under(path: &str, prefix: &str) -> bool {
     }
     path == prefix || path.starts_with(&format!("{prefix}/"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(text: &str) -> Url {
+        Url::parse(text).unwrap()
+    }
+
+    #[test]
+    fn a_selected_registry_origin_with_credentials_is_refused() {
+        assert_eq!(
+            OriginSet::selected_npm(url("https://user:secret@registry.example/")).unwrap_err(),
+            UrlRejection::Credentials
+        );
+        assert_eq!(
+            OriginSet::selected_npm(url("https://user@registry.example/")).unwrap_err(),
+            UrlRejection::Credentials
+        );
+    }
+
+    #[test]
+    fn a_selected_registry_ipv6_literal_needs_a_private_range_naming_it() {
+        let loopback = url("https://[::1]:8443/");
+        assert_eq!(
+            OriginSet::selected_npm(loopback.clone()).unwrap_err(),
+            UrlRejection::Host
+        );
+        assert!(
+            OriginSet::selected_npm_with_private(loopback, vec!["::1/128".parse().unwrap()])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn docker_hubs_two_storage_hosts_are_blob_redirect_targets_only_for_docker_hub() {
+        let hub = OriginSet::production();
+        for host in [
+            "production.cloudfront.docker.com",
+            "production.cloudflare.docker.com",
+        ] {
+            let to = url(&format!("https://{host}/blob"));
+            assert!(
+                hub.admits_archive_redirect(OriginKind::OciRegistry, &to),
+                "{host}"
+            );
+        }
+        for refused in [
+            "http://production.cloudflare.docker.com/blob",
+            "https://production.cloudflare.docker.com:8443/blob",
+            "https://user@production.cloudflare.docker.com/blob",
+            "https://evil.docker.com/blob",
+        ] {
+            assert!(
+                !hub.admits_archive_redirect(OriginKind::OciRegistry, &url(refused)),
+                "{refused}"
+            );
+        }
+        let other = OriginSet::production().with_oci(
+            url("https://registry.example"),
+            url("https://storage.example"),
+        );
+        assert!(!other.admits_archive_redirect(
+            OriginKind::OciRegistry,
+            &url("https://production.cloudflare.docker.com/blob")
+        ));
+    }
+
+    #[test]
+    fn a_path_with_a_parent_segment_is_never_under_any_prefix() {
+        assert!(!path_is_under("/prefix/../other", "/prefix"));
+        assert!(!path_is_under("/../x", "/"));
+        assert!(path_is_under("/prefix/inside", "/prefix"));
+        assert!(!path_is_under("/prefixed", "/prefix"));
+    }
+}

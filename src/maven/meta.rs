@@ -520,4 +520,103 @@ mod tests {
         );
         assert_eq!(read(many.as_bytes(), 10).err(), Some(MetaError::TooMany));
     }
+
+    /// A field the firewall reads must be text: with markup inside it, the document is refused in every entry kind; a field it does
+    /// not read (a description) may hold markup and is passed on.
+    #[test]
+    fn a_read_field_with_markup_is_refused_in_every_entry_kind() {
+        let fields = [
+            "groupId",
+            "artifactId",
+            "version",
+            "value",
+            "extension",
+            "classifier",
+            "name",
+            "prefix",
+        ];
+        for field in fields {
+            let snapshot = format!(
+                "<metadata><versioning><snapshotVersions><snapshotVersion><{field}>a<b/></{field}></snapshotVersion></snapshotVersions></versioning></metadata>"
+            );
+            let plugin = format!(
+                "<metadata><plugins><plugin><{field}>a<b/></{field}></plugin></plugins></metadata>"
+            );
+            let archetype = format!(
+                "<archetype-catalog><archetypes><archetype><{field}>a<b/></{field}></archetype></archetypes></archetype-catalog>"
+            );
+            for (kind, text) in [
+                ("snapshotVersion", snapshot),
+                ("plugin", plugin),
+                ("archetype", archetype),
+            ] {
+                assert_eq!(
+                    read(text.as_bytes(), 10).err(),
+                    Some(MetaError::Malformed),
+                    "{kind} {field}"
+                );
+            }
+        }
+        let described = "<metadata><plugins><plugin><name>N</name><description>a <b>b</b></description><artifactId>x</artifactId></plugin></plugins></metadata>";
+        let meta = read(described.as_bytes(), 10).unwrap();
+        assert_eq!(meta.plugins[0].value, "x");
+        assert_eq!(meta.plugins[0].field("description"), None);
+    }
+
+    #[test]
+    fn every_entry_list_is_bounded() {
+        let snapshots = format!(
+            "<metadata><versioning><snapshotVersions>{}</snapshotVersions></versioning></metadata>",
+            "<snapshotVersion><value>1</value></snapshotVersion>".repeat(3)
+        );
+        let plugins = format!(
+            "<metadata><plugins>{}</plugins></metadata>",
+            "<plugin><artifactId>a</artifactId></plugin>".repeat(3)
+        );
+        let archetypes = format!(
+            "<archetype-catalog><archetypes>{}</archetypes></archetype-catalog>",
+            "<archetype><artifactId>a</artifactId></archetype>".repeat(3)
+        );
+        for (kind, text) in [
+            ("snapshotVersions", snapshots),
+            ("plugins", plugins),
+            ("archetypes", archetypes),
+        ] {
+            assert_eq!(
+                read(text.as_bytes(), 2).err(),
+                Some(MetaError::TooMany),
+                "{kind}"
+            );
+            assert!(read(text.as_bytes(), 3).is_ok(), "{kind} at the bound");
+        }
+    }
+
+    /// A cut element takes its whole line (indent, trailing blanks and either line ending) when it stands alone on it, and only
+    /// itself when other text shares the line.
+    #[test]
+    fn a_cut_takes_the_whole_line_only_when_the_element_is_alone() {
+        let apply_cut = |doc: &str, needle: &str| {
+            let start = doc.find(needle).unwrap();
+            let edit = cut(doc.as_bytes(), (start, start + needle.len()));
+            String::from_utf8(apply(doc.as_bytes(), vec![edit])).unwrap()
+        };
+        assert_eq!(
+            apply_cut("<a>\r\n  <v>1</v> \t\r\n  <v>2</v>\r\n</a>", "<v>1</v>"),
+            "<a>\r\n  <v>2</v>\r\n</a>"
+        );
+        assert_eq!(
+            apply_cut("<a>\n\t<v>1</v>\t \n<v>2</v>\n</a>", "<v>1</v>"),
+            "<a>\n<v>2</v>\n</a>"
+        );
+        assert_eq!(
+            apply_cut("<a><v>1</v> <v>2</v></a>", "<v>1</v>"),
+            "<a> <v>2</v></a>"
+        );
+        assert_eq!(apply_cut("<v>1</v>", "<v>1</v>"), "");
+        assert_eq!(
+            apply_cut("<a>\r<v>1</v>\r</a>", "<v>1</v>"),
+            "<a>\r\r</a>",
+            "a lone carriage return does not start a line, so only the element goes"
+        );
+    }
 }

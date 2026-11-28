@@ -389,3 +389,169 @@ fn map_login_start(
         .map(Bytes::from)
         .map_err(|_| ApiError::UpstreamInvalid)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use probation_policy::LayerKind;
+
+    fn member(id: u32) -> PlaceRef {
+        PlaceRef {
+            kind: LayerKind::Org,
+            id,
+        }
+    }
+
+    #[test]
+    fn a_member_gets_120_logins_a_minute_per_registry_then_a_fresh_window() {
+        let rates = LoginRates::default();
+        let start = Instant::now();
+        for n in 0..120 {
+            assert!(rates.admit(3, member(1), start), "login {n}");
+        }
+        assert!(!rates.admit(3, member(1), start), "the 121st is refused");
+        assert!(
+            rates.admit(4, member(1), start),
+            "another registry is separate"
+        );
+        assert!(
+            rates.admit(3, member(2), start),
+            "another member is separate"
+        );
+        let later = start + Duration::from_secs(59);
+        assert!(!rates.admit(3, member(1), later), "still the same window");
+        let next = start + Duration::from_secs(60);
+        assert!(rates.admit(3, member(1), next), "a minute later it resets");
+    }
+
+    #[test]
+    fn a_large_table_drops_windows_older_than_a_minute() {
+        let rates = LoginRates::default();
+        let start = Instant::now();
+        for id in 0..1025 {
+            assert!(rates.admit(1, member(id), start));
+        }
+        let later = start + Duration::from_secs(120);
+        assert!(rates.admit(2, member(0), later));
+        let kept = rates.0.lock().unwrap().len();
+        assert_eq!(kept, 1, "only the fresh window survives the sweep");
+    }
+
+    #[test]
+    fn revisions_and_tarball_names_are_validated_strictly() {
+        assert!(valid_revision("1-abc_D.9"));
+        assert!(!valid_revision(""));
+        assert!(!valid_revision("a/b"));
+        assert!(!valid_revision(&"a".repeat(101)));
+        assert!(canonical_tarball("@s/pkg", "pkg-1.0.0.tgz"));
+        assert!(!canonical_tarball("pkg", "other-1.0.0.tgz"));
+        assert!(!canonical_tarball("pkg", "pkg-1.0.0.zip"));
+        assert!(!canonical_tarball("pkg", "pkg-a/b.tgz"));
+        assert!(!canonical_tarball("Bad Name", "Bad Name-1.tgz"));
+    }
+
+    #[test]
+    fn legacy_login_needs_put_a_plain_user_and_a_valid_revision() {
+        let put = Method::PUT;
+        assert!(legacy_login_path("-/user/org.couchdb.user:bob", &put));
+        assert!(legacy_login_path(
+            "-/user/org.couchdb.user:bob/-rev/1-x",
+            &put
+        ));
+        assert!(!legacy_login_path(
+            "-/user/org.couchdb.user:bob",
+            &Method::GET
+        ));
+        assert!(!legacy_login_path("-/user/org.couchdb.user:", &put));
+        assert!(!legacy_login_path("-/user/org.couchdb.user:b ob", &put));
+        assert!(!legacy_login_path(
+            "-/user/org.couchdb.user:bob/-rev/a/b",
+            &put
+        ));
+        assert!(!legacy_login_path("-/user/other:bob", &put));
+    }
+
+    #[test]
+    fn a_scoped_package_name_in_a_named_path_is_one_segment() {
+        assert_eq!(
+            normalized_named_segments("-/package/@s/p/dist-tags"),
+            ["-", "package", "@s/p", "dist-tags"]
+        );
+        assert_eq!(
+            normalized_named_segments("-/package/p/dist-tags"),
+            ["-", "package", "p", "dist-tags"]
+        );
+    }
+
+    fn plain(method: Method, path: &str, query: Option<&str>) -> RegistryActionRequest {
+        RegistryActionRequest {
+            selected_registry: 3,
+            selected_base: "/registry/npm/3/".to_owned(),
+            method,
+            path: path.to_owned(),
+            query: query.map(str::to_owned),
+            headers: HeaderMap::new(),
+            body: Body::empty(),
+        }
+    }
+
+    #[test]
+    fn package_writes_are_canonical_only_without_a_query_and_with_a_valid_revision() {
+        let cases = [
+            (Method::PUT, "pkg", None, true),
+            (Method::PUT, "pkg", Some("x=1"), false),
+            (Method::PUT, "-/stage", None, false),
+            (Method::PUT, "pkg/-rev/1-a", None, true),
+            (Method::DELETE, "pkg/-rev/1-a", None, true),
+            (Method::GET, "pkg/-rev/1-a", None, false),
+            (Method::DELETE, "pkg/-rev/a$b", None, false),
+            (Method::DELETE, "pkg/-/pkg-1.0.0.tgz/-rev/1", None, true),
+            (Method::PUT, "pkg/-/pkg-1.0.0.tgz/-rev/1", None, false),
+            (Method::DELETE, "pkg/-/other-1.0.0.tgz/-rev/1", None, false),
+            (Method::DELETE, "pkg", None, false),
+        ];
+        let got: Vec<bool> = cases
+            .iter()
+            .map(|(method, path, query, _)| {
+                canonical_package_action(&plain(method.clone(), path, *query))
+            })
+            .collect();
+        let want: Vec<bool> = cases.iter().map(|case| case.3).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_login_start_answer_points_at_the_selected_registry_or_is_refused() {
+        let origin = Url::parse("https://npm.invalid").unwrap();
+        let public = Url::parse("https://fw.example").unwrap();
+        let base = "/registry/npm/3/";
+        let ok = br#"{"loginUrl":"x","doneUrl":"https://npm.invalid/-/v1/login/done"}"#;
+        let mapped = map_login_start(&Bytes::from_static(ok), &origin, &public, base).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&mapped).unwrap();
+        assert_eq!(
+            value["doneUrl"],
+            "https://fw.example/registry/npm/3/-/v1/login/done"
+        );
+        assert_eq!(value["loginUrl"], "x");
+        let refused: Vec<bool> = [
+            &b"not json"[..],
+            br#"{}"#,
+            br#"{"doneUrl":"nope"}"#,
+            br#"{"doneUrl":"http://npm.invalid/-/v1/login/done"}"#,
+            br#"{"doneUrl":"https://evil.invalid/-/v1/login/done"}"#,
+            br#"{"doneUrl":"https://npm.invalid:444/-/v1/login/done"}"#,
+            br#"{"doneUrl":"https://npm.invalid/other"}"#,
+            br#"{"doneUrl":"https://npm.invalid/-/v1/login/done?x=1"}"#,
+            br#"{"doneUrl":"https://npm.invalid/-/v1/login/done#f"}"#,
+        ]
+        .iter()
+        .map(|bad| {
+            matches!(
+                map_login_start(&Bytes::copy_from_slice(bad), &origin, &public, base),
+                Err(ApiError::UpstreamInvalid)
+            )
+        })
+        .collect();
+        assert_eq!(refused, vec![true; 9]);
+    }
+}

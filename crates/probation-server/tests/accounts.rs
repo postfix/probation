@@ -1196,7 +1196,10 @@ async fn turn_totp_on(browser: &mut Browser) -> (String, Vec<String>) {
         .split_whitespace()
         .map(str::to_owned)
         .collect();
-    let code = totp_code(&secret, now_unix() - 30);
+    // The current step: the server (one step of skew) accepts it even after its clock
+    // enters the next step. The step before is refused once that happens. Codes after
+    // this one take the next step (`now_unix() + 30`): this step is used up (T15).
+    let code = totp_code(&secret, now_unix());
     let csrf = setup.csrf();
     let on = browser
         .post_raw("/account/totp/enable", &[("code", &code), ("csrf", &csrf)])
@@ -1374,7 +1377,7 @@ async fn t_portal_auth_session() {
         let wrong = sam.submit("/totp", "/totp", &[("code", "000000")]).await;
         assert!(wrong.has("That code is wrong"), "{}", wrong.body);
     }
-    let code = totp_code(&secret, now_unix());
+    let code = totp_code(&secret, now_unix() + 30);
     let sixth = sam.submit("/totp", "/totp", &[("code", &code)]).await;
     assert!(
         sixth.has(THROTTLED),
@@ -1646,7 +1649,7 @@ async fn t_portal_password_reset() {
     let csrf = waiting.get("/totp").await.csrf();
     let link = reset_link(&fx, "rae@home.test").await;
     choose_password(&mut fx.browser(), &link, "yet another passphrase").await;
-    let code = totp_code(&secret, now_unix());
+    let code = totp_code(&secret, now_unix() + 30);
     let late = waiting
         .post_raw("/totp", &[("code", &code), ("csrf", &csrf)])
         .await;
@@ -2071,7 +2074,7 @@ async fn t_portal_unlink_last_refused() {
         other.get("/account").await.location.as_deref(),
         Some("/signin")
     );
-    let code = totp_code(&secret, now_unix());
+    let code = totp_code(&secret, now_unix() + 30);
     let late = waiting
         .post_raw("/totp", &[("code", &code), ("csrf", &waiting_csrf)])
         .await;
@@ -2912,7 +2915,7 @@ async fn t_portal_delete_restore() {
         .submit(
             "/totp",
             "/totp",
-            &[("code", &totp_code(&secret, now_unix()))],
+            &[("code", &totp_code(&secret, now_unix() + 30))],
         )
         .await;
     assert_eq!(

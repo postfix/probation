@@ -19,8 +19,8 @@ finish() {
   kind export logs "$WORK_DIR/logs/kind" --name "$CLUSTER" >/dev/null 2>&1 || true
   # the policy server's compose stack (LANE=cluster, pull_through_service), if it got that far; its logs go with the lane's
   [ -z "${POLICY_STACK:-}" ] || node "$ROOT/tests/e2e/cluster/policy-server.mjs" down --work "$POLICY_STACK" --logs "$WORK_DIR/logs/policy-stack" >/dev/null 2>&1 || true
-  # the lane's private registry container, if it got that far
-  docker rm -f "$CLUSTER-private-registry" >/dev/null 2>&1 || true
+  # the lane's private registry container and its front, if it got that far
+  docker rm -f "$CLUSTER-private-registry" "$CLUSTER-private-registry-front" >/dev/null 2>&1 || true
   kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
   if [ "$rc" -ne 0 ]; then echo "lane aborted with status $rc after $ran assertion(s)"; exit "$rc"; fi
   echo "assertions ran: $ran, failed: $failed"

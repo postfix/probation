@@ -2268,4 +2268,91 @@ mod tests {
         drop(store);
         task.await.expect("the store stops");
     }
+    /// The unscoped listings (registry 0) answer an unknown project with nothing and a
+    /// committed one with what was stored for it.
+    #[tokio::test]
+    async fn the_unscoped_project_listings_return_first_seen_times_and_pins() {
+        let dir = tempfile::tempdir().expect("a temporary data directory");
+        let (store, task) = fresh(dir.path()).await;
+        assert!(
+            store
+                .list_project_first_seen(Ecosystem::Npm, "widget")
+                .await
+                .expect("a query")
+                .is_empty()
+        );
+        assert!(
+            store
+                .list_project_pins(Ecosystem::Npm, "widget")
+                .await
+                .expect("a query")
+                .is_empty()
+        );
+
+        store
+            .commit_project_refresh(refresh())
+            .await
+            .expect("the seed");
+        store
+            .pin_computed_digests(upsert().id, [1; 32], [2; 64], 10)
+            .await
+            .expect("the pins");
+
+        let seen = store
+            .list_project_first_seen(Ecosystem::Npm, "widget")
+            .await
+            .expect("a query");
+        assert_eq!(seen.get(&upsert().id), Some(&1_000));
+        let pins = store
+            .list_project_pins(Ecosystem::Npm, "widget")
+            .await
+            .expect("a query");
+        // One digest per algorithm pinned: the sha256 and the sha512.
+        assert_eq!(pins.get(&upsert().id).map(Vec::len), Some(2));
+        drop(store);
+        task.await.expect("the store stops");
+    }
+
+    /// A Go publication date only gets later: a refresh carrying an earlier one keeps
+    /// the stored date, a later one replaces it.
+    #[tokio::test]
+    async fn a_go_publication_date_only_moves_forward_across_refreshes() {
+        let dir = tempfile::tempdir().expect("a temporary data directory");
+        let (store, task) = fresh(dir.path()).await;
+        let with = |published: i64| {
+            let mut go = upsert();
+            go.reference.ecosystem = Ecosystem::Go;
+            go.id = ReferenceId::compute(&go.reference);
+            go.publication_micros = Some(published);
+            let mut refresh = refresh();
+            refresh.ecosystem = Ecosystem::Go;
+            refresh.references = vec![go];
+            refresh
+        };
+        let id = with(0).references[0].id;
+
+        for (offered, kept) in [(500, 500), (300, 500), (900, 900)] {
+            store
+                .commit_project_refresh(with(offered))
+                .await
+                .expect("the refresh");
+            let row = store
+                .get_reference(id)
+                .await
+                .expect("a query")
+                .expect("the row");
+            assert_eq!(row.publication_micros, Some(kept), "offered {offered}");
+        }
+        drop(store);
+        task.await.expect("the store stops");
+    }
+
+    /// A queue whose task is gone answers `Closed`, not `Busy`.
+    #[tokio::test]
+    async fn a_queue_with_no_task_behind_it_is_closed() {
+        let (queue, receiver) = mpsc::channel::<StoreCommand>(1);
+        drop(receiver);
+        let answer = send(&queue, |reply| StoreCommand::Probe { reply }).await;
+        assert!(matches!(answer, Err(StoreError::Closed)), "{answer:?}");
+    }
 }

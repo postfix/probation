@@ -1166,4 +1166,59 @@ mod tests {
             "the call went through the proxy"
         );
     }
+
+    /// A management URL with a path prefix and no trailing slash keeps its prefix.
+    #[tokio::test]
+    async fn a_base_url_path_prefix_is_kept_without_a_trailing_slash() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/prefix/api/v1/sync/certificate"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(CertificateAdmission::Refused))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let prefixed = ManagementConfig {
+            url: format!("{}/prefix", server.uri()).parse().unwrap(),
+            token: FirewallToken::new("test-prefix".into()),
+            token_file: "/test/token".into(),
+            key_cache_ttl_seconds: 300.try_into().unwrap(),
+            key_cache_max_entries: 64.try_into().unwrap(),
+            lookup_budget_per_second: 200.try_into().unwrap(),
+            client_lookup_allowance_per_second: 100.try_into().unwrap(),
+            request_timeout_seconds: 5.try_into().unwrap(),
+            sync_margin_seconds: 1.try_into().unwrap(),
+            trusted_proxies: vec![],
+        };
+        let answer = SyncClient::new(&prefixed)
+            .certificate(CertificateAdmissionRequest {
+                registry: RegistryId(1),
+                ecosystem: Ecosystem::Npm,
+                chain: vec![vec![1]],
+            })
+            .await;
+        assert!(matches!(answer, Ok(CertificateAdmission::Refused)));
+        assert_eq!(
+            base_of(&"http://h.example/prefix".parse().unwrap()).path(),
+            "/prefix/"
+        );
+        assert_eq!(
+            base_of(&"http://h.example/prefix/".parse().unwrap()).path(),
+            "/prefix/"
+        );
+    }
+
+    /// An answer past `MAX_ANSWER_BYTES` is refused, never decoded.
+    #[tokio::test]
+    async fn an_answer_past_the_size_bound_is_unreachable() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/sync/certificate"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(vec![b' '; MAX_ANSWER_BYTES + 1]),
+            )
+            .mount(&server)
+            .await;
+        let answer = burst(&client(&server, 20), 1).await.pop().unwrap();
+        assert_eq!(answer.unwrap_err(), CallError::Unreachable);
+    }
 }

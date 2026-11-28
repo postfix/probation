@@ -1512,4 +1512,134 @@ mod tests {
         std::fs::write(dir.path().join(SNAPSHOT), newer).unwrap();
         assert_eq!(read_snapshot(dir.path()).unwrap().cursor, 1);
     }
+    fn unknown(revision: u64) -> KeyLookup {
+        KeyLookup::Unknown { revision }
+    }
+
+    /// A rate change for one kind of account leaves an account of another kind alone.
+    #[test]
+    fn a_limit_change_skips_an_account_of_another_kind() {
+        let cache = KeyCache::new(64, Duration::from_secs(300), clock());
+        let policies = Policies::default();
+        let hash = KeyHash([1; 32]);
+        // `principal` runs as the platform place, which is neither an org nor a personal account.
+        cache.insert(hash, principal(&policies));
+        let change = LimitChange {
+            scope_kind: AccountKind::Org,
+            scope_id: None,
+            rate_per_min: NonZeroU32::new(5),
+            source: LimitSource::Default,
+        };
+        cache.update_limits(&[change], 3);
+        assert_eq!(cache.fresh(&hash).unwrap().rate_limit, None);
+        let mut org = principal(&policies);
+        org.account = PlaceRef {
+            kind: LayerKind::Org,
+            id: 10,
+        };
+        let other = KeyHash([2; 32]);
+        cache.insert(other, org);
+        cache.update_limits(&[change], 4);
+        assert_eq!(cache.fresh(&other).unwrap().rate_limit, NonZeroU32::new(5));
+        assert_eq!(account_kind(PLATFORM), None);
+    }
+
+    /// While the server is down nothing is evicted, so a full shard refuses the insert.
+    #[test]
+    fn a_full_shard_refuses_an_insert_while_the_server_is_down() {
+        let cache = KeyCache::new(SHARDS, Duration::from_secs(300), clock());
+        let policies = Policies::default();
+        let hashes = same_shard();
+        let epoch = cache.epoch();
+        assert!(cache.insert(hashes[0], principal(&policies)));
+        cache.note_server_down();
+        assert!(!cache.insert(hashes[1], principal(&policies)));
+        assert!(matches!(
+            cache.insert_current(hashes[1], principal(&policies), &unknown(0), epoch),
+            Insert::Full
+        ));
+        assert!(matches!(cache.standing(&hashes[1]), Standing::Missing));
+    }
+
+    /// An answer read in an earlier reset epoch is neither cached nor recorded as a refusal.
+    #[test]
+    fn an_answer_from_an_earlier_epoch_is_late() {
+        let cache = KeyCache::new(64, Duration::from_secs(300), clock());
+        let policies = Policies::default();
+        let hash = KeyHash([3; 32]);
+        let stale_epoch = cache.epoch();
+        cache.reset_invalidations(9);
+        assert_ne!(cache.epoch(), stale_epoch);
+        assert!(matches!(
+            cache.insert_current(hash, principal(&policies), &unknown(1), stale_epoch),
+            Insert::Late
+        ));
+        assert!(!cache.refuse_current(hash, Some(UNKNOWN_FOR), None, &unknown(1), stale_epoch));
+        assert!(matches!(cache.standing(&hash), Standing::Missing));
+        let epoch = cache.epoch();
+        assert!(cache.refuse_current(hash, Some(UNKNOWN_FOR), None, &unknown(10), epoch));
+        assert!(matches!(cache.standing(&hash), Standing::Refused(None)));
+    }
+
+    #[test]
+    fn remove_live_drops_only_the_entry_of_that_key() {
+        let cache = KeyCache::new(64, Duration::from_secs(300), clock());
+        let policies = Policies::default();
+        let hash = KeyHash([4; 32]);
+        cache.insert(hash, principal(&policies));
+        cache.remove_live(&hash, KeyId(2));
+        assert!(
+            cache.fresh(&hash).is_some(),
+            "another key's id leaves the entry"
+        );
+        cache.remove_live(&hash, KeyId(1));
+        assert!(cache.fresh(&hash).is_none());
+        // Nothing there, and a refusal there, are both left as they are.
+        cache.remove_live(&hash, KeyId(1));
+        cache.refuse(hash, None, None);
+        cache.remove_live(&hash, KeyId(1));
+        assert!(matches!(cache.standing(&hash), Standing::Refused(None)));
+    }
+
+    /// A `layer` record past its TTL is kept while the held layer was read before it.
+    #[test]
+    fn a_layer_record_outlives_its_ttl_while_the_held_layer_predates_it() {
+        let policies = Policies::default();
+        let _ = principal(&policies);
+        policies.mark_stale(&[PLATFORM], 5);
+        let used = HashSet::from([PLATFORM]);
+        policies.retain(&used, Duration::ZERO);
+        assert_eq!(policies.stale(), vec![PLATFORM]);
+        // A fresher read of the layer makes the expired record droppable.
+        policies.store(
+            LayersResponse {
+                layers: vec![PlaceLayer {
+                    place: PLATFORM,
+                    layer: Layer::empty(LayerKind::Platform),
+                    revision: 1,
+                }],
+                revision: 6,
+            },
+            0,
+        );
+        policies.retain(&used, Duration::ZERO);
+        assert!(policies.stale().is_empty());
+        assert_eq!(clock().now_utc_micros(), 0);
+    }
+
+    /// A panic while a guard was held leaves the data as it was written: `lock` hands it back.
+    #[test]
+    fn a_poisoned_mutex_still_gives_its_data() {
+        let shared = Arc::new(Mutex::new(7u8));
+        let holder = Arc::clone(&shared);
+        let result = std::thread::spawn(move || {
+            let mut guard = holder.lock().unwrap();
+            *guard = 9;
+            panic!("poison the mutex");
+        })
+        .join();
+        assert!(result.is_err());
+        assert!(shared.is_poisoned());
+        assert_eq!(*lock(&shared), 9);
+    }
 }

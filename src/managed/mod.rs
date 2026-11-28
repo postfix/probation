@@ -1719,4 +1719,319 @@ mod tests {
         // "user" with no colon.
         assert_eq!(bearer_or_basic_password(&header("Basic dXNlcg==")), None);
     }
+
+    /// A `Managed` over `data_dir` whose management server is at `url`.
+    fn managed_at(url: &str, data_dir: &Path) -> Managed {
+        let config = ManagementConfig {
+            url: url.parse().unwrap(),
+            token: crate::config::FirewallToken::new("cov-managed-mod".into()),
+            token_file: "/test/token".into(),
+            key_cache_ttl_seconds: 300.try_into().unwrap(),
+            key_cache_max_entries: 64.try_into().unwrap(),
+            lookup_budget_per_second: 100.try_into().unwrap(),
+            client_lookup_allowance_per_second: 100.try_into().unwrap(),
+            request_timeout_seconds: 1.try_into().unwrap(),
+            sync_margin_seconds: 1.try_into().unwrap(),
+            trusted_proxies: vec![],
+        };
+        Managed::new(
+            &config,
+            Duration::from_secs(60),
+            Arc::new(crate::clock::SystemClock),
+            data_dir,
+        )
+    }
+
+    /// A `Managed` that never reaches a server.
+    fn offline(data_dir: &Path) -> Managed {
+        managed_at("http://127.0.0.1:1", data_dir)
+    }
+
+    fn principal_with(key_id: u64) -> Principal {
+        let place = PlaceRef {
+            kind: probation_policy::LayerKind::Org,
+            id: 10,
+        };
+        Principal {
+            authority: None,
+            place,
+            key_id: KeyId(key_id),
+            policy: Arc::new(CompiledPolicy::managed(probation_policy::resolve(&[]))),
+            account: place,
+            rate_limit: None,
+            rate_limit_source: LimitSource::Default,
+            org: Some(OrgId(10)),
+            chain: Arc::from([place]),
+            registry_origin: None,
+            registry_archive_origin: None,
+            registry_resource_prefix: None,
+            registry_token_origin: None,
+            registry_read_authorization: None,
+            registry_trusted: false,
+            registry_private_cidrs: vec![],
+            deletion_scopes: vec![],
+        }
+    }
+
+    fn verdict(decision: Decision) -> PolicyVerdict {
+        PolicyVerdict {
+            decision,
+            layer: Some(probation_policy::LayerKind::Org),
+            would_block: false,
+        }
+    }
+
+    #[test]
+    fn every_denial_has_its_own_activity_rule() {
+        let rules = [
+            (DenyReason::BlockedPackage, "blocked_package"),
+            (DenyReason::BlockedVersion, "blocked_version"),
+            (DenyReason::BlockedDigest, "blocked_digest"),
+            (DenyReason::BlockedByOsv, "osv"),
+            (DenyReason::MalformedTimestamp, "malformed_timestamp"),
+            (DenyReason::FutureTimestamp, "future_timestamp"),
+            (DenyReason::NoTimestamp, "no_timestamp"),
+        ];
+        for (reason, rule) in rules {
+            assert_eq!(deny_rule(reason), rule);
+        }
+    }
+
+    #[test]
+    fn base64_decodes_the_two_symbol_characters() {
+        assert_eq!(
+            base64_decode("+/+/").as_deref(),
+            Some(&[0xfb, 0xff, 0xbf][..])
+        );
+        assert_eq!(
+            base64_decode("-_-_"),
+            None,
+            "the URL-safe alphabet is not standard base64"
+        );
+    }
+
+    #[test]
+    fn only_a_refusal_of_a_real_key_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let managed = offline(dir.path());
+        let deny = verdict(Decision::Deny(DenyReason::BlockedPackage));
+        // A certificate principal has no key row, and an allowed or unavailable verdict is no refusal.
+        managed.record_decision(&principal_with(0), Ecosystem::Npm, "left-pad", None, &deny);
+        for decision in [Decision::Allow, Decision::Unavailable] {
+            managed.record_decision(
+                &principal_with(7),
+                Ecosystem::Npm,
+                "left-pad",
+                None,
+                &verdict(decision),
+            );
+        }
+        assert!(managed.activity().take_batch().events.is_empty());
+        managed.record_decision(
+            &principal_with(7),
+            Ecosystem::Npm,
+            "left-pad",
+            Some("1.0.0"),
+            &deny,
+        );
+        let events = managed.activity().take_batch().events;
+        assert_eq!(events.len(), 1);
+        let queued = &events[0];
+        assert_eq!(queued.event.rule, "blocked_package");
+        assert_eq!(queued.event.package.as_deref(), Some("left-pad"));
+        assert_eq!(queued.event.version.as_deref(), Some("1.0.0"));
+        assert!(queued.event.at.is_some(), "stamped with when it happened");
+    }
+
+    #[test]
+    fn a_long_apply_error_is_cut_on_a_character_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let managed = offline(dir.path());
+        // One byte, then two-byte characters: byte 2048 falls inside one.
+        let error = format!("x{}", "\u{e9}".repeat(1500));
+        managed.note_unreachable(Some(error.clone()));
+        let reported = managed
+            .report(Upstreams {
+                npm: probation_policy::api::Reachability::Ok,
+                pypi: probation_policy::api::Reachability::Ok,
+                osv: probation_policy::api::Reachability::Ok,
+                rubygems: None,
+                cargo: None,
+                go: None,
+                nuget: None,
+                maven: None,
+                conan: None,
+                oci: None,
+            })
+            .last_apply_error
+            .expect("the error is reported");
+        assert!(reported.len() <= MAX_APPLY_ERROR_BYTES);
+        assert_eq!(reported.len(), MAX_APPLY_ERROR_BYTES - 1);
+        assert!(error.starts_with(&reported));
+        assert!(!managed.healthy(), "an undelivered sync is not healthy");
+    }
+
+    #[tokio::test]
+    async fn an_unwritable_data_directory_loses_state_without_failing_the_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone");
+        let managed = offline(&gone);
+        managed.record_decision(
+            &principal_with(7),
+            Ecosystem::Npm,
+            "left-pad",
+            None,
+            &verdict(Decision::Deny(DenyReason::BlockedPackage)),
+        );
+        managed.save_activity();
+        managed.save_snapshot().await;
+        assert!(!gone.exists(), "neither write created the directory");
+        // The settings push is still held in memory and still asks for the restart.
+        managed.settle_settings(
+            crate::config::SettingsState {
+                settings_revision: 7,
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(managed.settings().settings_revision, 7);
+        assert!(managed.restart_pending());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_certificate_is_unauthenticated_and_an_uncharged_admission_spends_no_rate() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/sync/certificate"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(CertificateAdmission::Refused))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let managed = managed_at(&server.uri(), dir.path());
+        assert!(matches!(
+            admit_one(&managed).await,
+            Err(Refusal::Unauthenticated)
+        ));
+        // A granted answer with a one-token rate: uncharged admissions never run it out.
+        let (managed, _hits, _server, _dir) = certificate_fixture(&[], true, Some(1)).await;
+        let peer = VerifiedPeer {
+            chain: Arc::from(vec![vec![1u8]]),
+        };
+        for _ in 0..3 {
+            managed
+                .admit_certificate(
+                    &peer,
+                    RegistryId(4),
+                    Ecosystem::Npm,
+                    "127.0.0.1".parse().unwrap(),
+                    &HeaderMap::new(),
+                    false,
+                )
+                .await
+                .expect("an uncharged admission");
+        }
+        assert!(
+            admit_one(&managed).await.is_ok(),
+            "the one token is still there"
+        );
+    }
+
+    #[test]
+    fn a_restart_restores_only_the_keys_whose_chain_still_compiles() {
+        use probation_policy::{Layer, LayerKind};
+        let platform = PlaceRef {
+            kind: LayerKind::Platform,
+            id: 1,
+        };
+        let org = PlaceRef {
+            kind: LayerKind::Org,
+            id: 10,
+        };
+        let unheld = PlaceRef {
+            kind: LayerKind::Org,
+            id: 99,
+        };
+        let key = |byte: u8, chain: Vec<PlaceRef>| cache::SavedKey {
+            hash: KeyHash([byte; 32]),
+            place: *chain.last().unwrap(),
+            key_id: KeyId(u64::from(byte)),
+            account: org,
+            rate_limit: None,
+            rate_limit_source: LimitSource::Default,
+            org: Some(OrgId(10)),
+            chain,
+        };
+        let saved_layer = |place: PlaceRef| cache::SavedLayer {
+            place,
+            revision: 1,
+            read_at: 1,
+            stale: false,
+            layer: Layer::empty(place.kind),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        cache::write_snapshot(
+            dir.path(),
+            &Snapshot {
+                version: cache::SNAPSHOT_VERSION,
+                cursor: 5,
+                keys: vec![key(1, vec![platform, org]), key(2, vec![platform, unheld])],
+                layers: vec![saved_layer(platform), saved_layer(org)],
+                network_lock: vec![],
+            },
+        )
+        .unwrap();
+        let managed = offline(dir.path());
+        assert!(managed.ready(), "a snapshot makes the firewall ready");
+        let kept = managed.cache.stale(&KeyHash([1; 32])).expect("restored");
+        assert_eq!(kept.key_id, KeyId(1));
+        assert!(
+            managed.cache.stale(&KeyHash([2; 32])).is_none(),
+            "a chain naming a layer nobody holds is not restored"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_written_push_asks_the_process_to_restart_and_a_hold_is_recorded_with_its_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let managed = offline(dir.path());
+        assert!(!managed.restart_pending());
+        managed.settle_settings(crate::config::SettingsState::default(), true);
+        managed.restart_requested().await;
+        assert!(managed.restart_pending());
+        managed.record_decision(
+            &principal_with(7),
+            Ecosystem::Npm,
+            "left-pad",
+            Some("1.0.0"),
+            &verdict(Decision::Hold {
+                eligible_at_micros: 86_400_000_000,
+            }),
+        );
+        let events = managed.activity().take_batch().events;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event.rule, "freeze");
+        assert_eq!(events[0].event.result, ActivityResult::Held);
+        assert_eq!(
+            events[0].event.eligible_at.as_deref(),
+            Some("1970-01-02T00:00:00Z")
+        );
+    }
+
+    /// A panic while a guard was held leaves the data as it was written: `lock` hands it back.
+    #[test]
+    fn a_poisoned_mutex_still_gives_its_data() {
+        let shared = Arc::new(Mutex::new(7u8));
+        let holder = Arc::clone(&shared);
+        let result = std::thread::spawn(move || {
+            let mut guard = holder.lock().unwrap();
+            *guard = 9;
+            panic!("poison the mutex");
+        })
+        .join();
+        assert!(result.is_err());
+        assert!(shared.is_poisoned());
+        assert_eq!(*lock(&shared), 9);
+    }
 }

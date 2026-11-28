@@ -674,4 +674,93 @@ mod tests {
             "the preserved marker still permits exactly one DELETE"
         );
     }
+
+    #[tokio::test]
+    async fn damaged_lease_rows_are_reported_as_corrupt_never_served() {
+        let dir = tempfile::tempdir().expect("disk-backed test directory");
+        let opened = startup::open_and_recover(dir.path())
+            .await
+            .expect("open store");
+        let mut connection = opened.connection.expect("fresh database");
+        let id = ReferenceId::from_bytes([1; 32]);
+        // The URL column holds text, not sealed bytes.
+        connection
+            .execute("INSERT INTO npm_unpublish_leases VALUES (1, 10, ?1, 'p', '1.0.0', 'p.tgz', 'plain text', 1000, NULL, 0)", (id.as_bytes().to_vec(),))
+            .await
+            .unwrap();
+        assert!(matches!(
+            get(&mut connection, 1, 10, id, 0).await,
+            Err(StoreError::Corrupt(_))
+        ));
+        assert!(matches!(
+            list_package(&mut connection, 1, 10, "p", 0).await,
+            Err(StoreError::Corrupt(_))
+        ));
+        // A reference ID that is not 32 bytes cannot be listed or re-listed.
+        connection
+            .execute("INSERT INTO npm_unpublish_leases VALUES (1, 11, x'0102', 'q', '1.0.0', 'q.tgz', x'01', 1000, NULL, 0)", ())
+            .await
+            .unwrap();
+        assert!(matches!(
+            list_package(&mut connection, 1, 11, "q", 0).await,
+            Err(StoreError::Corrupt(_))
+        ));
+        assert!(matches!(
+            commit(&mut connection, 1, 11, "q", &[], 0).await,
+            Err(StoreError::Corrupt(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_batch_naming_another_member_or_package_is_refused_whole() {
+        let dir = tempfile::tempdir().expect("disk-backed test directory");
+        let opened = startup::open_and_recover(dir.path())
+            .await
+            .expect("open store");
+        let mut connection = opened.connection.expect("fresh database");
+        let stray = lease(1, 99, 2);
+        assert!(matches!(
+            commit(
+                &mut connection,
+                1,
+                10,
+                "quota-test",
+                &[lease(1, 10, 1), stray],
+                0
+            )
+            .await,
+            Err(StoreError::Corrupt(_))
+        ));
+        assert!(
+            get(&mut connection, 1, 10, ReferenceId::from_bytes([1; 32]), 0)
+                .await
+                .unwrap()
+                .is_none(),
+            "nothing from the refused batch is stored"
+        );
+    }
+
+    #[tokio::test]
+    async fn relisting_a_known_reference_refreshes_its_url_and_expiry_in_place() {
+        let dir = tempfile::tempdir().expect("disk-backed test directory");
+        let opened = startup::open_and_recover(dir.path())
+            .await
+            .expect("open store");
+        let mut connection = opened.connection.expect("fresh database");
+        let id = ReferenceId::from_bytes([1; 32]);
+        commit(&mut connection, 1, 10, "quota-test", &[lease(1, 10, 1)], 0)
+            .await
+            .unwrap();
+        let mut renewed = lease(1, 10, 1);
+        renewed.sealed_url = vec![7, 7];
+        renewed.expires_at_micros = 5000;
+        commit(&mut connection, 1, 10, "quota-test", &[renewed], 1)
+            .await
+            .unwrap();
+        let got = get(&mut connection, 1, 10, id, 2000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((got.sealed_url, got.expires_at_micros), (vec![7, 7], 5000));
+    }
 }

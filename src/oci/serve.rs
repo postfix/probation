@@ -2881,6 +2881,119 @@ mod tests {
     }
 
     #[test]
+    fn a_default_shared_state_starts_empty() {
+        let shared = Shared::default();
+        assert!(lock(&shared.exists).is_empty() && lock(&shared.registered).is_empty());
+    }
+
+    /// A peer is an owner by its address: an IPv4 address by itself, an IPv6 one by its /64, an IPv4-mapped IPv6 one as its IPv4.
+    #[test]
+    fn a_peers_owner_is_its_address_or_its_v6_prefix() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        let v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        assert_eq!(owner_of_peer(Some(v4)), owner_of_peer(Some(v4)));
+        assert_ne!(
+            owner_of_peer(Some(v4)),
+            owner_of_peer(Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))))
+        );
+        assert_eq!(
+            owner_of_peer(Some(v4)),
+            owner_of_peer(Some(IpAddr::V6(
+                Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped()
+            ))),
+            "a mapped address is the IPv4 address"
+        );
+        let a = IpAddr::V6("2001:db8:1:2:aaaa::1".parse::<Ipv6Addr>().unwrap());
+        let same_prefix = IpAddr::V6("2001:db8:1:2:bbbb::9".parse::<Ipv6Addr>().unwrap());
+        let other_prefix = IpAddr::V6("2001:db8:1:3:aaaa::1".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(owner_of_peer(Some(a)), owner_of_peer(Some(same_prefix)));
+        assert_ne!(owner_of_peer(Some(a)), owner_of_peer(Some(other_prefix)));
+        assert_ne!(owner_of_peer(Some(a)), owner_of_peer(None));
+    }
+
+    /// Room is made by dropping the oldest entries; a cap of zero empties the table instead of looping.
+    #[test]
+    fn room_is_made_by_dropping_the_oldest_entries() {
+        let start = Instant::now();
+        let mut map: HashMap<u32, Instant> = (0..4)
+            .map(|n| (n, start + Duration::from_secs(u64::from(n))))
+            .collect();
+        make_room(&mut map, 3, |at| *at);
+        let mut kept: Vec<u32> = map.keys().copied().collect();
+        kept.sort_unstable();
+        assert_eq!(kept, [2, 3], "room for one more means the two oldest went");
+        make_room(&mut map, 0, |at| *at);
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn a_challenge_parameter_may_be_unquoted_and_an_unknown_one_is_ignored() {
+        let (challenge, scope) = parse_challenge(&[
+            "Basic realm=\"x\"",
+            "Bearer realm=https://auth.example/token,service=reg,extra=1,scope=repository:a/b:pull",
+        ])
+        .unwrap();
+        assert!(
+            matches!(challenge, Challenge::Bearer { ref realm, ref service } if realm.as_str() == "https://auth.example/token" && service.as_deref() == Some("reg"))
+        );
+        assert_eq!(scope.as_deref(), Some("repository:a/b:pull"));
+        assert!(
+            parse_challenge(&["Bearer realm=\"unterminated"]).is_none(),
+            "an unterminated quote is no challenge"
+        );
+    }
+
+    #[test]
+    fn a_long_hmac_key_is_hashed_first() {
+        // RFC 4231 test case 6: a 131-byte key.
+        let tag = hmac_sha256(
+            &[0xaa; 131],
+            b"Test Using Larger Than Block-Size Key - Hash Key First",
+        );
+        assert_eq!(
+            hex::encode(tag),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[test]
+    fn a_firewall_token_is_checked_only_when_it_is_one() {
+        assert!(check_local_token(None).is_ok());
+        assert!(check_local_token(Some("Bearer someone-elses")).is_ok());
+        assert!(check_local_token(Some("Basic abc")).is_ok());
+        assert!(matches!(
+            check_local_token(Some(&format!("Bearer {LOCAL_TOKEN_PREFIX}garbage"))),
+            Err(ApiError::Unauthenticated)
+        ));
+        let good = mint_local_token(&[3u8; 32], 9, "org:1", 1);
+        assert!(check_local_token(Some(&format!("Bearer {good}"))).is_ok());
+    }
+
+    #[test]
+    fn only_a_manifest_or_index_media_type_is_served_as_its_own() {
+        for own in [
+            "application/vnd.docker.distribution.manifest.v2+json",
+            "application/vnd.docker.distribution.manifest.v1+prettyjws",
+            "application/vnd.oci.image.index.v1+json",
+            "application/json",
+        ] {
+            assert_eq!(served_media_type(&format!("{own}; charset=utf-8")), own);
+        }
+        for other in [
+            "application/vnd.docker.image.rootfs.diff.tar",
+            "application/vnd.oci.image.layer.v1.tar",
+            "text/html",
+        ] {
+            assert_eq!(served_media_type(other), "application/json", "{other}");
+        }
+    }
+
+    #[test]
+    fn a_scope_without_actions_is_no_scope() {
+        assert!(!scope_ok("repository:alpine"));
+    }
+
+    #[test]
     fn a_scope_is_a_repository_and_its_actions() {
         assert!(scope_ok("repository:library/alpine:pull"));
         assert!(scope_ok("repository:a/b:pull,push"));
