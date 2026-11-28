@@ -2288,6 +2288,103 @@ fn rollback_removes_a_default_directory_only_when_the_installer_made_it_and_it_i
     );
 }
 
+/// Run 46185065802: `kubectl run --rm -i` lost the stdout of a probe pod that exited before the attach (curl answered, the output was empty,
+/// "refused by the service" failed). `pod_probe` creates the pod, waits for its phase, reads the logs and takes curl's exit status from the
+/// container status; a pod that never completes is status 125, which is not a drop.
+#[test]
+fn the_kind_lane_pod_probe_reads_logs_and_exit_status_without_attaching() {
+    let cluster = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e/cluster");
+    // No probe in the lane scripts may use the attach-based capture, and the image stays pinned by digest.
+    for f in ["run-kind-lane.sh", "lane-lib.sh", "registry-lib.sh"] {
+        let src = std::fs::read_to_string(cluster.join(f)).unwrap();
+        for line in src
+            .lines()
+            .filter(|l| l.contains("kubectl run") && !l.trim_start().starts_with('#'))
+        {
+            assert!(
+                !line.contains(" -i ") && !line.contains("--rm"),
+                "{f}: an attach-based pod probe loses output: {line}"
+            );
+        }
+    }
+    let lane = std::fs::read_to_string(cluster.join("run-kind-lane.sh")).unwrap();
+    assert!(lane.contains("PROBE_IMAGE=docker.io/curlimages/curl@sha256:"));
+    assert!(lane.contains("hostpod3) pod_probe") && lane.contains("pod3) pod_probe"));
+
+    let lib = cluster.join("lane-lib.sh");
+    let work = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(work.path().join("logs")).unwrap();
+    // kubectl: `run` fails when KRUN_FAIL is set; the phase, the container's exit code and the logs come from the environment.
+    let kubectl = work.path().join("kubectl");
+    std::fs::write(&kubectl, "#!/bin/sh\necho \"kubectl $*\" >> \"$WORK_DIR/kubectl.log\"\ncase \"$*\" in\n *\"run \"*) [ -z \"${KRUN_FAIL:-}\" ]; exit $? ;;\n *exitCode*) printf '%s' \"${CODE:-}\" ;;\n *phase*) printf '%s' \"${PHASE:-}\" ;;\n *\"logs \"*) printf '%s' \"${KOUT:-}\"; exit \"${KLOGS_RC:-0}\" ;;\nesac\nexit 0\n").unwrap();
+    std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        work.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    // (env, expected output, expected status)
+    let refusal = r#"{"error":"NETWORK_NOT_ALLOWED"}"#;
+    type Case<'a> = (&'a [(&'a str, &'a str)], &'a str, i32);
+    let cases: [Case; 7] = [
+        (
+            &[("PHASE", "Succeeded"), ("CODE", "0"), ("KOUT", refusal)],
+            refusal,
+            0,
+        ),
+        (&[("PHASE", "Failed"), ("CODE", "28")], "", 28),
+        (&[("PHASE", "Failed"), ("CODE", "7")], "", 7),
+        // never completes: not a drop
+        (&[("PHASE", "Pending")], "", 125),
+        // cannot be created
+        (
+            &[("PHASE", "Succeeded"), ("CODE", "0"), ("KRUN_FAIL", "1")],
+            "",
+            125,
+        ),
+        // no exit code recorded
+        (
+            &[("PHASE", "Succeeded"), ("CODE", ""), ("KOUT", "x")],
+            "",
+            125,
+        ),
+        // logs unreadable
+        (
+            &[("PHASE", "Succeeded"), ("CODE", "0"), ("KLOGS_RC", "1")],
+            "",
+            125,
+        ),
+    ];
+    for (env, want_out, want_rc) in cases {
+        let script = format!(
+            "set -euo pipefail\n. '{}'\nPROBE_IMAGE=img PROBE_BUDGET=1 POLL_SECONDS=0.01\nrc=0; out=$(pod_probe '{{}}' 'curl x') || rc=$?\nprintf '%s' \"$out\"; exit \"$rc\"",
+            lib.display()
+        );
+        let o = Command::new("bash")
+            .arg("-c")
+            .arg(script)
+            .env("PATH", &path)
+            .env("WORK_DIR", work.path())
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(want_rc), "{env:?}");
+        assert_eq!(String::from_utf8_lossy(&o.stdout), want_out, "{env:?}");
+    }
+    // The pod is deleted afterwards, and the helper's 125 is no drop for the lane's assertions.
+    let log = std::fs::read_to_string(work.path().join("kubectl.log")).unwrap();
+    assert!(log.contains("delete pod -n default probe-"), "{log}");
+    let drop = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            ". '{}'; no_answer_status 125 && exit 1; no_answer_status 28",
+            lib.display()
+        ))
+        .status()
+        .unwrap();
+    assert!(drop.success());
+}
+
 /// M3/L7: the lane's assertion helpers (tests/e2e/cluster/lane-lib.sh) decide on what `probe` prints; each is driven with stub output, and a
 /// wrong outcome makes it fail. The empty-run branch of `finish` is driven too.
 #[test]

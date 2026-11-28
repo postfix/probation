@@ -40,6 +40,20 @@ dropped_or_refused() { local out rc=0; out=$(probe "$@") || rc=$?; if grep -q NE
 # The address the service says it saw: the refusal names it ("this API key may not be used from ADDRESS").
 source_seen() { local out; out=$(probe "$@" || true); sed -n 's/.*may not be used from \([0-9A-Fa-f:.]*\).*/\1/p' <<<"$out" | sed -n 1p; }
 source_is() { local want=$1; shift; [ "$(source_seen "$@")" = "$want" ]; }
+# A probe pod run to completion WITHOUT attaching: `kubectl run --rm -i` loses the stdout of a container that exits before the attach is made
+# (run 46185065802: curl answered, the output was empty). The pod is created, waited for (bounded) to reach Succeeded or Failed, its logs are read
+# and curl's own exit status is taken from the container status. A pod that never completes (or whose status or logs cannot be read) returns 125,
+# which no_answer_status rejects: a probe that could not run is not a drop. pod_probe OVERRIDES COMMAND (needs PROBE_IMAGE).
+pod_done() { case $(kubectl get pod -n default "$1" -o jsonpath='{.status.phase}' 2>/dev/null) in Succeeded|Failed) return 0 ;; *) return 1 ;; esac; }
+pod_probe() {
+  local name="probe-$RANDOM" rc=125 code out
+  if kubectl run "$name" -n default --restart=Never --image="$PROBE_IMAGE" --overrides="$1" -- sh -c "$2" >/dev/null 2>&1 && wait_until "${PROBE_BUDGET:-120}" pod_done "$name"; then
+    code=$(kubectl get pod -n default "$name" -o jsonpath='{.status.containerStatuses[0].state.terminated.exitCode}' 2>/dev/null) || code=
+    if out=$(kubectl logs -n default "$name" 2>/dev/null) && [[ $code =~ ^[0-9]+$ ]]; then printf '%s' "$out"; rc=$code; fi
+  fi
+  kubectl delete pod -n default "$name" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  return "$rc"
+}
 node_ip() { docker inspect -f '{{ .NetworkSettings.Networks.kind.IPAddress }}' "$1"; } # a container's address on the kind network
 # Bounded wait for a node's CRI (a kind node's containerd) to answer.
 wait_cri() { local i; for i in $(seq 1 60); do docker exec "$1" crictl info >/dev/null 2>&1 && return 0; sleep 2; done; return 1; }

@@ -289,14 +289,15 @@ expect "admission: a second Service is refused by the policy" bash -c "kubectl -
 #     address); only then does it probe the APPROVED node's NodePort from outside: the same masquerade gives worker 2's address, which is in
 #     allowed_peer_cidrs, and the service ADMITS the outsider. The SNAT address is observed, not assumed: on a CNI that masquerades with another address
 #     the first assertion fails and says so.
+PROBE_IMAGE=docker.io/curlimages/curl@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69 # the pinned curl image of the pod probes
 probe() { # probe FROM ADDRESS
   local from=$1 address=$2
   local cmd="curl -sk --max-time 10 --resolve $ENDPOINT_NAME:$NODEPORT:$address https://$ENDPOINT_NAME:$NODEPORT/v2/"
   case $from in
     runner) bash -c "$cmd" ;;
     node:*) docker exec "${from#node:}" sh -c "$cmd" ;;
-    hostpod3) kubectl run "probe-$RANDOM" -n default --rm -i --quiet --restart=Never --image=docker.io/curlimages/curl@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69 --overrides="{\"spec\":{\"hostNetwork\":true,\"nodeName\":\"$W3\"}}" -- sh -c "$cmd" ;;
-    pod3) kubectl run "probe-$RANDOM" -n default --rm -i --quiet --restart=Never --image=docker.io/curlimages/curl@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69 --overrides="{\"spec\":{\"nodeName\":\"$W3\"}}" -- sh -c "$cmd" ;;
+    hostpod3) pod_probe "{\"spec\":{\"hostNetwork\":true,\"nodeName\":\"$W3\"}}" "$cmd" ;;
+    pod3) pod_probe "{\"spec\":{\"nodeName\":\"$W3\"}}" "$cmd" ;;
   esac
 }
 # Phase B, the NetworkPolicy in force: an unapproved source never gets an answer from the service (dropped, or refused by it); the approved node does.
