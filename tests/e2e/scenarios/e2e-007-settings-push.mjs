@@ -241,7 +241,7 @@ async function systemdFirewall(h, o, operator) {
     "-v", `${join(dir, "dropin")}:/etc/systemd/system/probation.service.d:ro`, tag]);
   const host = {
     exec: (...argv) => o.engine(["exec", container, ...argv], { check: false }),
-    rm: () => o.engine(["rm", "-f", "-t", "5", container], { check: false }),
+    rm: () => h.stack.remove([container], 5),
   };
   await h.waitFor("the systemd firewall is ready", async () => (await o.inside("http://firewall-systemd:8080/health/ready")) === 200, { timeout: 6 * h.syncInterval * 1000 });
   return host;

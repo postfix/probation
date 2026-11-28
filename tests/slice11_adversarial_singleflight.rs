@@ -634,7 +634,8 @@ async fn many_late_subscribers_never_hang_on_an_already_resolved_refresh() {
 /// the memory cache — two steps with no `.await` between them, so only genuine
 /// cross-thread parallelism can land a new cold request in that window. The burst loop
 /// hammers that boundary with a real multi-thread runtime and many repetitions, looking
-/// for *more* than one upstream call inside a single TTL window.
+/// for *more* than one upstream call inside a single TTL window. The two orders that
+/// window has are each forced deterministically by the `Caller` tests below.
 ///
 /// **The lower bound**, and this is the half that witnesses `finish()`. The bound above
 /// is blind to `Resolution::drop` losing its `self.flight.finish(...)` call: without it
@@ -754,6 +755,228 @@ async fn ttl_expiry_bursts_never_cause_more_than_one_refresh_per_window() {
     );
 
     drop(held);
+    drop(app);
+    harness.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// The same window as the burst above, forced at each of its two orders with the
+// `test-support` pause points instead of raced, on both metadata callers.
+// ---------------------------------------------------------------------------
+
+/// The two `refresh_coalesced` callers, so each forced order runs on both.
+#[derive(Clone, Copy, Debug)]
+enum Caller {
+    Npm,
+    PyPi,
+}
+
+impl Caller {
+    fn path(self, name: &str) -> String {
+        match self {
+            Caller::Npm => npm_upstream_path(name),
+            Caller::PyPi => pypi_upstream_path(name),
+        }
+    }
+
+    fn document(self, name: &str) -> String {
+        match self {
+            Caller::Npm => npm_document(name, "1.0.0"),
+            Caller::PyPi => bard_document(name),
+        }
+    }
+
+    async fn ensure(self, app: &probation::App, name: &str) -> Result<(), ApiError> {
+        match self {
+            Caller::Npm => probation::npm::ensure_fresh_project(app, name)
+                .await
+                .map(drop),
+            Caller::PyPi => probation::pypi::ensure_fresh_project(app, name)
+                .await
+                .map(drop),
+        }
+    }
+}
+
+/// A primed project whose TTL has just expired, and the upstream call count so far.
+async fn expired_project(caller: Caller, name: &str) -> (Harness, String, usize) {
+    let path = caller.path(name);
+    let harness = harness(NOW, &[(&path, FakeAnswer::Body(caller.document(name)))]).await;
+    caller
+        .ensure(&harness.server.app(), name)
+        .await
+        .expect("the priming request succeeds");
+    harness.advance_seconds(ONE_DAY as i64 + 1);
+    let before = harness.metadata_calls(&path);
+    (harness, path, before)
+}
+
+/// Order 1: a cold request arrives after the leader's refresh has answered and retired
+/// its slot, but before the leader's own code has gone on past it. Nothing is in flight
+/// any more, so that request starts a refresh of its own unless the refreshed project
+/// was already in the memory cache by the time the slot went away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_after_the_slot_retires_finds_the_refreshed_project_in_the_cache() {
+    for caller in [Caller::Npm, Caller::PyPi] {
+        let name = "retired-slot-widget";
+        let (harness, path, before) = expired_project(caller, name).await;
+        let app = harness.server.app();
+        let key = ProjectKey::new(
+            match caller {
+                Caller::Npm => Ecosystem::Npm,
+                Caller::PyPi => Ecosystem::PyPi,
+            },
+            name,
+        );
+
+        let held = probation::pause::arm("after coalesced refresh", name);
+        let leader = {
+            let app = Arc::clone(&app);
+            tokio::spawn(async move { caller.ensure(&app, name).await })
+        };
+        tokio::time::timeout(PATIENCE, held.reached())
+            .await
+            .expect("the leader reaches the end of its refresh");
+        assert!(
+            !app.downloads.metadata().in_flight(&key),
+            "{caller:?}: the leader's slot is retired once its refresh has answered"
+        );
+
+        tokio::time::timeout(PATIENCE, caller.ensure(&app, name))
+            .await
+            .expect("the cold request is not wedged")
+            .expect("the cold request resolves");
+        held.release();
+        tokio::time::timeout(PATIENCE, leader)
+            .await
+            .expect("the leader finishes")
+            .expect("the leader task finishes")
+            .expect("the leader's refresh succeeds");
+
+        let calls = harness.metadata_calls(&path) - before;
+        assert_eq!(
+            calls, 1,
+            "{caller:?}: {calls} upstream calls for one TTL-expiry window — the leader \
+             retired its slot before it filled the memory cache, so a request in between \
+             found neither and refreshed again"
+        );
+        drop(app);
+        harness.shutdown().await;
+    }
+}
+
+/// Order 2: a cold request reads the expired cache entry, and the whole refresh — answer,
+/// slot retirement and cache fill — happens before it reaches the in-flight table. It
+/// then leads a slot of its own, and must find that the project it read stale is fresh
+/// now instead of asking upstream a second time in the same window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_read_the_cache_before_a_refresh_finished_does_not_repeat_it() {
+    for caller in [Caller::Npm, Caller::PyPi] {
+        let name = "late-joiner-widget";
+        let (harness, path, before) = expired_project(caller, name).await;
+        let app = harness.server.app();
+
+        let held = probation::pause::arm("before refresh join", name);
+        let late = {
+            let app = Arc::clone(&app);
+            tokio::spawn(async move { caller.ensure(&app, name).await })
+        };
+        tokio::time::timeout(PATIENCE, held.reached())
+            .await
+            .expect("the late request has read the expired entry");
+
+        tokio::time::timeout(PATIENCE, caller.ensure(&app, name))
+            .await
+            .expect("the refreshing request is not wedged")
+            .expect("the refreshing request resolves");
+        assert_eq!(harness.metadata_calls(&path) - before, 1);
+
+        held.release();
+        tokio::time::timeout(PATIENCE, late)
+            .await
+            .expect("the late request finishes")
+            .expect("the late request task finishes")
+            .expect("the late request resolves");
+
+        let calls = harness.metadata_calls(&path) - before;
+        assert_eq!(
+            calls, 1,
+            "{caller:?}: {calls} upstream calls for one TTL-expiry window — a request that \
+             read the cache before the refresh finished led a second refresh instead of \
+             finding the refreshed project once it held the slot"
+        );
+        drop(app);
+        harness.shutdown().await;
+    }
+}
+
+/// The same order on the transfer table. A request read its reference row before the
+/// first download of it committed a content mapping, and reaches the table only after
+/// that download answered and retired its slot. It then leads a slot of its own, and
+/// must serve the bytes the first one published instead of downloading them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transfer_that_read_its_row_before_a_download_finished_does_not_repeat_it() {
+    const NAME: &str = "late-transfer-widget";
+    const VERSION: &str = "1.0.0";
+    let filename = format!("{NAME}-{VERSION}.tgz");
+    let npm_path = npm_upstream_path(NAME);
+    let artifact_path = npm_artifact_upstream_path(NAME, &filename);
+    let harness = harness(
+        NOW,
+        &[
+            (&npm_path, FakeAnswer::Body(npm_document(NAME, VERSION))),
+            (&artifact_path, FakeAnswer::Body("the-bytes".to_owned())),
+        ],
+    )
+    .await;
+    let app = harness.server.app();
+
+    let document = harness.server.json(&format!("/npm/{NAME}")).await;
+    let rel_path = common::artifact_path(&document, VERSION);
+    let id_hex = rel_path
+        .split('/')
+        .nth(3)
+        .expect("the artifact path has a reference id");
+    let reference_id =
+        probation::store::rows::ReferenceId::parse_hex(id_hex).expect("hex reference id");
+    // What a request reads before any download: no content mapping yet.
+    let row = app
+        .store()
+        .get_reference(reference_id)
+        .await
+        .expect("the reference query")
+        .expect("the reference was committed");
+    assert!(row.content_key.is_none());
+
+    let held = probation::pause::arm("before transfer join", &filename);
+    let late = {
+        let (app, row) = (Arc::clone(&app), row.clone());
+        tokio::spawn(async move { probation::artifacts::download::fetch(&app, &row).await })
+    };
+    tokio::time::timeout(PATIENCE, held.reached())
+        .await
+        .expect("the late request read its row and stopped before the table");
+
+    let first = tokio::time::timeout(PATIENCE, probation::artifacts::download::fetch(&app, &row))
+        .await
+        .expect("the first download is not wedged")
+        .expect("the first download succeeds");
+    assert_eq!(harness.metadata_calls(&artifact_path), 1);
+
+    held.release();
+    let second = tokio::time::timeout(PATIENCE, late)
+        .await
+        .expect("the late request finishes")
+        .expect("the late request task finishes")
+        .expect("the late request is served");
+    assert_eq!(second.key, first.key, "the same published bytes");
+    let calls = harness.metadata_calls(&artifact_path);
+    assert_eq!(
+        calls, 1,
+        "{calls} downloads of one reference: a request that read its row before the first \
+         download committed led a second download instead of finding the published bytes"
+    );
+
     drop(app);
     harness.shutdown().await;
 }

@@ -131,6 +131,10 @@ export function helpers(stack, { log = console.log } = {}) {
       org ??= kind === "org" ? h.unique("Org") : undefined;
       let page = await portal.submit("/signup", "/signup", { email, password: randomBytes(18).toString("base64url"), kind, org_name: org ?? "" });
       expect(page.status === 200, `sign-up: ${page.status}\n${page.body}`);
+      // The server counts the sign-up's mail against this person's own address (README, Stack start). A proxy hop that
+      // hides it puts every person on one address, and the 21st mail in 15 minutes is silently not sent.
+      const counted = stack.sql(`SELECT string_agg(DISTINCT subject, ', ') FROM sign_in_failures WHERE scope = 'ip' AND at > now() - interval '15 minutes'`);
+      expect(counted.split(", ").includes(`mail ${portal.clientIp}`), `sign-up mail not counted against ${portal.clientIp}; the server saw: ${counted}`);
       const link = await h.mail.link(email, /^\/verify-email$/);
       page = await portal.get(link.pathname + link.search);
       page = await portal.post("/verify-email", { csrf: hidden(page.body, "csrf"), token: link.searchParams.get("token"), new: password, again: password });
@@ -153,8 +157,8 @@ export function helpers(stack, { log = console.log } = {}) {
       expect(page.status === 200, `create key: ${page.status}\n${page.body}`);
       return {
         key: between(page.body, '<code id="new-key">', "</code>"),
-        npmrc: `registry=${between(page.body, "<pre>registry=", "</pre>")}\n`,
-        pipConf: `[global]${between(page.body, "<pre>[global]", "</pre>")}\n`,
+        npmrc: `registry=${between(page.body, "<pre tabindex=\"0\">registry=", "</pre>")}\n`,
+        pipConf: `[global]${between(page.body, "<pre tabindex=\"0\">[global]", "</pre>")}\n`,
       };
     },
 

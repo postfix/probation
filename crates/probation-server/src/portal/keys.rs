@@ -349,3 +349,38 @@ pub(crate) async fn create_service(
         Err(KeyError::Store(err)) => unavailable(err),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A11Y-axe `scrollable-region-focusable` (WCAG 2.1.1): every setup block of a key shown
+    /// once scrolls sideways when its lines are longer than the page, so each one is a Tab
+    /// stop a keyboard user can scroll with the arrow keys.
+    #[test]
+    fn setup_blocks_of_a_new_key_are_keyboard_scrollable() {
+        let page = KeysPage {
+            top: None,
+            title: "API keys",
+            csrf: String::new(),
+            view: Some(KeysView {
+                account: "Acme".to_owned(),
+                own: Vec::new(),
+                service: None,
+                new_key: Some("pk_0123456789abcdef0123456789abcdef".to_owned()),
+                error: None,
+                firewall: ("https".to_owned(), "firewall.example.test".to_owned()),
+            }),
+        }
+        .render()
+        .unwrap();
+        let blocks: Vec<&str> = page
+            .match_indices("<pre")
+            .map(|(at, _)| &page[at..at + page[at..].find('>').unwrap() + 1])
+            .collect();
+        assert!(blocks.len() >= 10, "{page}");
+        for tag in blocks {
+            assert!(tag.contains(r#"tabindex="0""#), "{tag} is not a Tab stop");
+        }
+    }
+}

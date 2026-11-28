@@ -303,3 +303,49 @@ async fn a_signature_certificate_is_not_found_when_the_registrys_index_is_gone()
     );
     h.server.shutdown().await;
 }
+
+/// One request refreshes a registration while the others wait on its gate and then use the
+/// documents it shared. A request that arrives once that refresh has released the gate finds
+/// no refresh to wait for, so the documents must already be shared by then, or it fetches the
+/// registration a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_after_the_registration_gate_opens_finds_the_documents_it_guarded() {
+    let h = harness(0).await;
+    let id = "gate.pkg";
+    serve_pages(&h, id, &[vec![("1.0.0", OLD)]], &[]);
+    let app = h.server.app();
+    let root = Url::parse("http://localhost/nuget/").unwrap();
+
+    let held = probation::pause::arm("after registration refresh", id);
+    let first = {
+        let (app, root) = (Arc::clone(&app), root.clone());
+        tokio::spawn(async move {
+            probation::nuget::serve::serve_registration_index(&app, None, id, 0, &root)
+                .await
+                .map(drop)
+        })
+    };
+    held.reached().await;
+
+    probation::nuget::serve::serve_registration_index(&app, None, id, 0, &root)
+        .await
+        .expect("the second request is served");
+    held.release();
+    first
+        .await
+        .unwrap()
+        .expect("the refreshing request is served");
+
+    let registration = format!("{REG}{id}/index.json");
+    let calls = h
+        .registry
+        .calls()
+        .iter()
+        .filter(|url| url.path() == registration)
+        .count();
+    assert_eq!(
+        calls, 1,
+        "{calls} registration fetches: the refresh released its gate before it shared the \
+         documents, so a request in between found neither and fetched them again"
+    );
+}

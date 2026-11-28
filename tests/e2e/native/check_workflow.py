@@ -443,6 +443,25 @@ explicit_toolchain("native-service.yml", service)
 explicit_toolchain("release.yml", release_wf)
 explicit_toolchain("rust.yml", rust_wf)
 need("workflow_dispatch" in (rust_wf.get(True) or {}), "rust.yml must have a workflow_dispatch trigger (D30)")
+# Job 140995520151 ran out of disk linking every test target with full debuginfo and incremental state. The jobs that build all test
+# targets keep line tables only (file:line backtraces) and no incremental state, and no step of theirs sets either back.
+DISK_ENV = {"CARGO_PROFILE_DEV_DEBUG": "line-tables-only", "CARGO_INCREMENTAL": "0"}
+FREE_DISK = "sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL\ndf -h /\n"
+for label, workflow, job_name in (("rust.yml", rust_wf, "build"), ("rust.yml", rust_wf, "coverage"), ("release.yml", release_wf, "test")):
+    job = (workflow.get("jobs") or {}).get(job_name) or {}
+    need(all((job.get("env") or {}).get(k) == v for k, v in DISK_ENV.items()), f"{label} job {job_name} builds every test target, so its env must set {DISK_ENV} (job 140995520151 ran out of disk)")
+    need(not any(set(step.get("env") or {}) & set(DISK_ENV) for step in job.get("steps") or []), f"{label} job {job_name}: no step may override {sorted(DISK_ENV)}")
+    job_steps = job.get("steps") or []
+    frees = [i for i, st in enumerate(job_steps) if st == {"name": "Free the runner's disk", "run": FREE_DISK}]
+    first_cargo = next((i for i, st in enumerate(job_steps) if re.search(r"\bcargo\b", str(st.get("run", "")))), len(job_steps))
+    need(bool(frees) and frees[0] < first_cargo, f"{label} job {job_name} must run the step `Free the runner's disk` (exactly name and run: {FREE_DISK!r}) before its first cargo step")
+# The e2e harness's own unit tests (the fake-Docker teardown test caught `docker rm -t`) run in the rust.yml e2e job: exactly one step, the
+# whole file list (the harness glob and harness-engine), no condition and no failure hiding. Deleting it or narrowing the list fails.
+HARNESS_TESTS_RUN = "node --test tests/e2e/harness/*.test.mjs tests/e2e/native/harness-engine.test.mjs"
+e2e_steps = ((rust_wf.get("jobs") or {}).get("e2e") or {}).get("steps") or []
+harness_steps = [st for st in e2e_steps if str(st.get("run", "")).startswith("node --test")]
+need(len(harness_steps) == 1 and harness_steps[0].get("run", "").strip() == HARNESS_TESTS_RUN and set(harness_steps[0]) <= {"name", "run"},
+     f"rust.yml job e2e must have exactly one `node --test` step, with only name and run, running exactly: {HARNESS_TESTS_RUN}")
 # The credential-reads step is the only Windows and macOS run of the credential_temp / key_acl tests: it must exist exactly once, in tools.
 tools_steps = ((service.get("jobs") or {}).get("tools") or {}).get("steps") or []
 need(sum(1 for step in tools_steps if step.get("name") == CREDENTIAL_STEP) == 1, f"native-service.yml job tools must have exactly one `{CREDENTIAL_STEP}` step (the Windows and macOS credential-reads evidence)")

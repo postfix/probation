@@ -179,7 +179,7 @@
 <p>An automation token lets an existing blocklist tool replace or add to the platform layer's blocks through the blocklist API, and nothing else. Every push is in the audit log.</p>
 {% if let Some(token) = view.new_token %}
 <p role="status"><b>Copy the token now. You will not see it again.</b></p>
-<pre><code id="new-token">{{ token }}</code></pre>
+<pre tabindex="0"><code id="new-token">{{ token }}</code></pre>
 {% endif %}
 {% if !view.tokens.is_empty() %}
 <div class="wrap"><table>

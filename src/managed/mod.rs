@@ -649,6 +649,8 @@ impl Managed {
         {
             return Ok(stale);
         }
+        #[cfg(feature = "test-support")]
+        crate::pause::at("before key lookup join", &format!("{:02x?}", &hash.0[..8])).await;
         let (slot, leader, _waiter) = self.lookups.join(*hash);
         let answer = if leader {
             let mut resolution = Resolution::new(
@@ -659,7 +661,13 @@ impl Managed {
                 // Never the hash: it does not go in a log line.
                 "a key lookup".to_owned(),
             );
-            let answer = self.ask(hash, client).await;
+            // A lookup can answer, fill the cache and retire its slot between the caller's
+            // cache read and this join; it fills before it retires, so its entry is visible
+            // here.
+            let answer = match self.cache.fresh(hash) {
+                Some(found) => Ok(found),
+                None => self.ask(hash, client).await,
+            };
             resolution.answer(answer.clone());
             answer
         } else {
@@ -859,7 +867,8 @@ impl Managed {
         for _ in 0..2 {
             let missing = self.policies.missing(chain);
             if !missing.is_empty() {
-                self.fetch_layers(missing, Some(client)).await?;
+                self.fetch_layers(missing, || self.policies.missing(chain), Some(client))
+                    .await?;
             }
             compiled = self.policies.compile(chain);
             if !matches!(compiled, Err(Unresolved::Behind)) {
@@ -891,8 +900,11 @@ impl Managed {
     async fn fetch_layers(
         &self,
         places: Vec<PlaceRef>,
+        needed: impl Fn() -> Vec<PlaceRef>,
         client: Option<IpAddr>,
     ) -> Result<(), Failed> {
+        #[cfg(feature = "test-support")]
+        crate::pause::at("before layer join", &format!("{places:?}")).await;
         let mut leading = Vec::new();
         let mut joined = Vec::new();
         for place in places {
@@ -911,6 +923,18 @@ impl Managed {
             }
         }
         let mut outcome = Ok(());
+        if !leading.is_empty() {
+            // A fetch can store these layers and retire its slots between the caller's read
+            // of what is missing and these joins; it stores before it retires, so a place it
+            // brought current is no longer needed here.
+            let needed = needed();
+            for (place, resolution, _) in &mut leading {
+                if !needed.contains(place) {
+                    resolution.answer(Ok(()));
+                }
+            }
+            leading.retain(|(place, ..)| needed.contains(place));
+        }
         if !leading.is_empty() {
             let places = leading.iter().map(|(place, ..)| *place).collect();
             outcome = self.ask_layers(places, client).await;
@@ -1104,7 +1128,12 @@ impl Managed {
         // Before the layers call below, which sets it again if its answer is unreadable.
         *lock(&self.version_skew) = None;
         let stale = self.policies.stale();
-        if !stale.is_empty() && self.fetch_layers(stale.clone(), None).await.is_ok() {
+        if !stale.is_empty()
+            && self
+                .fetch_layers(stale.clone(), || self.policies.stale(), None)
+                .await
+                .is_ok()
+        {
             let _ = self.publication_gate.publish(|| {
                 let policies = &self.policies;
                 self.cache
@@ -2016,6 +2045,173 @@ mod tests {
         assert_eq!(
             events[0].event.eligible_at.as_deref(),
             Some("1970-01-02T00:00:00Z")
+        );
+    }
+
+    /// A management server that knows one key on `platform -> place` and serves both
+    /// layers at revision 1, counting its `lookup` and `layers` calls.
+    async fn lookup_fixture(
+        place_id: u32,
+    ) -> (
+        Arc<Managed>,
+        [Arc<std::sync::atomic::AtomicUsize>; 2],
+        [ChainLink; 2],
+        wiremock::MockServer,
+        tempfile::TempDir,
+    ) {
+        use probation_policy::api::PlaceLayer;
+        use probation_policy::{Layer, LayerKind};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let server = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = ManagementConfig {
+            url: server.uri().parse().unwrap(),
+            token: crate::config::FirewallToken::new("test".into()),
+            token_file: "/test/token".into(),
+            key_cache_ttl_seconds: 300.try_into().unwrap(),
+            key_cache_max_entries: 64.try_into().unwrap(),
+            lookup_budget_per_second: 100.try_into().unwrap(),
+            client_lookup_allowance_per_second: 100.try_into().unwrap(),
+            request_timeout_seconds: 5.try_into().unwrap(),
+            sync_margin_seconds: 1.try_into().unwrap(),
+            trusted_proxies: vec![],
+        };
+        let managed = Arc::new(Managed::new(
+            &config,
+            Duration::from_secs(60),
+            Arc::new(crate::clock::SystemClock),
+            dir.path(),
+        ));
+        let platform = PlaceRef {
+            kind: LayerKind::Platform,
+            id: 1,
+        };
+        let place = PlaceRef {
+            kind: LayerKind::Org,
+            id: place_id,
+        };
+        let chain = [platform, place].map(|place| ChainLink {
+            place,
+            layer_revision: 1,
+        });
+        let known = serde_json::to_value(KeyLookup::Known {
+            key_id: KeyId(1),
+            org: Some(OrgId(10)),
+            account: place,
+            place_chain: chain.to_vec(),
+            rate_limit: None,
+            rate_limit_source: LimitSource::Default,
+            revision: 1,
+        })
+        .unwrap();
+        let layers = serde_json::to_value(LayersResponse {
+            layers: vec![
+                PlaceLayer {
+                    place: platform,
+                    layer: Layer::empty(LayerKind::Platform),
+                    revision: 1,
+                },
+                PlaceLayer {
+                    place,
+                    layer: Layer::empty(LayerKind::Org),
+                    revision: 1,
+                },
+            ],
+            revision: 1,
+        })
+        .unwrap();
+        let calls = [(); 2].map(|()| Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        for ((route, body), seen) in [
+            ("/api/v1/sync/lookup", known),
+            ("/api/v1/sync/layers", layers),
+        ]
+        .into_iter()
+        .zip(calls.clone())
+        {
+            Mock::given(method("POST"))
+                .and(path(route))
+                .respond_with(move |_: &wiremock::Request| {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    ResponseTemplate::new(200).set_body_json(body.clone())
+                })
+                .mount(&server)
+                .await;
+        }
+        (managed, calls, chain, server, dir)
+    }
+
+    /// A request that found no fresh entry and reaches the lookup table only after another
+    /// request's whole lookup has answered, filled the cache and retired its slot, leads a
+    /// slot of its own. It must find that entry then rather than ask the server again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_that_found_no_entry_before_a_lookup_finished_does_not_repeat_it() {
+        let (managed, [lookups, _], _, _server, _dir) = lookup_fixture(10).await;
+        let hash = KeyHash::of("prb_late-joiner-0123456789012345678901");
+        let client: IpAddr = "127.0.0.1".parse().unwrap();
+
+        // `authenticate` found no fresh entry for this key and called `look_up`; it is held
+        // there before it reaches the table.
+        let held = crate::pause::arm("before key lookup join", &format!("{:02x?}", &hash.0[..8]));
+        let late = {
+            let managed = Arc::clone(&managed);
+            tokio::spawn(async move { managed.look_up(&hash, client).await })
+        };
+        held.reached().await;
+
+        managed
+            .look_up(&hash, client)
+            .await
+            .expect("the first lookup admits the key");
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+
+        held.release();
+        tokio::time::timeout(Duration::from_secs(20), late)
+            .await
+            .expect("the late request is not wedged")
+            .unwrap()
+            .expect("the late request is admitted");
+        let calls = lookups.load(Ordering::SeqCst);
+        assert_eq!(
+            calls, 1,
+            "{calls} lookups for one key: a request that read the cache before the first \
+             lookup finished led a second one instead of finding its entry"
+        );
+    }
+
+    /// The same order for a layer fetch: a request that read its chain's missing layers
+    /// before another fetch of them stored them, and joins after that fetch retired its
+    /// slots, must not fetch them a second time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_that_read_missing_layers_before_a_fetch_finished_does_not_repeat_it() {
+        let (managed, [_, layers], chain, _server, _dir) = lookup_fixture(7_331).await;
+        let missing = managed.policies.missing(&chain);
+        assert_eq!(missing.len(), 2);
+
+        let held = crate::pause::arm("before layer join", &format!("{missing:?}"));
+        let late = {
+            let (managed, missing) = (Arc::clone(&managed), missing.clone());
+            tokio::spawn(async move {
+                managed
+                    .fetch_layers(missing, || managed.policies.missing(&chain), None)
+                    .await
+            })
+        };
+        held.reached().await;
+
+        managed
+            .fetch_layers(missing, || managed.policies.missing(&chain), None)
+            .await
+            .expect("the first fetch stores the layers");
+        assert_eq!(layers.load(Ordering::SeqCst), 1);
+
+        held.release();
+        assert!(late.await.unwrap().is_ok(), "the late request is answered");
+        let calls = layers.load(Ordering::SeqCst);
+        assert_eq!(
+            calls, 1,
+            "{calls} layer calls for one chain: a request that read the missing layers \
+             before the first fetch stored them fetched them again"
         );
     }
 

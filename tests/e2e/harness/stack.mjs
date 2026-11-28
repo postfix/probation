@@ -89,16 +89,24 @@ export class Stack {
     return { status: run.status, stdout: run.stdout ?? "", stderr: run.stderr ?? "" };
   }
 
-  /// The running container of `service`, by the labels both compose tools set.
-  container(service) {
-    const run = spawnSync(
-      this.engine,
-      ["ps", "-q", "--filter", `label=com.docker.compose.project=${this.project}`, "--filter", `label=com.docker.compose.service=${service}`],
-      { encoding: "utf8" },
-    );
-    const id = (run.stdout ?? "").trim().split("\n")[0];
-    expect(id, `${service} is not running`);
+  /// The running container of `service` (`all`: running or not), by the labels both compose tools set. `docker compose
+  /// build` puts the project and service labels on the image too, so a container `docker run` starts from it (an
+  /// `ops.firewall()` extra, labelled `e2e.extra`) carries them as well and is never the service's.
+  container(service, { all = false } = {}) {
+    const ids = (...filters) =>
+      (spawnSync(this.engine, ["ps", all ? "-aq" : "-q", ...filters.flatMap((f) => ["--filter", f])], { encoding: "utf8" }).stdout ?? "")
+        .trim().split("\n").filter(Boolean);
+    const extras = new Set(ids("label=e2e.extra"));
+    const id = ids(`label=com.docker.compose.project=${this.project}`, `label=com.docker.compose.service=${service}`).find((c) => !extras.has(c));
+    expect(id, all ? `no container for ${service}` : `${service} is not running`);
     return id;
+  }
+
+  /// Stops `ids` within `seconds`, then removes them. Portable: `docker rm` has no -t (podman's has).
+  remove(ids, seconds) {
+    if (!ids.length) return;
+    spawnSync(this.engine, ["stop", "-t", String(seconds), ...ids], { encoding: "utf8" });
+    spawnSync(this.engine, ["rm", "-f", ...ids], { encoding: "utf8" });
   }
 
   /// A command in a running service's container: {status, stdout, stderr}. Straight to
@@ -347,7 +355,7 @@ trusted_proxies = ["${gateway}/32"]
       const nets = (spawnSync(this.engine, ["network", "ls", "--format", "{{.Name}}"], { encoding: "utf8" }).stdout ?? "")
         .split("\n").filter((name) => name.startsWith(`${this.project}_`));
       if (!left.length && !nets.length) break;
-      if (left.length) spawnSync(this.engine, ["rm", "-f", "-t", "0", ...left], { encoding: "utf8" });
+      this.remove(left, 0);
       if (nets.length) spawnSync(this.engine, ["network", "rm", "-f", ...nets], { encoding: "utf8" });
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
     }
@@ -359,7 +367,7 @@ trusted_proxies = ["${gateway}/32"]
   /// are served next to a live network's: a service name then resolves to extra, dead addresses (a 5 s connect timeout
   /// before the live address answers, a client sent to another stack's container, "wrong version number" from a plain
   /// port). A file is removed only when ALL of these hold: its network name has the harness's own `probation-` project
-  /// prefix; the network is absent from `network ls` of this user's default storage AND of every other storage root this
+  /// prefix or is a network of this stack's own configured project (`<project>_<net>`); the network is absent from `network ls` of this user's default storage AND of every other storage root this
   /// user's config enumerates (`--root` of this user's default graph root and of `podman info`'s graph root, and the network config directories of
   /// this user, of each of those roots and of /etc are also checked for a `<name>.json` definition); and the file was not modified in the last 10 minutes. A live network's file is never touched.
   purgeStaleDns() {
@@ -376,9 +384,11 @@ trusted_proxies = ["${gateway}/32"]
     for (const root of [join(data, "containers/storage"), graphRoot]) if (root && existsSync(root)) roots.add(root);
     for (const root of roots) for (const name of names(["--root", root])) live.add(name);
     const defined = (network) => [join(config, "containers/networks"), ...[...roots].map((root) => join(root, "networks")), "/etc/containers/networks"].some((d) => existsSync(join(d, `${network}.json`)));
+    // This stack's own project's networks (`<project>_<net>`, whatever the project is named: E2E_PROJECT=s30-x) and the harness's `probation-` ones.
+    const ownNetwork = (network) => /^probation-[A-Za-z0-9_.-]+$/.test(network) || (/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(this.project ?? "") && network.startsWith(`${this.project}_`));
     for (const file of readdirSync(dir)) {
       const network = file.replace(/%int$/, "");
-      if (file === "aardvark.pid" || live.has(network) || !/^probation-[A-Za-z0-9_.-]+$/.test(network) || defined(network)) continue;
+      if (file === "aardvark.pid" || live.has(network) || !ownNetwork(network) || defined(network)) continue;
       // The mtime is the last container add or remove on that network, so it is a guard (a network another session is creating now),
       // never the liveness test: a record changed in the last 10 minutes stays.
       if (Date.now() - statSync(join(dir, file)).mtimeMs < 600_000) continue;

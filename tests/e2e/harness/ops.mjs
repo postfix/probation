@@ -103,15 +103,7 @@ export function ops(h) {
   }
 
   /// The container of a compose service, running or not.
-  function id(service) {
-    const out = engine([
-      "ps", "-aq",
-      "--filter", `label=com.docker.compose.project=${stack.project}`,
-      "--filter", `label=com.docker.compose.service=${service}`,
-    ]).stdout.trim().split("\n")[0];
-    expect(out, `no container for ${service}`);
-    return out;
-  }
+  const id = (service) => stack.container(service, { all: true });
 
   const inspect = (container) => JSON.parse(engine(["inspect", container]).stdout)[0];
 
@@ -260,7 +252,7 @@ export function ops(h) {
         state: () => o.state(container),
         stop: (seconds = 45) => engine(["stop", "-t", String(seconds), container], { check: false }),
         start: () => engine(["start", container]),
-        rm: () => engine(["rm", "-f", "-t", "5", container], { check: false }),
+        rm: () => stack.remove([container], 5),
         writeToken: (value) => writeFileSync(join(dir, "firewall.token"), value ? `${value}\n` : ""),
         writeConfig: (text) => writeFileSync(join(dir, "config.toml"), text),
         /// A command inside it: {status, stdout, stderr}.
@@ -281,7 +273,7 @@ export function ops(h) {
           return [];
         }
       });
-      if (ids.length) engine(["rm", "-f", "-t", "5", ...ids], { check: false });
+      stack.remove(ids, 5);
       // Also the volumes of firewalls removed earlier (named `<project>-…-data`; compose's
       // are `<project>_…`). Never forced: another stack whose project name starts with
       // this one's (`probation-e2e-pbt`) keeps the volumes its containers use.
@@ -334,7 +326,7 @@ trusted_proxies = ["${gateway}/32"]
         const head = text(chunk.slice(0, chunk.indexOf("</h3>")));
         return {
           state: head.replace(/^.*: /, ""),
-          settings: unescape(chunk.match(/<pre>([\s\S]*?)<\/pre>/)?.[1] ?? ""),
+          settings: unescape(chunk.match(/<pre[^>]*>([\s\S]*?)<\/pre>/)?.[1] ?? ""),
           steps: [...(chunk.match(/<ul>([\s\S]*?)<\/ul>/)?.[1] ?? "").matchAll(/<li>([\s\S]*?)<\/li>/g)].map(([, li]) => text(li)),
           id: Number(chunk.match(/\/fleet\/rollouts\/(\d+)\//)?.[1] ?? 0) || null,
           resume: /\/resume"/.test(chunk),

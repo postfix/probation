@@ -942,9 +942,10 @@ req.on("error",e=>{console.error(e);process.exitCode=2});`;
   h.restart("firewall-1");
   await h.firewallReady("fw1");
   h.log("npm-read: single-permit firewall recreation ready");
+  const searchDelayMs = 20_000;
   await h.fakes.faults([
     ...searchSlowNames.map(searchName => ({ host: "registry.npmjs.org", path: `/${searchName}`, method: "GET",
-      mode: "delay", ms: 20_000, times: 1 })),
+      mode: "delay", ms: searchDelayMs, times: 1 })),
     { host: "registry.npmjs.org", path: `/${boundedName}/-/`, method: "GET",
       mode: "stall", afterBytes: 1, times: 1 },
   ]);
@@ -952,10 +953,22 @@ req.on("error",e=>{console.error(e);process.exitCode=2});`;
   const searching = ops(h).background("client-npm",
     `HOME=${foreignHome} node probe.mjs 'https://fw1.e2e.test/registry/npm/${foreignId}/-/v1/search?text=${searchSlow}' GET none`,
     { files: { "probe.mjs": HISTORICAL_PROBE } });
-  await h.waitFor("both cold search packuments to be fetched", async () => {
-    const requests = await h.fakes.requests("registry.npmjs.org");
-    return searchSlowNames.every(searchName => requests.some(r => r.path === `/${searchName}` && r.fault === "delay"));
-  }, { timeout: 25_000, every: 500 });
+  // The search filter reads its hits' packuments one after another, so the second cold packument
+  // is asked for only once the first one's delayed answer is in. Each wait is measured from the
+  // request before it, never from the client exec, whose start-up varies with host load.
+  const delayedFetches = async () => (await h.fakes.requests("registry.npmjs.org"))
+    .filter(r => searchSlowNames.some(searchName => r.path === `/${searchName}`) && r.fault === "delay");
+  const [firstFetch] = await h.waitFor("the first cold search packument to be fetched",
+    async () => { const fetched = await delayedFetches(); return fetched.length >= 1 && fetched; },
+    { timeout: 25_000, every: 500 });
+  const [, secondFetch] = await h.waitFor("the second cold search packument to be fetched after the first",
+    async () => { const fetched = await delayedFetches(); return fetched.length >= 2 && fetched; },
+    { timeout: searchDelayMs + 5_000, every: 500 });
+  h.expect(firstFetch.path !== secondFetch.path, `both cold search packuments are fetched: ${firstFetch.path} and ${secondFetch.path}`);
+  // The fake stamps arrivals on one clock; a timer may fire a millisecond early.
+  const searchGap = Date.parse(secondFetch.at) - Date.parse(firstFetch.at);
+  h.expect(searchGap >= searchDelayMs - 5,
+    `the second cold search packument is fetched only after the first one's ${searchDelayMs} ms answer: ${searchGap} ms apart`);
   const slowSearch = await searching;
   const slowSearchAnswer = slowSearch.status === 0 ? JSON.parse(slowSearch.stdout.trim()) : {};
   h.expect(slowSearchAnswer.status === 504 && slowSearchAnswer.ms < 38_000,

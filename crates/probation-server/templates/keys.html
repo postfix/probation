@@ -10,24 +10,24 @@
 {% if let Some(secret) = view.new_key %}
 <section aria-labelledby="new-key-heading">
 <h2 id="new-key-heading">Copy this key now. You will not be able to see it again.</h2>
-<pre><code id="new-key">{{ secret }}</code></pre>
+<pre tabindex="0"><code id="new-key">{{ secret }}</code></pre>
 <h3>Point npm at Probation: add to <code>.npmrc</code></h3>
 {% let (scheme, host) = view.firewall %}
-<pre>registry={{ scheme }}://{{ host }}/npm/
+<pre tabindex="0">registry={{ scheme }}://{{ host }}/npm/
 //{{ host }}/npm/:_authToken={{ secret }}</pre>
 <h3>Using yarn 1? Also add to <code>.npmrc</code></h3>
-<pre>//{{ host }}/npm/:always-auth=true</pre>
+<pre tabindex="0">//{{ host }}/npm/:always-auth=true</pre>
 <p class="mut">Without it yarn 1 sends the key only for scoped packages. npm does not need this line and warns about it.</p>
 <h3>Point pip at Probation: add to <code>pip.conf</code></h3>
-<pre>[global]
+<pre tabindex="0">[global]
 index-url = {{ scheme }}://key:{{ secret }}@{{ host }}/pypi/simple/</pre>
 <p class="mut">uv and Poetry use the same index URL.</p>
 <h3>Point RubyGems and Bundler at Probation</h3>
-<pre># Gemfile
+<pre tabindex="0"># Gemfile
 source "{{ scheme }}://key:{{ secret }}@{{ host }}/rubygems/"
 # gem install: gem install NAME --clear-sources --source {{ scheme }}://key:{{ secret }}@{{ host }}/rubygems/</pre>
 <h3>Point Cargo at Probation</h3>
-<pre># ~/.cargo/config.toml
+<pre tabindex="0"># ~/.cargo/config.toml
 [source.crates-io]
 replace-with = "probation"
 [source.probation]
@@ -39,30 +39,30 @@ credential-provider = "cargo:token"
 [registries.probation]
 token = "Bearer {{ secret }}"</pre>
 <h3>Point Go at Probation</h3>
-<pre># one protected proxy: no ",direct" and no "|" fallback, or a refusal could be bypassed
+<pre tabindex="0"># one protected proxy: no ",direct" and no "|" fallback, or a refusal could be bypassed
 export GOPROXY={{ scheme }}://key:{{ secret }}@{{ host }}/go/</pre>
 <p class="mut">The checksum database stays on: go asks it through the same proxy. Use <code>GONOSUMDB</code> only for your own private modules.</p>
 <h3>Point NuGet at Probation</h3>
-<pre># one protected source: remove nuget.org, or a refusal could be bypassed through it
+<pre tabindex="0"># one protected source: remove nuget.org, or a refusal could be bypassed through it
 dotnet nuget add source {{ scheme }}://{{ host }}/nuget/v3/index.json --name probation \
   --username key --password {{ secret }} --store-password-in-clear-text
 dotnet nuget disable source nuget.org</pre>
 <p class="mut">Or in <code>nuget.config</code>: a <code>&lt;clear /&gt;</code> and one <code>&lt;add key="probation" value="{{ scheme }}://{{ host }}/nuget/v3/index.json" /&gt;</code> with the key as the <code>ClearTextPassword</code> of <code>packageSourceCredentials</code>.</p>
 <h3>Point Maven and Gradle at Probation</h3>
-<pre># ~/.m2/settings.xml: one mirror of everything, so every repository (Central included) goes through Probation
+<pre tabindex="0"># ~/.m2/settings.xml: one mirror of everything, so every repository (Central included) goes through Probation
 &lt;settings&gt;
   &lt;mirrors&gt;&lt;mirror&gt;&lt;id&gt;probation&lt;/id&gt;&lt;mirrorOf&gt;*&lt;/mirrorOf&gt;&lt;url&gt;{{ scheme }}://{{ host }}/maven/&lt;/url&gt;&lt;/mirror&gt;&lt;/mirrors&gt;
   &lt;servers&gt;&lt;server&gt;&lt;id&gt;probation&lt;/id&gt;&lt;username&gt;key&lt;/username&gt;&lt;password&gt;{{ secret }}&lt;/password&gt;&lt;/server&gt;&lt;/servers&gt;
 &lt;/settings&gt;</pre>
 <p class="mut">Gradle: <code>maven { url = uri("{{ scheme }}://{{ host }}/maven/"); credentials { username = "key"; password = "{{ secret }}" } }</code> as the only repository.</p>
 <h3>Point Conan at Probation</h3>
-<pre># one protected remote: remove conancenter, or a refusal could be bypassed through it
+<pre tabindex="0"># one protected remote: remove conancenter, or a refusal could be bypassed through it
 conan remote remove conancenter
 conan remote add probation {{ scheme }}://{{ host }}/conan
 conan remote login probation key -p {{ secret }}</pre>
 <p class="mut">The login returns the key as the token the client sends from then on (<code>Authorization: Bearer</code>); Conan reads and uploads through Probation need nothing else.</p>
 <h3>Point Docker, Podman or containerd at Probation</h3>
-<pre>docker login {{ host }} -u key -p {{ secret }}
+<pre tabindex="0">docker login {{ host }} -u key -p {{ secret }}
 docker pull {{ host }}/library/alpine:latest</pre>
 <p class="mut">The login is the registry's own token flow: the client asks Probation's <code>/v2/token</code> with the key and sends the token it gets back (<code>Authorization: Bearer</code>) from then on. The first path segment after the host is the repository on the registry Probation fronts (Docker Hub by default).</p>
 <p class="mut">{% if host == "FIREWALL" %}Replace FIREWALL with the address of your Probation firewall. {% endif %}</p>

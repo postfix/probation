@@ -269,7 +269,6 @@ async fn current_project(
     }
     let caches = app.store().caches();
     let ttl = Duration::from_secs(app.config.metadata_ttl_seconds);
-    let ttl_micros = i64::try_from(ttl.as_micros()).unwrap_or(i64::MAX);
 
     // TM-4: a name upstream has already denied is not asked about again until the
     // metadata TTL is up. Monotonic, so a wall-clock jump cannot extend it.
@@ -306,18 +305,20 @@ async fn current_project(
     });
 
     let cached = match cached {
-        Some(cached)
-            if !over_age && now < cached.row.validated_at_micros.saturating_add(ttl_micros) =>
-        {
-            cached
-        }
+        Some(cached) if store::is_fresh(&key, &app.config, &cached, now) => cached,
         // SPEC §10: revalidate upstream after the metadata TTL rather than serving
         // expired metadata. The expired snapshot travels with the refresh rather than
         // being dropped here: its validators are what make that revalidation
         // conditional — unless it is over-age, in which case the refresh sends none
         // at all.
         stale => {
-            refresh_coalesced(app, name, &key, now, monotonic, over_age, stale, principal).await?
+            let refreshed = refresh_coalesced(
+                app, name, &key, now, monotonic, over_age, stale, seen, principal,
+            )
+            .await?;
+            #[cfg(feature = "test-support")]
+            crate::pause::at("after coalesced refresh", name.as_str()).await;
+            refreshed
         }
     };
 
@@ -535,8 +536,11 @@ async fn refresh_coalesced(
     monotonic: Instant,
     over_age: bool,
     stale: Option<Arc<CachedProject>>,
+    seen: u64,
     principal: Option<&Principal>,
 ) -> Result<Arc<CachedProject>, ApiError> {
+    #[cfg(feature = "test-support")]
+    crate::pause::at("before refresh join", name.as_str()).await;
     let refreshes = app.downloads.metadata();
     let (slot, leader, _waiter) = refreshes.join(key.clone());
     if !leader {
@@ -552,7 +556,27 @@ async fn refresh_coalesced(
         Err(ApiError::InternalFailure),
         name.as_str().to_owned(),
     );
+    // Both halves of closing the window between this request's cache read and its join:
+    // `crate::npm::refresh_coalesced` carries the note.
+    let caches = app.store().caches();
+    if let Some(cached) = caches.projects.get(key)
+        && store::is_fresh(key, &app.config, &cached, now)
+    {
+        resolution.answer(Ok(Arc::clone(&cached)));
+        return Ok(cached);
+    }
     let refreshed = refresh(app, name, key, now, monotonic, over_age, stale, principal).await;
+    if let Ok(cached) = &refreshed
+        && let Some(token) = crate::http::credential_read::cache_token(app)
+    {
+        caches.projects.insert_if_current(
+            &token,
+            key.clone(),
+            Arc::clone(cached),
+            cached.approximate_bytes(),
+            seen,
+        );
+    }
     resolution.answer(refreshed.clone());
     refreshed
 }

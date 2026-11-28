@@ -180,6 +180,8 @@ pub async fn fetch_at(
     read_authorization: Option<String>,
     archive: Option<url::Url>,
 ) -> Result<VerifiedContent, Arc<DownloadError>> {
+    #[cfg(feature = "test-support")]
+    crate::pause::at("before transfer join", &row.reference.filename).await;
     let (slot, leader, _waiter) = app.downloads.transfers().join(row.id);
 
     if leader {
@@ -233,6 +235,13 @@ async fn run(
         row.id.to_hex(),
     );
 
+    // A download of this reference can publish, commit its mapping and retire its slot
+    // between the caller's row read and its join; its bytes are then served, not fetched
+    // again.
+    if let Some(content) = published(&app, row.id).await {
+        resolution.answer(SlotOutcome::Verified(content));
+        return;
+    }
     let outcome = match transfer(
         &app,
         &row,
@@ -248,6 +257,27 @@ async fn run(
         Err(err) => SlotOutcome::Failed(Arc::new(err)),
     };
     resolution.answer(outcome);
+}
+
+/// The bytes an earlier download of `id` published: its committed mapping, when the file
+/// it names is still there.
+async fn published(app: &App, id: ReferenceId) -> Option<VerifiedContent> {
+    let row = app.store().get_reference(id).await.ok()??;
+    let (Some(key), Some(size), Some(sha256), Some(sha512)) = (
+        row.content_key,
+        row.pinned_size,
+        row.pinned_sha256,
+        row.pinned_sha512,
+    ) else {
+        return None;
+    };
+    app.content.open_verified(&key, size).await.ok()?;
+    Some(VerifiedContent {
+        key,
+        sha256,
+        sha512,
+        size,
+    })
 }
 
 async fn transfer(

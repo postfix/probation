@@ -189,6 +189,24 @@ pub fn is_over_age(
         .is_some_and(|ceiling| now.saturating_sub(fetched_at_micros) >= ceiling)
 }
 
+/// Whether this snapshot is served as it stands: under its ceiling and within its
+/// metadata TTL (SPEC §10). Anything else is refreshed first.
+pub fn is_fresh(
+    key: &ProjectKey,
+    config: &crate::config::Config,
+    cached: &cache::CachedProject,
+    now: i64,
+) -> bool {
+    let ttl_micros =
+        i64::try_from(config.metadata_ttl_seconds.saturating_mul(1_000_000)).unwrap_or(i64::MAX);
+    !is_over_age(
+        key,
+        config.metadata_max_age_seconds,
+        cached.row.fetched_at_micros,
+        now,
+    ) && now < cached.row.validated_at_micros.saturating_add(ttl_micros)
+}
+
 /// The handle every other module holds. Cheap to clone; all clones address the one
 /// task.
 ///

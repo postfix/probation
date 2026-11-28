@@ -214,6 +214,9 @@ release_mutations = {
     "stray job: pypa/gh-action-pypi-publish (F5r2)": good_release + "\n  stray:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: pypa/gh-action-pypi-publish@0000000000000000000000000000000000000000\n",
     "release.yml: RUSTUP_TOOLCHAIN on the publish job (security-3-1)": good_release.replace("    environment: crates-io\n    steps:\n", "    environment: crates-io\n    env:\n      RUSTUP_TOOLCHAIN: stable\n    steps:\n", 1),
     "release.yml: cargo +nightly build in the codeql job (security-3-1)": good_release.replace("      - run: cargo build --locked\n", "      - run: cargo +nightly build --locked\n", 1),
+    "release.yml: the test job without the disk env (job 140995520151)": good_release.replace('    env:\n      CARGO_PROFILE_DEV_DEBUG: line-tables-only\n      CARGO_INCREMENTAL: "0"\n', "", 1),
+    "release.yml: the test job does not free the runner's disk (job 140995520151)": good_release.replace("      - name: Free the runner's disk\n        run: |\n          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL\n          df -h /\n", "", 1),
+    "release.yml: the runner's disk freed by a step that may be skipped (job 140995520151)": good_release.replace("      - name: Free the runner's disk\n", "      - name: Free the runner's disk\n        if: false\n", 1),
 }
 # rust.yml mutations (code-review-5-4): the same toolchain rule, run through --rust.
 rust_mutations = {
@@ -223,6 +226,15 @@ rust_mutations = {
     "rust.yml: a `rustup override set` after the install (security-3-1)": good_rust.replace("      - run: cargo fmt --all --check\n", "      - run: rustup override set stable\n      - run: cargo fmt --all --check\n", 1),
     "rust.yml: a Rust toolchain install skipped by `if: false` (code-review-3-1)": good_rust.replace("      - name: Install the pinned Rust toolchain\n        shell: bash\n", "      - name: Install the pinned Rust toolchain\n        if: false\n        shell: bash\n", 1),
     "rust.yml: a Rust toolchain install with continue-on-error (code-review-3-1)": good_rust.replace("      - name: Install the pinned Rust toolchain\n        shell: bash\n", "      - name: Install the pinned Rust toolchain\n        continue-on-error: true\n        shell: bash\n", 1),
+    "rust.yml: the build job builds every test target with full debuginfo (job 140995520151)": good_rust.replace("CARGO_PROFILE_DEV_DEBUG: line-tables-only", "CARGO_PROFILE_DEV_DEBUG: \"true\"", 1),
+    "rust.yml: the coverage job keeps incremental state (job 140995520151)": good_rust[:good_rust.index("  coverage:")] + good_rust[good_rust.index("  coverage:"):].replace('      CARGO_INCREMENTAL: "0"\n', "", 1),
+    "rust.yml: a build step sets full debuginfo back (job 140995520151)": good_rust.replace("      - run: cargo test --workspace --locked\n", "      - run: cargo test --workspace --locked\n        env:\n          CARGO_PROFILE_DEV_DEBUG: full\n", 1),
+    "rust.yml: the e2e harness unit tests step deleted": good_rust.replace("      - name: Run the e2e harness unit tests\n        run: node --test tests/e2e/harness/*.test.mjs tests/e2e/native/harness-engine.test.mjs\n", "", 1),
+    "rust.yml: the e2e harness unit tests narrowed to harness-engine": good_rust.replace("node --test tests/e2e/harness/*.test.mjs tests/e2e/native/harness-engine.test.mjs", "node --test tests/e2e/native/harness-engine.test.mjs", 1),
+    "rust.yml: the e2e harness unit tests lose the harness glob": good_rust.replace("tests/e2e/harness/*.test.mjs ", "", 1),
+    "rust.yml: the e2e harness unit tests skipped by `if: false`": good_rust.replace("      - name: Run the e2e harness unit tests\n", "      - name: Run the e2e harness unit tests\n        if: false\n", 1),
+    "rust.yml: the e2e harness unit tests hide a failure": good_rust.replace("native/harness-engine.test.mjs\n", "native/harness-engine.test.mjs || true\n", 1),
+    "rust.yml: the coverage job frees the disk only after cargo has run (job 140995520151)": good_rust[:good_rust.index("  coverage:")] + good_rust[good_rust.index("  coverage:"):].replace("      - name: Free the runner's disk\n        run: |\n          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL\n          df -h /\n", "", 1).replace("      - run: cargo llvm-cov --locked", "      - name: Free the runner's disk\n        run: |\n          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL\n          df -h /\n      - run: cargo llvm-cov --locked", 1),
 }
 failed = []
 extra_checks = []  # the mutations of the loops below, counted into the final line (run_tests pins the total)

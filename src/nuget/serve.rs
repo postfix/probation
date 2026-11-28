@@ -1543,7 +1543,6 @@ pub async fn serve_registration_index(
         None => {
             let (cached, raw) =
                 refresh_with_docs(app, id, &key, &key, now, principal, &resources).await?;
-            drop(gate);
             if shareable && app.service_policy().is_some() {
                 remember_project(app, share_key.clone(), monotonic, &cached);
             }
@@ -1557,6 +1556,10 @@ pub async fn serve_registration_index(
                 }
                 map.insert(share_key, (monotonic, Arc::clone(raw)));
             }
+            // Only once both are shared: a request the gate lets through next finds them.
+            drop(gate);
+            #[cfg(feature = "test-support")]
+            crate::pause::at("after registration refresh", id).await;
             (cached, raw)
         }
     };

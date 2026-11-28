@@ -7,7 +7,7 @@
 <section aria-labelledby="registered-heading">
 <h2 id="registered-heading">{{ name }} is registered</h2>
 <p role="status"><b>Copy its token now. You will not see it again.</b></p>
-<pre><code id="new-token">{{ token }}</code></pre>
+<pre tabindex="0"><code id="new-token">{{ token }}</code></pre>
 <p class="mut">Write it to the file named by <code>token_file</code> in the <code>[management]</code> section of {{ name }}'s <code>config.toml</code>. Its last check-in reads "never" until it starts with this token.</p>
 </section>
 {% endif %}
@@ -66,7 +66,7 @@
 {% endif %}
 {% for rollout in rollouts %}
 <h3>Saved {{ rollout.created }}: {% if rollout.state == "halted" %}<span class="bad">Halted</span>{% else if rollout.state == "done" %}<span class="good">Done</span>{% else %}Applying{% endif %}</h3>
-<pre>{{ rollout.settings }}</pre>
+<pre tabindex="0">{{ rollout.settings }}</pre>
 <ul>
 {% for step in rollout.steps %}
 <li>{% if step.state == "applied" %}<span class="good">Applied by {{ step.firewall }}.</span>
