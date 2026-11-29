@@ -6,7 +6,7 @@ name: Cluster
 #
 # Honest status of the jobs (docs/plans/package-firewall-mvp-lf/evidence/slice-26.md, "Lanes"): `static`, `netns` and
 # `e2e-service-cluster` run the same commands that were run on the development host. `kind` (Calico) and `cri-node` ran on hosted runners
-# (evidence/slice-31.md: run 45977663713 on 7e75aec, kind calico 25/25, cri-node 6/6). NOT RUN YET (hosted run pending), added after that run:
+# (evidence/slice-31.md: run 45977663713 on 7e75aec, kind calico 25/25, cri-node 6/6). Added after that run and run by Cluster run 46205511097 on 30c5458 (assertions ran/failed: kind calico 38/0, kind cilium 45/0, cri-node 29/0):
 # the `kind cilium` leg, in `kind` the kubelet's pull secret THROUGH the service (a policy server of the e2e harness, a private registry), and in `cri-node` the kubelet's own pull with no fallback, a pod of a preloaded image, the kubelet's pull-secret matching
 # against a private registry, and nftables.service propagation (restart, reload, stop) to the firewall unit loaded for real.
 
@@ -146,7 +146,7 @@ jobs:
           if-no-files-found: ignore
 
   # Hosted: run 45977663713 (7e75aec), 25/25 with Calico. kind with four workers and a policy-enforcing CNI, Calico and Cilium (the CNI the guide
-  # names for optional/cilium-networkpolicy.yaml); the script is tests/e2e/cluster/run-kind-lane.sh. The Cilium leg is NOT RUN YET (hosted run pending).
+  # names for optional/cilium-networkpolicy.yaml); the script is tests/e2e/cluster/run-kind-lane.sh. Both legs ran in run 46205511097 (30c5458): calico 38/0, cilium 45/0.
   kind:
     name: kind ${{ matrix.cni }}
     runs-on: ubuntu-24.04
@@ -206,7 +206,7 @@ jobs:
   # secret does not), then the SHIPPED install-node.sh (the service image preloaded by digest), verify-node.sh and install-firewall.sh on the node's own
   # containerd, a restart, and the same `crictl pull` and a pod's own pull, which must now go to the endpoint, fail there and never reach the registry;
   # a pod of the preloaded image that runs; last, the firewall loaded and nftables.service restarted, reloaded and stopped. The kubelet pull, the
-  # preloaded pod, the private registry and the nftables propagation are NOT RUN YET (hosted run pending). The pull of a mapped registry THROUGH the
+  # preloaded pod, the private registry and the nftables propagation: run 46205511097 (30c5458), 29/0. The pull of a mapped registry THROUGH the
   # service (the policy server's registries) is in the e2e-service-cluster job (the CRI plugin's image service of containerd 2.2.0 on the runner).
   cri-node:
     runs-on: ubuntu-24.04

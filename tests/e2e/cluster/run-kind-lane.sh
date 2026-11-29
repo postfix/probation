@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # The cluster lanes of .github/workflows/cluster.yml (jobs `kind` and `cri-node`). Executed on hosted runners by cluster.yml (evidence/slice-31.md,
 # run 45977663713 on 7e75aec: LANE=cluster 25/25 with Calico, LANE=cri 6/6); its control flow is also tested with stub tools (tests/node_scripts.rs),
-# and its helpers by tests/e2e/native/lane_probe.test.py. NOT RUN YET (hosted run pending), added after that run: the Cilium leg (CNI=cilium), and in
-# LANE=cri the kubelet's own pull with no fallback, a pod started from a preloaded image, the kubelet's pull-secret matching against a private
-# registry, the same pull THROUGH the Probation endpoint (LANE=cluster, registry-lib.sh: the harness's policy server next to kind, policy-server.mjs), and the
-# systemd propagation of nftables.service to the firewall unit. Read docs/plans/package-firewall-mvp-lf/evidence/slice-26.md, "Lanes".
+# and its helpers by tests/e2e/native/lane_probe.test.py. Added after that run and run by Cluster run 46205511097 on 30c5458 (assertions ran/failed: kind calico job
+# 141167167175 38/0, kind cilium job 141167167641 45/0, cri-node job 141167166940 29/0): the Cilium leg (CNI=cilium), and in LANE=cri the kubelet's
+# own pull with no fallback, a pod started from a preloaded image, the kubelet's pull-secret matching against a private registry, the same pull THROUGH
+# the Probation endpoint (LANE=cluster, registry-lib.sh: the harness's policy server next to kind, policy-server.mjs), and the systemd propagation of
+# nftables.service to the firewall unit. Not run: a real node, boot persistence. Read docs/plans/package-firewall-mvp-lf/evidence/slice-26.md, "Lanes".
 #
 #   LANE=cluster (default)  kind with a control plane and four workers (workers 1 and 4 = the service pool, worker 2 = the approved node,
 #                           worker 3 = an unapproved node) and Calico (CNI=calico, default) or Cilium (CNI=cilium) without encapsulation (the

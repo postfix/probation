@@ -1,6 +1,6 @@
 # Sourced by run-kind-lane.sh (and by tests/node_scripts.rs, with stub tools): the private registry the pull-secret checks use, the pods of the kubelet's own
-# pulls, and `pull_through_service`, the kubelet's pull secret THROUGH the Probation endpoint of the cluster lane. Needs lane-lib.sh. NOT RUN YET on a
-# hosted runner (hosted run pending).
+# pulls, and `pull_through_service`, the kubelet's pull secret THROUGH the Probation endpoint of the cluster lane. Needs lane-lib.sh. Run on hosted
+# runners by Cluster run 46205511097 on 30c5458 (cri-node job 141167166940, kind calico job 141167167175, kind cilium job 141167167641, all green).
 # Public images, pinned by digest: the one the private registry is filled with, the registry itself, the cri lane's preload, and htpasswd (bcrypt, which
 # the registry requires). The preload must NOT be the private registry's image: the kubelet (KubeletEnsureSecretPulledImages, on by default since 1.35)
 # re-verifies, by pulling, an image it once pulled with a pull secret before a pod without that secret may use it (hosted run 46132781149).
