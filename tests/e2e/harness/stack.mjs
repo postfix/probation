@@ -14,6 +14,13 @@ const COMPOSE_DIR = join(ROOT, "tests/e2e/compose");
 export const OPERATOR_EMAIL = "ops@example.com";
 /// The managed firewalls' sync interval: short, so waits for propagation stay short.
 export const SYNC_INTERVAL = 10;
+/// A gateway log that shows nginx ran out of connections: it reset live tunnels, so the scenario's result cannot be trusted.
+export function gatewayLogProblem(text) {
+  return /worker_connections are not enough/.test(text)
+    ? "gateway nginx logged \"worker_connections are not enough\": the e2e gateway ran out of connection slots (raise worker_connections in compose/gateway-nginx.conf)"
+    : null;
+}
+
 const CORE = ["postgres", "gateway", "mail", "bridge"];
 const CLIENTS = ["client-npm", "client-pip", "client-uv", "client-twine", "client-ruby", "client-cargo", "client-go", "client-nuget", "client-maven", "client-conan", "client-oci"];
 const NIGHTLY_CLIENTS = [

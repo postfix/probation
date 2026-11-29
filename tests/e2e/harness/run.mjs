@@ -21,7 +21,7 @@ import { parseArgs } from "node:util";
 import { checkNativeCounts, junitProperties, nativeClients, parseClientHost, requireNativeLane } from "./client-host.mjs";
 import { helpers } from "./helpers.mjs";
 import { netStats } from "./net.mjs";
-import { ROOT, Stack } from "./stack.mjs";
+import { gatewayLogProblem, ROOT, Stack } from "./stack.mjs";
 
 // pbt and pbt-weekly: the property-based portal tests (harness/pbt.mjs), a shard of their own.
 // release-native and release-cluster are the parts of the release gate a container stack cannot run: the native service lifecycle
@@ -100,11 +100,13 @@ const stack = new Stack({
 
 const results = [];
 let built = args["skip-build"];
+let gatewaySeen = 0; // gateway log length already checked
 async function freshStack() {
   console.log(`e2e: starting the stack (${stack.project}, ${stack.net}.0/24)`);
   const started = performance.now();
   await stack.up({ build: !built });
   built = true;
+  gatewaySeen = 0;
   console.log(`e2e: stack up in ${((performance.now() - started) / 1000).toFixed(0)} s`);
 }
 
@@ -140,6 +142,11 @@ try {
       if (!stack.canary) await h.fakes.reset();
       await h.mail.purge();
       await scenario.run(h);
+      // Read after every scenario, not only after a failure: a green run must not hide connection resets.
+      const gateway = stack.logs("gateway");
+      const problem = gatewayLogProblem(gateway.slice(gatewaySeen));
+      gatewaySeen = gateway.length;
+      if (problem) throw new Error(problem);
     } catch (err) {
       error = err;
       console.error(`E2E FAIL ${scenario.id}: ${err.stack ?? err}`);
