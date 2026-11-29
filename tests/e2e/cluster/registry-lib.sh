@@ -35,6 +35,24 @@ private_registry_up() {
   skopeo copy --override-os linux --override-arch amd64 --dest-creds "puller:$PULL_PW" --dest-cert-dir "$WORK_DIR/registry/ca" "docker://$BUSYBOX" docker://localhost:5000/private/app:1
   REGIP=$(node_ip "$REG")
 }
+# A pull of IMAGE on NODE with no credential gets past TLS (no x509) and is refused for authorization. crictl's output and status go to stdout,
+# which `expect` keeps in expect.log, so a failure says why.
+pull_refused_for_authorization() { # pull_refused_for_authorization NODE IMAGE
+  local out rc=0
+  out=$(docker exec "$1" crictl pull "$2" 2>&1) || rc=$?
+  printf 'crictl pull %s on %s: exit %s\n%s\n' "$2" "$1" "$rc" "$out"
+  [ "$rc" -ne 0 ] && grep -Eqi 'authoriz|401' <<<"$out" && ! grep -q x509 <<<"$out"
+}
+# The node's containerd resolves the host of IMAGE: its pull got past the name lookup (whatever it then answered). containerd's Go resolver keeps
+# /etc/hosts for 5 s after it last read it (net/hosts.go, cacheMaxAge), so a line appended within that window is not seen yet and the name goes
+# to DNS (hosted run 46201332289: "lookup private.kind.test on 172.18.0.1:53: no such host", 4 s after the control pull). For wait_until.
+cri_resolves() { # cri_resolves NODE IMAGE
+  local out host=${2%%/*}
+  host=${host%:*}
+  out=$(docker exec "$1" crictl pull "$2" 2>&1) && return 0
+  printf 'crictl pull %s on %s (waiting for containerd to resolve %s):\n%s\n' "$2" "$1" "$host" "$out"
+  ! grep -qF "lookup $host" <<<"$out"
+}
 front_up() { [ "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:5001/v2/)" = 401 ]; }
 # The header-recording front of the private registry (registry-proxy.mjs, LANE=cluster's pull through the service): it terminates TLS with the
 # registry's own leaf (reg.crt, under the lane CA, so every client's trust stays as it is), forwards each request to the registry and records it

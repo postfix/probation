@@ -1529,11 +1529,13 @@ fn the_kind_lane_script_fails_when_a_step_aborts_or_nothing_was_asserted() {
     // unit brings its tables back (restart, reload) or removes them (stop). `fallback` makes the runtime pull from the registry after the restart;
     // `no_propagation` makes a restart of nftables.service drop the firewall tables for good. Two knobs come from the environment of a run:
     // LANE_STUB_X509 makes the private registry's TLS fail (the node did not read certs.d/<registry>/ca.crt), LANE_STUB_SAME_ID gives the
-    // preload the image id of the image the pull-secret pods pulled with a credential (the kubelet re-verifies such an image by pulling).
+    // preload the image id of the image the pull-secret pods pulled with a credential (the kubelet re-verifies such an image by pulling), and
+    // LANE_STUB_STALE_HOSTS=N makes the first N pulls of the private registry fail to resolve its name (containerd's Go resolver still holds the
+    // /etc/hosts it read before the lane appended private.kind.test, hosted run 46201332289).
     let docker = |fallback: bool, no_propagation: bool| {
         let d = root.display();
         format!(
-            "case \"$*\" in\n *\"inspect -f\"*) echo 172.18.0.5; exit 0 ;;\n *\"nft add table\"*) touch '{d}/marker'; exit 0 ;;\n *\"nft list table inet probation_lane_marker\"*) [ -e '{d}/marker' ]; exit $? ;;\n *\"nft list table inet probation_node_\"*) [ -e '{d}/fw' ]; exit $? ;;\n *install-firewall.sh*--root*) exit 0 ;;\n *install-firewall.sh*) touch '{d}/fw'; exit 0 ;;\n *\"systemctl restart nftables\"*) rm -f '{d}/marker'; {drop}exit 0 ;;\n *\"systemctl reload nftables\"*) rm -f '{d}/marker'; exit 0 ;;\n *\"systemctl stop nftables\"*) rm -f '{d}/marker' '{d}/fw'; touch '{d}/stopped'; exit 0 ;;\n *is-active*) [ ! -e '{d}/stopped' ]; exit $? ;;\n *\"systemctl restart containerd\"*) touch '{d}/restarted'; exit 0 ;;\n *\"crictl pull private.kind.test\"*) if [ -n \"${{LANE_STUB_X509:-}}\" ]; then echo 'tls: failed to verify certificate: x509: certificate signed by unknown authority' >&2; else echo 'pull access denied, repository does not exist or may require authorization: authorization failed: no basic auth credentials' >&2; fi; exit 1 ;;\n *\"crictl pull\"*) if [ -e '{d}/restarted' ] && [ {pull} = 0 ]; then echo 'dial tcp: lookup probation.kind.test' >&2; exit 1; fi; exit 0 ;;\n *\"crictl inspecti -o go-template\"*preloaded*) echo sha256:preload; exit 0 ;;\n *\"crictl inspecti -o go-template\"*) if [ -n \"${{LANE_STUB_SAME_ID:-}}\" ]; then echo sha256:preload; else echo sha256:private; fi; exit 0 ;;\n *\"crictl inspecti\"*) exit {inspect} ;;\n *logs*) echo 'level=info auth.user.name=puller'; exit 0 ;;\n *htpasswd*) echo 'puller:hash'; exit 0 ;;\nesac\nexit 0",
+            "case \"$*\" in\n *\"inspect -f\"*) echo 172.18.0.5; exit 0 ;;\n *\"nft add table\"*) touch '{d}/marker'; exit 0 ;;\n *\"nft list table inet probation_lane_marker\"*) [ -e '{d}/marker' ]; exit $? ;;\n *\"nft list table inet probation_node_\"*) [ -e '{d}/fw' ]; exit $? ;;\n *install-firewall.sh*--root*) exit 0 ;;\n *install-firewall.sh*) touch '{d}/fw'; exit 0 ;;\n *\"systemctl restart nftables\"*) rm -f '{d}/marker'; {drop}exit 0 ;;\n *\"systemctl reload nftables\"*) rm -f '{d}/marker'; exit 0 ;;\n *\"systemctl stop nftables\"*) rm -f '{d}/marker' '{d}/fw'; touch '{d}/stopped'; exit 0 ;;\n *is-active*) [ ! -e '{d}/stopped' ]; exit $? ;;\n *\"systemctl restart containerd\"*) touch '{d}/restarted'; exit 0 ;;\n *\"crictl pull private.kind.test\"*) n=$(cat '{d}/lookups' 2>/dev/null || echo 0); echo $((n + 1)) > '{d}/lookups'; if [ \"$n\" -lt \"${{LANE_STUB_STALE_HOSTS:-0}}\" ]; then echo 'failed to do request: Head \"https://private.kind.test:5000/v2/private/app/manifests/1\": dial tcp: lookup private.kind.test on 172.18.0.1:53: no such host' >&2; elif [ -n \"${{LANE_STUB_X509:-}}\" ]; then echo 'tls: failed to verify certificate: x509: certificate signed by unknown authority' >&2; else echo 'pull access denied, repository does not exist or may require authorization: authorization failed: no basic auth credentials' >&2; fi; exit 1 ;;\n *\"crictl pull\"*) if [ -e '{d}/restarted' ] && [ {pull} = 0 ]; then echo 'dial tcp: lookup probation.kind.test' >&2; exit 1; fi; exit 0 ;;\n *\"crictl inspecti -o go-template\"*preloaded*) echo sha256:preload; exit 0 ;;\n *\"crictl inspecti -o go-template\"*) if [ -n \"${{LANE_STUB_SAME_ID:-}}\" ]; then echo sha256:preload; else echo sha256:private; fi; exit 0 ;;\n *\"crictl inspecti\"*) exit {inspect} ;;\n *logs*) echo 'level=info auth.user.name=puller'; exit 0 ;;\n *htpasswd*) echo 'puller:hash'; exit 0 ;;\nesac\nexit 0",
             drop = if no_propagation {
                 format!("rm -f '{d}/fw'; ")
             } else {
@@ -1565,7 +1567,7 @@ fn the_kind_lane_script_fails_when_a_step_aborts_or_nothing_was_asserted() {
             stub(name, "exit 0");
         }
         stub("kind", "exit 0");
-        for f in ["restarted", "marker", "fw", "stopped"] {
+        for f in ["restarted", "marker", "fw", "stopped", "lookups"] {
             std::fs::remove_file(root.join(f)).ok();
         }
     };
@@ -1646,6 +1648,36 @@ fn the_kind_lane_script_fails_when_a_step_aborts_or_nothing_was_asserted() {
         "the node does not read certs.d (the private registry's TLS fails)",
         &[("LANE_STUB_X509", "1")],
         "the kind node's containerd reads registry hosts from /etc/containerd/certs.d",
+    );
+    // The pull's own output is kept in expect.log, whatever the outcome: a failure says why (run 46201332289 recorded nothing).
+    let expect_log =
+        || std::fs::read_to_string(root.join("lane/logs/expect.log")).unwrap_or_default();
+    assert!(
+        expect_log().contains("x509: certificate signed by unknown authority"),
+        "the failed pull's output is in expect.log: {}",
+        expect_log()
+    );
+    std::fs::remove_dir_all(root.join("lane")).ok();
+    // Hosted run 46201332289: the pull came 4 s after the control pull, inside the 5 s that containerd's Go resolver keeps /etc/hosts
+    // (net/hosts.go cacheMaxAge), so private.kind.test went to DNS ("no such host"). The lane waits, bounded, until containerd resolves the name;
+    // the certs.d assertion is then decided by its own pull, which is logged.
+    stub_all(false, false, true);
+    let stale = run(&[("LANE_STUB_STALE_HOSTS", "2")]);
+    assert!(
+        stale.status.success(),
+        "a name containerd resolves only after its hosts cache expires: {}",
+        text(&stale)
+    );
+    assert!(
+        expect_log().contains("lookup private.kind.test on 172.18.0.1:53: no such host")
+            && expect_log().contains("authorization failed: no basic auth credentials"),
+        "the waits and the assertion's pull are in expect.log: {}",
+        expect_log()
+    );
+    env_broken(
+        "the node's containerd never resolves the private registry's name",
+        &[("LANE_STUB_STALE_HOSTS", "1000")],
+        "the kind node's containerd resolves private.kind.test",
     );
     // The same run: the preload was the very image the pull-secret pods had pulled WITH a secret, and the kubelet (KubeletEnsureSecretPulledImages)
     // re-verified it by pulling. The premise that the preload is another image must fail when it is not.

@@ -76,7 +76,7 @@ if [ "$LANE" = cri ]; then
   # ---- LANE=cri ----
   NODE=$CLUSTER-control-plane
   # (not pause:3.10, the node's own sandbox image: a kind node ships it, so the control must pull an image the node does not hold)
-  REF=registry.k8s.io/pause:3.9
+  REF=registry.k8s.io/pause:3.9@sha256:7031c1b283388d2c2e09b57badb803c05ebed362dc88d84b480cc47f72a21097
   wait_cri "$NODE" || fail "the node's CRI did not answer"
   kubectl wait --for=condition=Ready node --all --timeout=300s
   expect "control: before the installer the node's CRI pulls $REF from its registry" docker exec "$NODE" crictl pull "$REF"
@@ -90,9 +90,11 @@ if [ "$LANE" = cri ]; then
   docker exec "$NODE" mkdir -p "/etc/containerd/certs.d/$PRIVATE"
   docker exec -i "$NODE" sh -c "cat > '/etc/containerd/certs.d/$PRIVATE/ca.crt'" < "$WORK_DIR/registry/ca/ca.crt"
   printf 'server = "https://%s"\n\n[host."https://%s"]\n  capabilities = ["pull", "resolve"]\n  ca = "ca.crt"\n' "$PRIVATE" "$PRIVATE" | docker exec -i "$NODE" sh -c "cat > '/etc/containerd/certs.d/$PRIVATE/hosts.toml'"
+  # The name is containerd's to resolve, and its resolver sees the line appended above only once its 5 s /etc/hosts cache has expired (registry-lib.sh, cri_resolves).
+  expect "the kind node's containerd resolves private.kind.test from the line appended to /etc/hosts (bounded wait)" wait_until 30 cri_resolves "$NODE" "$PRIV_IMAGE"
   # (Not `crictl info`: containerd 2.x reports no registry configuration there, and kind's own config_path is '', the default that reads certs.d.)
   # The registry's certificate is under the lane CA (registry-lib.sh): a pull with no credential gets past TLS only with certs.d/$PRIVATE/ca.crt, and is then refused (401).
-  expect "the kind node's containerd reads registry hosts from /etc/containerd/certs.d (a pull of $PRIV_IMAGE with no credential passes TLS with its ca.crt and is refused for authorization, not x509)" bash -c "out=\$(docker exec $NODE crictl pull $PRIV_IMAGE 2>&1) && exit 1; printf '%s' \"\$out\" | grep -Eqi 'authoriz|401' && ! printf '%s' \"\$out\" | grep -q x509"
+  expect "the kind node's containerd reads registry hosts from /etc/containerd/certs.d (a pull of $PRIV_IMAGE with no credential passes TLS with its ca.crt and is refused for authorization, not x509)" pull_refused_for_authorization "$NODE" "$PRIV_IMAGE"
   kubectl create secret docker-registry private-pull --docker-server="$PRIVATE" --docker-username=puller --docker-password="$PULL_PW"
   kubectl create secret docker-registry other-server-pull --docker-server=other.kind.test:5000 --docker-username=puller --docker-password="$PULL_PW"
   lane_pod secret-ok "$PRIV_IMAGE" Always private-pull

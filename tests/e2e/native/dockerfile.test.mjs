@@ -1,9 +1,72 @@
 // S6: base images by digest, Python tools by exact version and hash.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 // NATIVE_CLIENTS_DIR lets crlf.test.py point this at CRLF copies.
 const dir = process.env.NATIVE_CLIENTS_DIR ? `${process.env.NATIVE_CLIENTS_DIR}/` : new URL("../compose/clients/", import.meta.url).href;
 const load = (name) => readFileSync(process.env.NATIVE_CLIENTS_DIR ? `${dir}${name}` : new URL(name, dir), "utf8").replace(/\r\n/g, "\n"); // a Windows checkout may be CRLF
+const digest = /@sha256:[0-9a-f]{64}$/;
+const files = readdirSync(process.env.NATIVE_CLIENTS_DIR ?? new URL(dir)).filter((f) => f.endsWith(".Dockerfile"));
+assert.ok(files.length >= (process.env.NATIVE_CLIENTS_DIR ? 1 : 10), // crlf.test.py copies only native.Dockerfile
+  `the client Dockerfiles are found: ${files.join(" ")}`);
+for (const file of files) { // every FROM: scratch, an earlier stage, or an image pinned by digest (directly or via its ARG default)
+  const text = load(file), args = new Map(), stages = new Set();
+  for (const m of text.matchAll(/^ARG (\w+)=(\S+)$/gm)) args.set(m[1], m[2]);
+  const froms = [...text.matchAll(/^FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?/gim)];
+  assert.ok(froms.length > 0, `${file} has a FROM`);
+  for (const [, ref, stage] of froms) {
+    const image = ref.replace(/^\$\{(\w+)\}$/, (_, name) => args.get(name) ?? ref);
+    assert.ok(image === "scratch" || stages.has(image) || digest.test(image), `${file}: FROM ${ref} (${image}) is pinned by digest`);
+    if (stage) stages.add(stage);
+  }
+}
+// Compose files: every registry image (an `image:` field or a *_IMAGE build arg) carries a digest. Only images compose builds
+// locally are exempt: a localhost/ reference, or ${VAR:-localhost/...} whose default is one. Nothing else may hide a registry image.
+if (!process.env.NATIVE_CLIENTS_DIR) {
+  const composeDir = new URL("../compose/", import.meta.url);
+  const isLocal = (ref) => /^(\$\{\w+:-)?localhost\//.test(ref);
+  const refs = [];
+  for (const f of readdirSync(composeDir).filter((n) => n.endsWith(".yml"))) {
+    const text = readFileSync(new URL(f, composeDir), "utf8").replace(/\r\n/g, "\n");
+    for (const m of text.matchAll(/^\s*(?:image|\w*_IMAGE):\s*["']?([^\s"']+)["']?\s*$/gm)) refs.push([f, m[1]]);
+  }
+  const fakes = readFileSync(new URL("fakes.Dockerfile", composeDir), "utf8").replace(/\r\n/g, "\n");
+  for (const m of fakes.matchAll(/^FROM\s+(\S+)/gm)) refs.push(["fakes.Dockerfile", m[1]]);
+  const registry = refs.filter(([, ref]) => !isLocal(ref));
+  assert.ok(registry.length >= 7, `the compose registry images are found: ${registry.map((r) => r[1]).join(" ")}`);
+  for (const [f, ref] of registry) assert.match(ref, digest, `${f}: ${ref} is pinned by digest`);
+}
+// Scenario, harness and cluster sources: a registry image named in a string literal is pinned, unless listed here with its reason.
+if (!process.env.NATIVE_CLIENTS_DIR) {
+  const e2e = new URL("../", import.meta.url);
+  const sources = [["scenarios", /\.mjs$/], ["harness", /\.mjs$/], ["cluster", /\.(sh|mjs)$/]].flatMap(([d, ext]) =>
+    readdirSync(new URL(`${d}/`, e2e)).filter((n) => ext.test(n)).map((n) => `${d}/${n}`));
+  // [file, reference prefix, reason]: references that are never pulled from a real registry.
+  const exempt = [
+    ["scenarios/service-cluster.mjs", "docker.io/team/", "fake Docker Hub fixture published by h.fakes.publishOci"],
+    ["scenarios/service-cluster.mjs", "docker.io/private/", "fake Docker Hub fixture published by h.fakes.publishOci"],
+    ["scenarios/service-cluster.mjs", "docker.io/x/y:z", "name only handed to node.fetch with certificates that must be refused"],
+    ["scenarios/service-cluster.mjs", "ghcr.io/team/", "fake GHCR fixture published by h.fakes.publishOci"],
+    ["scenarios/service-cluster.mjs", "quay.io/team/", "fake registry fixture, expected to be refused"],
+    ["scenarios/service-cluster.mjs", "registry.k8s.io/pause:3.9", "text of a containerd config sample (sandbox_image) the installer rewrites, never pulled"],
+    ["scenarios/service-cluster-probe.mjs", "docker.io/library/alpine:latest", "fake Docker Hub fixture (fixtures/fakes/oci.mjs); the test asserts the tag request path /manifests/latest"],
+    ["cluster/run-kind-lane.sh", "registry.k8s.io/probation-lane/preloaded", "image archive built by the lane and preloaded; the name exists in no registry"],
+  ];
+  const quoted = /(?:--image[= ]|\bimage: )["']([^\s"'`$]+)["']/g;
+  const domains = /\b((?:docker\.io|registry\.k8s\.io|mcr\.microsoft\.com|quay\.io|ghcr\.io)\/[A-Za-z0-9._\/-]*[A-Za-z0-9](?::[\w.-]*\w)?(?:@sha256:[0-9a-f]{64})?)/g;
+  let found = 0;
+  for (const f of sources) {
+    const text = readFileSync(new URL(f, e2e), "utf8").replace(/\r\n/g, "\n");
+    const refs = new Set([...text.matchAll(domains)].map((m) => m[1]));
+    // localhost/ images are built by the project; hello-N names a fixture of fixtures/oci served by the fake registry.
+    for (const m of text.matchAll(quoted)) if (!/^(localhost\/|hello-\d$)/.test(m[1])) refs.add(m[1]);
+    for (const ref of refs) {
+      found++;
+      if (exempt.some(([file, prefix]) => file === f && ref.startsWith(prefix))) continue;
+      assert.match(ref, digest, `${f}: ${ref} is pinned by digest`);
+    }
+  }
+  assert.ok(found >= 20, `the scenario, harness and cluster image references are found: ${found}`);
+}
 const dockerfile = load("native.Dockerfile");
 const defaults = [...dockerfile.matchAll(/^ARG (?:NODE|PYTHON)_IMAGE=(\S+)$/gm)].map((m) => m[1]);
 assert.equal(defaults.length, 2);

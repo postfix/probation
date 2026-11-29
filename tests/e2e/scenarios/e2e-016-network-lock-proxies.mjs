@@ -115,7 +115,7 @@ export default async function networkLock(h) {
         runOnNetwork(h.stack, {
           name,
           ip,
-          image: "docker.io/library/nginx:1.27-alpine",
+          image: "docker.io/library/nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10",
           env: { NGINX_ENTRYPOINT_LOCAL_RESOLVERS: "1" },
           volumes: [`${template}:/etc/nginx/templates/default.conf.template:ro`, `${join(h.stack.work, "ca")}:/e2e/ca:ro`],
         }),
