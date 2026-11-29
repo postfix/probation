@@ -144,7 +144,7 @@ jobs:
           grep -v ' RELEASE-PACKAGE$' "$pkg/SHA256SUMS" > "$pkg/SHA256SUMS.new"
           mv "$pkg/SHA256SUMS.new" "$pkg/SHA256SUMS"
           echo "binary=$pkg/probation" >> "$GITHUB_OUTPUT"
-          echo "${{ matrix.target }}=$(shasum -a 256 "$pkg/probation" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "${{ matrix.target }}=$(shasum -a 256 < "$pkg/probation" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       # The package must not depend on Homebrew's OpenSSL: no dylib path of it in the binary, and the formula hidden while it runs.
       - name: The packaged binary needs no OpenSSL dylib
         run: |
@@ -287,7 +287,7 @@ jobs:
           mv "$pkg/SHA256SUMS.new" "$pkg/SHA256SUMS"
           echo "root=${RUNNER_TEMP//\\//}/pkg" >> "$GITHUB_OUTPUT"
           echo "binary=${pkg//\\//}/probation.exe" >> "$GITHUB_OUTPUT"
-          echo "sha256=$(sha256sum "$pkg/probation.exe" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum < "$pkg/probation.exe" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       # No OpenSSL, and no DLL of any kind that is not part of Windows or the C runtime, in what the binary imports.
       - name: The packaged exe imports only system libraries
         shell: powershell

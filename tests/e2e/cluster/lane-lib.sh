@@ -8,7 +8,12 @@ failed=0
 expect() { # expect NAME COMMAND...: the command's exit status decides
   local name=$1; shift
   ran=$((ran + 1))
-  if "$@" >>"$WORK_DIR/logs/expect.log" 2>&1; then echo "ok   $name"; else echo "FAIL $name"; failed=1; fi
+  rm -f "$WORK_DIR/logs/probe-setup-error"
+  local ok=0
+  "$@" >>"$WORK_DIR/logs/expect.log" 2>&1 || ok=1
+  # A probe pod that never started (pod_probe) is a broken lane, not a policy outcome: no pass and no FAIL line, the lane aborts naming the cause.
+  if [ -s "$WORK_DIR/logs/probe-setup-error" ]; then echo "setup error: probe pod did not start: $(cat "$WORK_DIR/logs/probe-setup-error") (assertion: $name)"; exit 1; fi
+  if [ "$ok" = 0 ]; then echo "ok   $name"; else echo "FAIL $name"; failed=1; fi
 }
 fail() { echo "FAIL $*"; exit 1; }
 finish() {
@@ -42,14 +47,28 @@ source_seen() { local out; out=$(probe "$@" || true); sed -n 's/.*may not be use
 source_is() { local want=$1; shift; [ "$(source_seen "$@")" = "$want" ]; }
 # A probe pod run to completion WITHOUT attaching: `kubectl run --rm -i` loses the stdout of a container that exits before the attach is made
 # (run 46185065802: curl answered, the output was empty). The pod is created, waited for (bounded) to reach Succeeded or Failed, its logs are read
-# and curl's own exit status is taken from the container status. A pod that never completes (or whose status or logs cannot be read) returns 125,
-# which no_answer_status rejects: a probe that could not run is not a drop. pod_probe OVERRIDES COMMAND (needs PROBE_IMAGE).
+# and curl's own exit status is taken from the container status. A pod that is created but whose status or logs cannot be read returns 125, which
+# no_answer_status rejects: a probe that could not run is not a drop. A pod that never terminates (the kubelet could not pull the image, run
+# 46252305644: Docker Hub 429) returns 126 AND writes its phase, waiting reason and events to stderr and its reason to logs/probe-setup-error,
+# which `expect` turns into a setup error that aborts the lane. pod_probe OVERRIDES COMMAND (needs PROBE_IMAGE).
 pod_done() { case $(kubectl get pod -n default "$1" -o jsonpath='{.status.phase}' 2>/dev/null) in Succeeded|Failed) return 0 ;; *) return 1 ;; esac; }
+pod_not_started() { # pod_not_started POD: say why the pod has not terminated
+  local phase wait events
+  phase=$(kubectl get pod -n default "$1" -o jsonpath='{.status.phase}' 2>/dev/null) || phase=
+  wait=$(kubectl get pod -n default "$1" -o jsonpath='{.status.containerStatuses[0].state.waiting.reason}: {.status.containerStatuses[0].state.waiting.message}' 2>/dev/null) || wait=
+  events=$(kubectl get events -n default --field-selector "involvedObject.name=$1" -o jsonpath='{range .items[*]}{.reason}: {.message}{"\n"}{end}' 2>/dev/null) || events=
+  printf 'probe pod %s did not terminate: phase %s, container waiting %s\nevents:\n%s\n' "$1" "${phase:-unknown}" "${wait:-none}" "$events" >&2
+  printf 'phase %s, %s' "${phase:-unknown}" "${wait:-no container status}" > "$WORK_DIR/logs/probe-setup-error"
+}
 pod_probe() {
   local name="probe-$RANDOM" rc=125 code out
-  if kubectl run "$name" -n default --restart=Never --image="$PROBE_IMAGE" --overrides="$1" -- sh -c "$2" >/dev/null 2>&1 && wait_until "${PROBE_BUDGET:-120}" pod_done "$name"; then
-    code=$(kubectl get pod -n default "$name" -o jsonpath='{.status.containerStatuses[0].state.terminated.exitCode}' 2>/dev/null) || code=
-    if out=$(kubectl logs -n default "$name" 2>/dev/null) && [[ $code =~ ^[0-9]+$ ]]; then printf '%s' "$out"; rc=$code; fi
+  if kubectl run "$name" -n default --restart=Never --image="$PROBE_IMAGE" --overrides="$1" -- sh -c "$2" >/dev/null 2>&1; then
+    if wait_until "${PROBE_BUDGET:-120}" pod_done "$name"; then
+      code=$(kubectl get pod -n default "$name" -o jsonpath='{.status.containerStatuses[0].state.terminated.exitCode}' 2>/dev/null) || code=
+      if out=$(kubectl logs -n default "$name" 2>/dev/null) && [[ $code =~ ^[0-9]+$ ]]; then printf '%s' "$out"; rc=$code; fi
+    else
+      pod_not_started "$name"; rc=126
+    fi
   fi
   kubectl delete pod -n default "$name" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   return "$rc"

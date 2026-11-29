@@ -86,7 +86,7 @@ if (!process.env.NATIVE_CLIENTS_DIR) {
     ["cluster/run-kind-lane.sh", "registry.k8s.io/probation-lane/preloaded", "image archive built by the lane and preloaded; the name exists in no registry"],
   ];
   const quoted = /(?:--image[= ]|\bimage: )["']([^\s"'`$]+)["']/g;
-  const domains = /\b((?:docker\.io|registry\.k8s\.io|mcr\.microsoft\.com|quay\.io|ghcr\.io)\/[A-Za-z0-9._\/-]*[A-Za-z0-9](?::[\w.-]*\w)?(?:@sha256:[0-9a-f]{64})?)/g;
+  const domains = /\b((?:docker\.io|mirror\.gcr\.io|registry\.k8s\.io|mcr\.microsoft\.com|quay\.io|ghcr\.io)\/[A-Za-z0-9._\/-]*[A-Za-z0-9](?::[\w.-]*\w)?(?:@sha256:[0-9a-f]{64})?)/g;
   let found = 0;
   for (const f of sources) {
     const text = readFileSync(new URL(f, e2e), "utf8").replace(/\r\n/g, "\n");

@@ -293,7 +293,7 @@ expect "admission: a second Service is refused by the policy" bash -c "kubectl -
 #     address); only then does it probe the APPROVED node's NodePort from outside: the same masquerade gives worker 2's address, which is in
 #     allowed_peer_cidrs, and the service ADMITS the outsider. The SNAT address is observed, not assumed: on a CNI that masquerades with another address
 #     the first assertion fails and says so.
-PROBE_IMAGE=docker.io/curlimages/curl@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69 # the pinned curl image of the pod probes
+PROBE_IMAGE=mirror.gcr.io/curlimages/curl@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69 # the pinned curl image of the pod probes: the kubelet pulls it anonymously, so from Google's mirror (same digest, same bytes), not Docker Hub (429, run 46252305644)
 probe() { # probe FROM ADDRESS
   local from=$1 address=$2
   local cmd="curl -sk --max-time 10 --resolve $ENDPOINT_NAME:$NODEPORT:$address https://$ENDPOINT_NAME:$NODEPORT/v2/"
@@ -381,7 +381,7 @@ spec:
   securityContext: {runAsNonRoot: true, runAsUser: 100, seccompProfile: {type: RuntimeDefault}}
   containers:
     - name: s
-      image: docker.io/curlimages/curl@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69
+      image: mirror.gcr.io/curlimages/curl@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69
       command: [sleep, '600']
       securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
       volumeMounts: [{name: d, mountPath: /d}]

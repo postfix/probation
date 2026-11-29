@@ -2347,7 +2347,12 @@ fn the_kind_lane_pod_probe_reads_logs_and_exit_status_without_attaching() {
         }
     }
     let lane = std::fs::read_to_string(cluster.join("run-kind-lane.sh")).unwrap();
-    assert!(lane.contains("PROBE_IMAGE=docker.io/curlimages/curl@sha256:"));
+    // The kubelet pulls the probe image anonymously: Docker Hub answered 429 (run 46252305644), so it comes from Google's mirror, same digest.
+    assert!(lane.contains("PROBE_IMAGE=mirror.gcr.io/curlimages/curl@sha256:"));
+    assert!(
+        !lane.contains("docker.io/curlimages"),
+        "no node pulls the probe image from Docker Hub"
+    );
     assert!(lane.contains("hostpod3) pod_probe") && lane.contains("pod3) pod_probe"));
 
     let lib = cluster.join("lane-lib.sh");
@@ -2373,8 +2378,8 @@ fn the_kind_lane_pod_probe_reads_logs_and_exit_status_without_attaching() {
         ),
         (&[("PHASE", "Failed"), ("CODE", "28")], "", 28),
         (&[("PHASE", "Failed"), ("CODE", "7")], "", 7),
-        // never completes: not a drop
-        (&[("PHASE", "Pending")], "", 125),
+        // never completes: not a drop, and a status of its own (the lane aborts on it)
+        (&[("PHASE", "Pending")], "", 126),
         // cannot be created
         (
             &[("PHASE", "Succeeded"), ("CODE", "0"), ("KRUN_FAIL", "1")],
@@ -2422,6 +2427,50 @@ fn the_kind_lane_pod_probe_reads_logs_and_exit_status_without_attaching() {
         .status()
         .unwrap();
     assert!(drop.success());
+}
+
+/// Hosted run 46252305644: the kubelet's anonymous pull of the probe image got HTTP 429, the pods never started, `pod_probe` returned 125 and the
+/// lane counted a NetworkPolicy/D1 FAIL with no cause. A probe pod that never terminates is a setup error: its phase, waiting reason and events go
+/// to the log, `expect` aborts the lane naming the reason, and nothing counts as a pass.
+#[test]
+fn a_probe_pod_stuck_in_image_pull_backoff_aborts_the_kind_lane_as_a_setup_error() {
+    let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e/cluster/lane-lib.sh");
+    let work = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(work.path().join("logs")).unwrap();
+    let kubectl = work.path().join("kubectl");
+    std::fs::write(&kubectl, "#!/bin/sh\ncase \"$*\" in\n *\"run \"*) exit 0 ;;\n *phase*) printf Pending ;;\n *waiting*) printf 'ImagePullBackOff: 429 Too Many Requests' ;;\n *events*) printf 'Failed: toomanyrequests: You have reached your unauthenticated pull rate limit\\n' ;;\nesac\nexit 0\n").unwrap();
+    std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        work.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let script = format!(
+        ". '{}'\nPROBE_IMAGE=img PROBE_BUDGET=1 POLL_SECONDS=0.01\nprobe() {{ pod_probe '{{}}' 'curl x'; }}\nexpect 'a pod on the unapproved node gets no answer' dropped_or_refused pod3 10.0.0.1\necho 'not reached'",
+        lib.display()
+    );
+    let o = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .env("PATH", &path)
+        .env("WORK_DIR", work.path())
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(
+        out.contains("setup error: probe pod did not start: phase Pending, ImagePullBackOff: 429 Too Many Requests"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("ok   ") && !out.contains("FAIL ") && !out.contains("not reached"),
+        "a probe that could not run is neither a pass nor a policy failure: {out}"
+    );
+    let log = std::fs::read_to_string(work.path().join("logs/expect.log")).unwrap();
+    assert!(
+        log.contains("phase Pending") && log.contains("toomanyrequests"),
+        "{log}"
+    );
 }
 
 /// M3/L7: the lane's assertion helpers (tests/e2e/cluster/lane-lib.sh) decide on what `probe` prints; each is driven with stub output, and a

@@ -600,8 +600,10 @@ for build, binary_name in (("service-macos-build", "probation"), ("service-windo
     build_steps = (service_jobs.get(build) or {}).get("steps") or []
     pkg_steps = [st for st in build_steps if st.get("id") == "pkg"]
     need(len(pkg_steps) == 1 and re.search(r'echo "binary=[^"\n]*' + re.escape(binary_name) + r'" >> "\$GITHUB_OUTPUT"', str(pkg_steps[0].get("run", ""))) is not None, f"native-service.yml job {build} must have one step with id pkg that writes binary=<path of {binary_name}> to $GITHUB_OUTPUT")
+    # Hosted run 46252298127: Git Bash's sha256sum prefixes its line with `\` when the file NAME holds a backslash ($pkg does), and the attest job
+    # rejected `sha256:\<hex>`. The digest line must hash stdin (`< file`), whose output is `<hex>  -` with no escape.
     # security-2-1: the same step writes the sha256 of that binary under the key the attest job reads (`<target>` on macOS, `sha256` on Windows).
-    digest_line = r'echo "(\$\{\{ matrix\.target \}\})=\$\(shasum -a 256 "\$pkg/probation" \| cut -d\' \' -f1\)" >> "\$GITHUB_OUTPUT"' if build == "service-macos-build" else r'echo "sha256=\$\(sha256sum "\$pkg/probation\.exe" \| cut -d\' \' -f1\)" >> "\$GITHUB_OUTPUT"'
+    digest_line = r'echo "(\$\{\{ matrix\.target \}\})=\$\(shasum -a 256 < "\$pkg/probation" \| cut -d\' \' -f1\)" >> "\$GITHUB_OUTPUT"' if build == "service-macos-build" else r'echo "sha256=\$\(sha256sum < "\$pkg/probation\.exe" \| cut -d\' \' -f1\)" >> "\$GITHUB_OUTPUT"'
     need(len(pkg_steps) == 1 and re.search(digest_line, str(pkg_steps[0].get("run", ""))) is not None, f"native-service.yml job {build}: the pkg step must write the sha256 of {binary_name} to $GITHUB_OUTPUT (`<target>=` on macOS, `sha256=` on Windows)")
     binary_uploads = [st for st in build_steps if str(st.get("uses", "")).startswith("actions/upload-artifact@") and str((st.get("with") or {}).get("name", "")).startswith("ci-binary-")]
     need(len(binary_uploads) == 1 and (binary_uploads[0].get("with") or {}).get("path") == "${{ steps.pkg.outputs.binary }}", f"native-service.yml job {build} must upload its ci-binary-* artifact from `${{{{ steps.pkg.outputs.binary }}}}` (one named file, no glob), so the artifact root holds {binary_name}")

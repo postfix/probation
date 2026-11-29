@@ -362,8 +362,11 @@ service_mutations = {
     "native-service: the attest-macos matrix has a third target (security-2-1)": swap(MATRIX_MAC, "        target: [aarch64-apple-darwin, x86_64-apple-darwin, x86_64-unknown-linux-gnu]\n"),
     "native-service: the attest-macos matrix lacks a target (security-2-1)": swap(MATRIX_MAC, "        target: [aarch64-apple-darwin]\n"),
     "native-service: the macOS build job output of a target is missing (security-2-1)": swap("      x86_64-apple-darwin: ${{ steps.pkg.outputs.x86_64-apple-darwin }}\n", ""),
-    "native-service: the macOS build job writes no digest (security-2-1)": swap('          echo "${{ matrix.target }}=$(shasum -a 256 "$pkg/probation" | cut -d\' \' -f1)" >> "$GITHUB_OUTPUT"\n', ""),
-    "native-service: the Windows build job writes no digest (security-2-1)": swap('          echo "sha256=$(sha256sum "$pkg/probation.exe" | cut -d\' \' -f1)" >> "$GITHUB_OUTPUT"\n', ""),
+    "native-service: the macOS build job writes no digest (security-2-1)": swap('          echo "${{ matrix.target }}=$(shasum -a 256 < "$pkg/probation" | cut -d\' \' -f1)" >> "$GITHUB_OUTPUT"\n', ""),
+    "native-service: the Windows build job writes no digest (security-2-1)": swap('          echo "sha256=$(sha256sum < "$pkg/probation.exe" | cut -d\' \' -f1)" >> "$GITHUB_OUTPUT"\n', ""),
+    # Hosted run 46252298127: a named file lets sha256sum print a leading backslash (the path holds one), which the attest job rejects.
+    "native-service: the Windows digest hashes a named file, whose output can carry a backslash escape": swap('sha256sum < "$pkg/probation.exe"', 'sha256sum "$pkg/probation.exe"'),
+    "native-service: the macOS digest hashes a named file": swap('shasum -a 256 < "$pkg/probation"', 'shasum -a 256 "$pkg/probation"'),
     "native-service: the Windows build job outputs no sha256 (security-2-1)": swap("    outputs:\n      sha256: ${{ steps.pkg.outputs.sha256 }}\n", ""),
     "native-service: attest-windows downloads the package again (security-2-1)": swap(ATT_WIN, DL_STEP + "          pattern: ci-package-windows\n          merge-multiple: false\n" + ATT_WIN),
     "native-service: attest-windows attests the digest of the macOS build (security-2-1)": swap("subject-digest: sha256:${{ needs.service-windows-build.outputs.sha256 }}", "subject-digest: sha256:${{ needs.service-macos-build.outputs.sha256 }}"),
