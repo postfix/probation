@@ -49,6 +49,45 @@ export async function waitFor(what, check, { timeout = 60_000, every = 500 } = {
   }
 }
 
+/// Host-network waits recorded by settleHostNetwork (run.mjs writes them into harness-events.json and the summary line).
+export const hostNetworkSettles = [];
+
+const ipRun = (args) => spawnSync("ip", args, { encoding: "utf8" });
+
+/// Every container Docker starts brings up a host veth whose IPv6 link-local address stays tentative for 1-2 s; when DAD ends the
+/// kernel sends RTM_NEWADDR, which Chromium treats as a network change (ERR_NETWORK_CHANGED on connects in flight). So browser work
+/// waits until no tentative address is left. Instant when `ip` is missing or fails (rootless podman). `run`, `every`, `timeout` and
+/// `settles` are seams for tests.
+export async function settleHostNetwork({ run = ipRun, timeout = 10_000, every = 100, settles = hostNetworkSettles } = {}) {
+  const tentative = () => {
+    const r = run(["-6", "-o", "addr", "show", "tentative", "-dadfailed"]);
+    return r.error || r.status !== 0 ? "" : (r.stdout ?? "").trim();
+  };
+  let addresses = tentative();
+  if (!addresses) return;
+  const waitedOn = addresses;
+  const started = Date.now();
+  try {
+    await waitFor("host network", () => !(addresses = tentative()), { timeout, every });
+  } catch {
+    throw new Error(`harness setup: host network did not settle within ${timeout} ms; tentative addresses:\n${addresses}`);
+  }
+  settles.push({ waitedMs: Date.now() - started, addresses: waitedOn });
+}
+
+/// On ERR_NETWORK_CHANGED, writes the host's addresses next to the scenario's logs (diagnosis only; the scenario is not retried).
+export function dumpAddrOnNetworkChanged(err, dir, run = ipRun) {
+  if (!/ERR_NETWORK_CHANGED/.test(`${err?.message ?? err}`)) return;
+  const r = run(["-o", "addr"]);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "ip-addr.txt"), r.error ? String(r.error) : `${r.stdout ?? ""}${r.stderr ?? ""}`);
+}
+
+/// The summary line of what the harness did that a green result could hide.
+export function harnessEventsLine({ upRetries, netResends, purgedDnsRecords, hostNetworkSettles: settles }) {
+  return `e2e: harness events: ${upRetries.length} stack-up retries${upRetries.map((r) => ` [attempt ${r.attempt}: ${r.error}]`).join("")}, ${netResends} idempotent resends, ${purgedDnsRecords.length} stale DNS records removed, ${settles.length} host-network settles${settles.map((s) => ` [${s.waitedMs} ms: ${s.addresses.replace(/\s+/g, " ")}]`).join("")}`;
+}
+
 /// The DNS server the gateway's nginx asks for the upstream names. Docker's embedded DNS is at 127.0.0.11; Podman's
 /// answers on the network's gateway address. `E2E_RESOLVER` overrides.
 export function resolverFor({ versionText, net, override }) {

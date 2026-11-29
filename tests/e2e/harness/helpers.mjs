@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Authenticator, Portal, between, expect, hidden, randomClientIp, request, totp, unescape } from "./net.mjs";
-import { OPERATOR_EMAIL, SYNC_INTERVAL, enableTotp, signInWithCode, waitFor } from "./stack.mjs";
+import { OPERATOR_EMAIL, SYNC_INTERVAL, enableTotp, settleHostNetwork, signInWithCode, waitFor } from "./stack.mjs";
 
 const FAKES = "http://fakes.e2e.test:8080";
 const MAIL = "http://mail.e2e.test:8025/api/v1";
@@ -251,6 +251,7 @@ export function helpers(stack, { log = console.log } = {}) {
     /// A Playwright Chromium context that reaches the stack through the bridge. The e2e
     /// CA is not in Chromium's store, so certificate errors are ignored there.
     async browser() {
+      await settleHostNetwork(); // before launch and before every context: a DAD-done address event breaks Chromium's connects in flight
       if (!browser) {
         const { chromium } = await import("playwright");
         browser = await chromium.launch({ proxy: { server: `http://127.0.0.1:${stack.bridgePort}` } });

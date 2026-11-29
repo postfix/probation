@@ -21,7 +21,7 @@ import { parseArgs } from "node:util";
 import { checkNativeCounts, junitProperties, nativeClients, parseClientHost, requireNativeLane } from "./client-host.mjs";
 import { helpers } from "./helpers.mjs";
 import { netStats } from "./net.mjs";
-import { gatewayLogProblem, ROOT, Stack } from "./stack.mjs";
+import { dumpAddrOnNetworkChanged, gatewayLogProblem, harnessEventsLine, hostNetworkSettles, ROOT, Stack } from "./stack.mjs";
 
 // pbt and pbt-weekly: the property-based portal tests (harness/pbt.mjs), a shard of their own.
 // release-native and release-cluster are the parts of the release gate a container stack cannot run: the native service lifecycle
@@ -151,6 +151,7 @@ try {
       error = err;
       console.error(`E2E FAIL ${scenario.id}: ${err.stack ?? err}`);
       await stack.collect(join(out, "logs", scenario.id));
+      dumpAddrOnNetworkChanged(err, join(out, "logs", scenario.id));
     } finally {
       await h.close();
     }
@@ -174,9 +175,9 @@ process.exit(failed.length || incomplete.length || results.length < selected.len
 /// What the harness did that a green result could hide: stack bring-ups retried on an engine or one-off failure, requests sent a second
 /// time on a stale kept-alive connection, stale DNS records removed. Printed and written next to junit.xml.
 function writeHarnessEvents() {
-  const events = { upRetries: stack.upRetries ?? [], netResends: netStats().resends, purgedDnsRecords: stack.purgedDns ?? [] };
+  const events = { upRetries: stack.upRetries ?? [], netResends: netStats().resends, purgedDnsRecords: stack.purgedDns ?? [], hostNetworkSettles };
   writeFileSync(join(out, "harness-events.json"), `${JSON.stringify(events, null, 2)}\n`);
-  console.log(`e2e: harness events: ${events.upRetries.length} stack-up retries${events.upRetries.map((r) => ` [attempt ${r.attempt}: ${r.error}]`).join("")}, ${events.netResends} idempotent resends, ${events.purgedDnsRecords.length} stale DNS records removed`);
+  console.log(harnessEventsLine(events));
 }
 
 function writeJunit() {
