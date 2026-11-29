@@ -18,13 +18,15 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Fails unless this run is a release tag. Jobs that publish or attest need it (no job-level `if`: a failed need skips them).
+  # Fails unless this run is a push of a release tag (a workflow_dispatch fails here on any ref, a tag included: D30). Jobs that publish or attest
+  # need it (no job-level `if`: a failed need skips them).
   tag-guard:
     runs-on: ubuntu-latest
     steps:
       - name: Require a v*.*.* tag
         shell: bash
         run: |
+          test "$GITHUB_EVENT_NAME" = push
           test "$GITHUB_REF_TYPE" = tag
           case "$GITHUB_REF" in
             refs/tags/v*.*.*) ;;
@@ -147,6 +149,12 @@ jobs:
   # `release` needs native-service itself, and publish-release, publish and images need `release`.
   build:
     needs: [codeql, build-windows]
+    # Each matrix leg sets only its own target's output: the artifact id release and attest download by (security-2-1).
+    outputs:
+      x86_64-unknown-linux-gnu: ${{ steps.ids.outputs.x86_64-unknown-linux-gnu }}
+      aarch64-unknown-linux-gnu: ${{ steps.ids.outputs.aarch64-unknown-linux-gnu }}
+      aarch64-apple-darwin: ${{ steps.ids.outputs.aarch64-apple-darwin }}
+      x86_64-apple-darwin: ${{ steps.ids.outputs.x86_64-apple-darwin }}
     strategy:
       matrix:
         include:
@@ -193,17 +201,29 @@ jobs:
           tar czf "$pkg.tar.gz" "$pkg"
           shasum -a 256 "$pkg.tar.gz" > "$pkg.tar.gz.sha256"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: upload
         with:
           name: probation-${{ matrix.target }}
           path: |
             probation-*.tar.gz
             probation-*.tar.gz.sha256
+      # release and attest download this artifact by its id: an id is immutable (a re-upload under the same name gets a new one), so they get
+      # these bytes or fail (security-2-1).
+      - name: Name the artifact id for release and attest
+        id: ids
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ID: ${{ steps.upload.outputs.artifact-id }}
+        run: echo "$TARGET=$ID" >> "$GITHUB_OUTPUT"
 
   # Windows: a zip with probation.exe, the OpenSSL DLL it loads, the service installer (install-service.ps1) and the files it
   # installs from. Built after the same gate as the other targets.
   build-windows:
     needs: codeql
     runs-on: windows-2025
+    outputs:
+      x86_64-pc-windows-msvc: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -237,6 +257,7 @@ jobs:
           7z a "$pkg.zip" "$pkg"
           sha256sum "$pkg.zip" > "$pkg.zip.sha256"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: upload
         with:
           name: probation-x86_64-pc-windows-msvc
           path: |
@@ -244,15 +265,21 @@ jobs:
             probation-*.zip.sha256
 
   release:
-    needs: [build, e2e, native, native-service, tag-guard]
+    needs: [build, build-windows, e2e, native, native-service, tag-guard]
     runs-on: ubuntu-latest
     permissions:
       contents: write
       id-token: write
     steps:
+      # The five build artifacts by id, not by name or pattern: an artifact another job of the run uploaded or replaced has another id (security-2-1).
+      - name: Require the five build artifact ids
+        shell: bash
+        env:
+          IDS: ${{ needs.build.outputs.x86_64-unknown-linux-gnu }},${{ needs.build.outputs.aarch64-unknown-linux-gnu }},${{ needs.build.outputs.aarch64-apple-darwin }},${{ needs.build.outputs.x86_64-apple-darwin }},${{ needs.build-windows.outputs.x86_64-pc-windows-msvc }}
+        run: '[[ "$IDS" =~ ^[0-9]+(,[0-9]+){4}$ ]]'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: probation-*
+          artifact-ids: ${{ needs.build.outputs.x86_64-unknown-linux-gnu }},${{ needs.build.outputs.aarch64-unknown-linux-gnu }},${{ needs.build.outputs.aarch64-apple-darwin }},${{ needs.build.outputs.x86_64-apple-darwin }},${{ needs.build-windows.outputs.x86_64-pc-windows-msvc }}
           merge-multiple: true
       # Keyless cosign signature of every binary (the Sigstore bundle is the signature, the certificate and the transparency-log proof).
       # install-service.sh verifies it when cosign is installed: save probation-<version>-<target>.sigstore.json beside the binary as
@@ -279,16 +306,22 @@ jobs:
   # repository next to the same-origin .sha256 files. install-service.sh and .ps1 check it with `gh attestation verify` when gh is
   # installed (docs/operations.md).
   attest:
-    needs: [e2e, native, release, tag-guard]
+    needs: [build, build-windows, e2e, native, release, tag-guard]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
       attestations: write
     steps:
+      # The five build artifacts by id, not by name or pattern: an artifact another job of the run uploaded or replaced has another id (security-2-1).
+      - name: Require the five build artifact ids
+        shell: bash
+        env:
+          IDS: ${{ needs.build.outputs.x86_64-unknown-linux-gnu }},${{ needs.build.outputs.aarch64-unknown-linux-gnu }},${{ needs.build.outputs.aarch64-apple-darwin }},${{ needs.build.outputs.x86_64-apple-darwin }},${{ needs.build-windows.outputs.x86_64-pc-windows-msvc }}
+        run: '[[ "$IDS" =~ ^[0-9]+(,[0-9]+){4}$ ]]'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: probation-*
+          artifact-ids: ${{ needs.build.outputs.x86_64-unknown-linux-gnu }},${{ needs.build.outputs.aarch64-unknown-linux-gnu }},${{ needs.build.outputs.aarch64-apple-darwin }},${{ needs.build.outputs.x86_64-apple-darwin }},${{ needs.build-windows.outputs.x86_64-pc-windows-msvc }}
           merge-multiple: true
       - name: Unpack the binaries to attest
         run: |

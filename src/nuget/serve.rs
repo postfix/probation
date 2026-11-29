@@ -1120,6 +1120,13 @@ async fn single_flight(
         }
         Arc::clone(gates.entry(key.clone()).or_default())
     };
+    // Free: this request refreshes. Busy: another one is refreshing, and this one waits for what it shares.
+    let gate = match Arc::clone(&gate).try_lock_owned() {
+        Ok(held) => return Ok(Some(held)),
+        Err(_) => gate,
+    };
+    #[cfg(feature = "test-support")]
+    crate::pause::at("registration gate busy", &key.2).await;
     tokio::time::timeout(REFRESH_WAIT, gate.lock_owned())
         .await
         .map(Some)
@@ -1543,6 +1550,8 @@ pub async fn serve_registration_index(
         None => {
             let (cached, raw) =
                 refresh_with_docs(app, id, &key, &key, now, principal, &resources).await?;
+            #[cfg(feature = "test-support")]
+            crate::pause::at("before registration share", id).await;
             if shareable && app.service_policy().is_some() {
                 remember_project(app, share_key.clone(), monotonic, &cached);
             }

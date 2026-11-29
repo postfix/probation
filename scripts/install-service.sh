@@ -380,13 +380,26 @@ verify_binary() {
   fi
   if ! command -v gh >/dev/null 2>&1; then
     [ "$release" -eq 0 ] || die "this is a release package and gh is not installed, so its attestation cannot be verified: install gh, or pass --allow-unverified to accept it unchecked"
+    [ -z "$SOURCE_DIGEST" ] || die "--source-digest $SOURCE_DIGEST (workflow $SIGNER_WORKFLOW) pins the attestation, and gh is not installed, so the pin cannot be checked; refusing. Install gh, or leave out the pin to install a dev package unverified"
     say "gh is not installed: the release attestation of $BINARY was NOT verified"
   else
-    gh attestation verify "$BINARY" --repo "$repo" --signer-workflow "$repo/$SIGNER_WORKFLOW" ${SOURCE_DIGEST:+--source-digest "$SOURCE_DIGEST"} >/dev/null 2>&1 \
-      || die "the attestation of $BINARY does not verify (gh attestation verify, pinned to $repo, workflow $SIGNER_WORKFLOW${SOURCE_DIGEST:+, source $SOURCE_DIGEST}); refusing. Use --no-verify only for a build you made yourself"
-    say "Verified the attestation of $BINARY (workflow $SIGNER_WORKFLOW${SOURCE_DIGEST:+, source $SOURCE_DIGEST})"
+    # The release workflow is pinned by certificate identity to a v<semver> tag; any other workflow by --signer-workflow plus the source commit.
+    local pin_what="workflow $SIGNER_WORKFLOW${SOURCE_DIGEST:+, source $SOURCE_DIGEST}"
+    local -a pin=(--signer-workflow "$repo/$SIGNER_WORKFLOW" ${SOURCE_DIGEST:+--source-digest "$SOURCE_DIGEST"})
+    if [ "$SIGNER_WORKFLOW" = ".github/workflows/release.yml" ]; then
+      pin=(--cert-identity-regex "$(release_identity_re "$repo")"); pin_what="workflow $SIGNER_WORKFLOW, tag v*.*.*"
+    fi
+    gh attestation verify "$BINARY" --repo "$repo" "${pin[@]}" >/dev/null 2>&1 \
+      || die "the attestation of $BINARY does not verify (gh attestation verify, pinned to $repo, $pin_what); refusing. Use --no-verify only for a build you made yourself"
+    say "Verified the attestation of $BINARY ($pin_what)"
   fi
   RELEASE_PACKAGE="$release" verify_cosign
+}
+
+# The certificate identity of release.yml run for a release tag (v<major>.<minor>.<patch> with an optional pre-release or build part) of repo $1.
+release_identity_re() {
+  local repo_re; repo_re="$(printf '%s' "$1" | sed -e 's/[.[\*^$()+?{|]/\\&/g')"
+  printf '%s' "^https://github\.com/${repo_re}/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?\$"
 }
 
 # The keyless cosign signature, when cosign is installed and a bundle is beside the binary (or named): a bundle that does not verify
@@ -402,9 +415,8 @@ verify_cosign() {
     [ "${RELEASE_PACKAGE:-0}" -eq 0 ] || die "this is a release package and its cosign bundle is missing ($bundle): download probation-<version>-<target>.sigstore.json, or pass --allow-unverified"
     say "no cosign bundle ($bundle): the cosign signature of $BINARY was NOT verified"; return 0
   fi
-  local repo_re; repo_re="$(printf '%s' "${PROBATION_RELEASE_REPO:-postfix/probation}" | sed -e 's/[.[\*^$()+?{|]/\\&/g')"
   cosign verify-blob --bundle "$bundle" \
-    --certificate-identity-regexp "^https://github\.com/${repo_re}/\.github/workflows/release\.yml@refs/tags/.+\$" \
+    --certificate-identity-regexp "$(release_identity_re "${PROBATION_RELEASE_REPO:-postfix/probation}")" \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com "$BINARY" >/dev/null 2>&1 \
     || die "the cosign signature of $BINARY does not verify; refusing. Use --no-verify only for a build you made yourself"
   say "Verified the cosign signature of $BINARY"

@@ -108,7 +108,10 @@ assert.ok(ps1.includes("-DevPackage") && ps1.includes("has no RELEASE-PACKAGE ma
 assert.ok(ps1.includes("[IO.Path]::GetFullPath($Binary) -ieq") && ps1.includes("compared canonically"), "the shipped binary is recognized however its path is spelled");
 assert.ok(ps1.includes("Get-ChildItem -LiteralPath $Path -Recurse -Force") && ps1.includes("anywhere below is refused outright"), "a pre-existing directory is judged with everything under it");
 assert.ok(!ps1.includes("*> $null") && ps1.includes("2>$null | Out-Null"), "no PowerShell 7-only redirection of all streams");
-assert.ok(ps1.includes('"^https://github\\.com/"') && ps1.includes("@refs/tags/.+$"), "the cosign identity is anchored and escaped");
+assert.ok(ps1.includes('"^https://github\\.com/"') && ps1.includes("@refs/tags/v[0-9]+"), "the cosign identity is anchored and escaped");
+assert.ok(ps1.includes("$SignerWorkflow -cne '.github/workflows/release.yml'") && !ps1.includes("$SignerWorkflow -ne") && ps1.includes("(?-i:\\.github/workflows/"), "the release-workflow comparison and the workflow pattern are case-sensitive (security-2-3)");
+assert.ok(ps1.includes("--cert-identity-regex") && ps1.includes("refs/tags/v[0-9]+") && !ps1.includes("refs/tags/.+"), "the release identity is bound to a v<semver> tag in gh and cosign (security-2-3)");
+assert.ok(verify.includes("if ($SourceDigest) { Die"), "a pinned -SourceDigest is refused when gh is missing (security-2-4)");
 assert.ok(ps1.includes("PROBATION_SERVICE_NAME"), "the key-file check is told the service name");
 assert.ok(ps1.includes("is, or sits behind, a link"), "package-manager files behind a link are refused");
 assert.ok(ps1.includes("ReparsePoint") && ps1.includes("is a junction or other reparse point: refusing"), "reparse points are refused");

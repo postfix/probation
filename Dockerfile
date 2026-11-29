@@ -18,7 +18,7 @@
 #     metadata fetch and every artifact download fails — so this package is
 #     load-bearing rather than cosmetic.
 
-FROM docker.io/library/rust:1.96.0-bookworm AS chef
+FROM docker.io/library/rust:1.96.0-bookworm@sha256:5e2214abe154fe26e39f64488952e5c991eeed1d6d6da7cc8381ae83927f0cfc AS chef
 
 RUN apt-get update \
  && apt-get install --yes --no-install-recommends cmake perl libssl-dev \
@@ -57,7 +57,7 @@ COPY benches ./benches
 COPY crates ./crates
 RUN cargo build --release --locked --bin probation
 
-FROM docker.io/library/debian:bookworm-slim
+FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 LABEL org.opencontainers.image.title="probation" \
       org.opencontainers.image.licenses="Elastic-2.0"

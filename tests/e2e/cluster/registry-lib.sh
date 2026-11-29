@@ -117,10 +117,18 @@ registry_authorized_user_from() { # registry_authorized_user_from USER ADDRESS
   log=$(registry_log | grep -F 'msg="authorized request"' | grep -E "$(remoteaddr_of "$2")" || true)  # captured: `| grep -q` under pipefail can fail on SIGPIPE
   grep -qF 'useragent="probation/' <<<"$log"
 }
+# The kubelet presented the pull secret: htpasswd holds exactly USER, and the registry AUTHORIZED a request from the node's own address
+# (the lane's skopeo fill comes from the runner through 127.0.0.1:5000, so it is never from the node). Captured: no SIGPIPE under pipefail.
+registry_authorized_from_node() { # registry_authorized_from_node USER NODE_ADDRESS
+  local log
+  htpasswd_users_are "$1" || return 1
+  log=$(registry_log | grep -F 'msg="authorized request"' | grep -E "$(remoteaddr_of "$2")" || true)
+  [ -n "$log" ]
+}
 # ... and the address of a client in the registry's log: "IP:port" for a direct client, a bare IP (X-Forwarded-For) behind the front.
 remoteaddr_of() { printf 'remoteaddr="?%s([:" ]|$)' "${1//./\\.}"; }
 registry_log_saw_address() { local log; log=$(registry_log); grep -qE "$(remoteaddr_of "$1")" <<<"$log"; } # captured: no SIGPIPE under pipefail
-registry_never_saw() { ! registry_log | grep -qF -- "$1"; }
+registry_never_saw() { local log; log=$(registry_log); ! grep -qF -- "$1" <<<"$log"; } # captured: no SIGPIPE under pipefail
 # The front's record (registry-proxy.mjs): one JSON object per request.
 front_record() { docker logs "$REG_FRONT" 2>/dev/null | grep '^{' || true; }
 sha256_of() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }

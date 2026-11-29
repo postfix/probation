@@ -257,7 +257,7 @@ What the installer guarantees:
   directory, `..`, a URL or another repository is refused before anything runs, and the `--repo` pin stays. It is for a package that a
   workflow other than the release attests (the hosted service lanes attest their CI package from `native-service.yml`). A workflow
   other than the release one also needs `--source-digest SHA` (`-SourceDigest`), the 40-character commit the attestation was built
-  from: without it the install refuses, because any writer can run such a workflow on any branch. The option changes which attestation
+  from: without it the install refuses: a writer can run such a workflow on any branch, and only the commit tells the runs apart. The release workflow is pinned instead to a `v*.*.*` tag (gh's certificate identity and the cosign identity both require `release.yml@refs/tags/v<major>.<minor>.<patch>`), so the guarantee is only as strong as the rule on who may create such tags (repository rulesets). A `--source-digest` pin that cannot be checked because `gh` is missing refuses the install. The option changes which attestation
   is accepted; it does not turn the check off as `--no-verify` does, and the cosign check stays pinned to the release workflow.
 - **The listener stays on loopback.** Reaching it from another machine needs the deliberate TLS plus `allowed_peer_cidrs`
   setup of the shared service (section 6); the installer does not open it.

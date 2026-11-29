@@ -349,3 +349,60 @@ async fn a_request_after_the_registration_gate_opens_finds_the_documents_it_guar
          documents, so a request in between found neither and fetched them again"
     );
 }
+
+/// While one request holds the registration gate and has not shared the documents yet, a second
+/// request must find the gate busy and wait. A refresh that released the gate before sharing would
+/// let the second one take it, fetch the registration again and finish on its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_arrives_while_the_registration_is_unshared_waits_on_the_gate() {
+    let h = harness(0).await;
+    let id = "busy.pkg";
+    serve_pages(&h, id, &[vec![("1.0.0", OLD)]], &[]);
+    let app = h.server.app();
+    let root = Url::parse("http://localhost/nuget/").unwrap();
+
+    let held = probation::pause::arm("before registration share", id);
+    let busy = probation::pause::arm("registration gate busy", id);
+    let spawn = || {
+        let (app, root) = (Arc::clone(&app), root.clone());
+        tokio::spawn(async move {
+            probation::nuget::serve::serve_registration_index(&app, None, id, 0, &root)
+                .await
+                .map(drop)
+        })
+    };
+    let first = spawn();
+    held.reached().await;
+    let mut second = spawn();
+
+    // Exactly one of the two happens, with no timer: the second request either reports the busy
+    // gate or, having taken a free gate, finishes by itself.
+    let finished = tokio::select! {
+        () = busy.reached() => None,
+        done = &mut second => Some(done),
+    };
+    busy.release();
+    held.release();
+    first
+        .await
+        .unwrap()
+        .expect("the refreshing request is served");
+    let second = match finished {
+        Some(done) => done,
+        None => second.await,
+    };
+    second.unwrap().expect("the second request is served");
+
+    let registration = format!("{REG}{id}/index.json");
+    let calls = h
+        .registry
+        .calls()
+        .iter()
+        .filter(|url| url.path() == registration)
+        .count();
+    assert_eq!(
+        calls, 1,
+        "{calls} registration fetches: the refresh released its gate before it shared the \
+         documents, so a request in between found neither and fetched them again"
+    );
+}

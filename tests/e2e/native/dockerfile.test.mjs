@@ -1,6 +1,7 @@
 // S6: base images by digest, Python tools by exact version and hash.
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 // NATIVE_CLIENTS_DIR lets crlf.test.py point this at CRLF copies.
 const dir = process.env.NATIVE_CLIENTS_DIR ? `${process.env.NATIVE_CLIENTS_DIR}/` : new URL("../compose/clients/", import.meta.url).href;
 const load = (name) => readFileSync(process.env.NATIVE_CLIENTS_DIR ? `${dir}${name}` : new URL(name, dir), "utf8").replace(/\r\n/g, "\n"); // a Windows checkout may be CRLF
@@ -18,6 +19,39 @@ for (const file of files) { // every FROM: scratch, an earlier stage, or an imag
     assert.ok(image === "scratch" || stages.has(image) || digest.test(image), `${file}: FROM ${ref} (${image}) is pinned by digest`);
     if (stage) stages.add(stage);
   }
+}
+// Every Dockerfile and Containerfile in the repository (files git ignores, target dirs and node_modules skipped): each FROM is scratch, an earlier
+// stage, an image the project builds (an ARG default under localhost/), or pinned by digest. A FROM ${VAR} resolves to its ARG default.
+if (!process.env.NATIVE_CLIENTS_DIR) {
+  const root = new URL("../../../", import.meta.url);
+  // tracked and not-yet-committed files, so ignored target dirs, node_modules and scratch copies are never scanned
+  const found = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 })
+    .split("\0").filter((f) => f && existsSync(new URL(f, root)) && /(^|\/)(Containerfile|Dockerfile|[^/]+\.Dockerfile)$/.test(f) && !/(^|\/)(target|node_modules)\//.test(f));
+  // [file, reason]: Dockerfiles exempt from the scan. None today; add one only with its reason.
+  const exemptFiles = [];
+  assert.ok(found.length >= 15, `the repository's Dockerfiles are found: ${found.length}`);
+  assert.ok(found.includes("Dockerfile") && found.includes("crates/probation-server/Dockerfile"), "the product Dockerfiles are found");
+  assert.ok(found.includes("tests/e2e/compose/systemd/Containerfile"), "the systemd Containerfile is found");
+  for (const f of found) {
+    if (exemptFiles.some(([file]) => file === f)) continue;
+    const text = readFileSync(new URL(f, root), "utf8").replace(/\r\n/g, "\n"), args = new Map(), stages = new Set();
+    for (const m of text.matchAll(/^ARG (\w+)=(\S+)$/gm)) args.set(m[1], m[2]);
+    const froms = [...text.matchAll(/^FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?/gim)];
+    assert.ok(froms.length > 0, `${f} has a FROM`);
+    for (const [, ref, stage] of froms) {
+      const image = ref.replace(/^\$\{(\w+)\}$/, (_, name) => args.get(name) ?? ref);
+      assert.ok(image === "scratch" || stages.has(image) || image.startsWith("localhost/") || digest.test(image), `${f}: FROM ${ref} (${image}) is pinned by digest`);
+      if (stage) stages.add(stage);
+    }
+  }
+  // maven.Dockerfile checks its plugin seed against a committed manifest in the same RUN that fetches it.
+  const maven = load("maven.Dockerfile");
+  assert.match(maven, /^COPY maven-image-seed\.sha256 \/opt\/seed\/maven-image-seed\.sha256$/m, "maven.Dockerfile copies the seed manifest");
+  assert.match(maven, /\| diff - \/opt\/seed\/maven-image-seed\.sha256/, "maven.Dockerfile compares the fetched seed with the manifest");
+  const manifest = load("maven-image-seed.sha256").trim().split("\n");
+  assert.ok(manifest.length >= 100 && manifest.every((l) => /^[0-9a-f]{64}  \.\/\S+\.(jar|pom)$/.test(l)), `the seed manifest lists hashed jars and poms: ${manifest.length}`);
+  for (const wanted of ["maven-dependency-plugin/3.8.1/maven-dependency-plugin-3.8.1.jar", "maven-deploy-plugin/3.1.4/maven-deploy-plugin-3.1.4.jar"])
+    assert.ok(manifest.some((l) => l.endsWith(wanted)), `the seed manifest lists ${wanted}`);
 }
 // Compose files: every registry image (an `image:` field or a *_IMAGE build arg) carries a digest. Only images compose builds
 // locally are exempt: a localhost/ reference, or ${VAR:-localhost/...} whose default is one. Nothing else may hide a registry image.

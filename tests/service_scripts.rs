@@ -1126,6 +1126,23 @@ fn a_release_package_without_gh_cosign_or_a_bundle_is_refused_unless_explicitly_
     let (ok, text) = run(&[]);
     assert!(ok && text.contains("NOT verified"), "{text}");
     std::fs::remove_dir_all(dir.path().join("root")).unwrap();
+    // security-2-4: an explicit pin asks for verification, so it is refused when gh is missing (the unpinned case above installs).
+    let (ok, text) = run(&[
+        "--signer-workflow",
+        ".github/workflows/native-service.yml",
+        "--source-digest",
+        "0123456789abcdef0123456789abcdef01234567",
+    ]);
+    assert!(
+        !ok && text.contains("--source-digest 0123456789abcdef0123456789abcdef01234567")
+            && text.contains("gh is not installed")
+            && !text.contains("NOT verified"),
+        "{text}"
+    );
+    assert!(
+        !dir.path().join("root/etc/probation").exists(),
+        "nothing was installed"
+    );
     mark_release(&pkg);
     let (ok, text) = run(&[]);
     assert!(
@@ -1158,7 +1175,8 @@ fn the_pins_given_to_gh_and_cosign_are_the_repository_the_workflow_the_issuer_an
     assert!(
         gh.contains("attestation verify")
             && gh.contains("--repo postfix/probation")
-            && gh.contains("--signer-workflow postfix/probation/.github/workflows/release.yml"),
+            && gh.contains("--cert-identity-regex ^https://github\\.com/postfix/probation/\\.github/workflows/release\\.yml@refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+([-+][0-9A-Za-z.-]+)?$")
+            && !gh.contains("--signer-workflow"),
         "{gh}"
     );
     let cosign = std::fs::read_to_string(dir.path().join("bin/cosign.args")).unwrap();
@@ -1172,7 +1190,7 @@ fn the_pins_given_to_gh_and_cosign_are_the_repository_the_workflow_the_issuer_an
         cosign.contains("--certificate-oidc-issuer https://token.actions.githubusercontent.com"),
         "{cosign}"
     );
-    assert!(cosign.contains("--certificate-identity-regexp ^https://github\\.com/postfix/probation/\\.github/workflows/release\\.yml@refs/tags/.+$"), "{cosign}");
+    assert!(cosign.contains("--certificate-identity-regexp ^https://github\\.com/postfix/probation/\\.github/workflows/release\\.yml@refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+([-+][0-9A-Za-z.-]+)?$"), "{cosign}");
     // A release package with gh and cosign but no bundle refuses too.
     let (nobundle, pkg) = package_with_tools(0, Some(0));
     mark_release(&pkg);
@@ -1197,8 +1215,11 @@ fn the_signer_workflow_defaults_to_release_yml_and_accepts_only_a_workflow_file_
     std::fs::remove_file(pkg.join("RELEASE-PACKAGE")).unwrap();
     assert!(install_from_package(&dir, &pkg, &[]).status.success());
     let gh = std::fs::read_to_string(dir.path().join("bin/gh.args")).unwrap();
-    assert!(gh.contains("--repo postfix/probation --signer-workflow postfix/probation/.github/workflows/release.yml"), "default: {gh}");
-    assert!(!gh.contains("--source-digest"), "default: {gh}");
+    assert!(gh.contains("--repo postfix/probation --cert-identity-regex ^https://github\\.com/postfix/probation/\\.github/workflows/release\\.yml@refs/tags/v[0-9]+"), "default: {gh}");
+    assert!(
+        !gh.contains("--signer-workflow") && !gh.contains("--source-digest"),
+        "default: {gh}"
+    );
 
     // security-1-2: a workflow other than release.yml is not accepted on its own: any writer can run such a workflow on any branch, so the
     // install needs the commit the attestation was built from, and refuses without it before gh is asked.

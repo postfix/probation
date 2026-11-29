@@ -90,7 +90,7 @@ jobs:
 
   # Each OS lane is three jobs, so that no job which compiles holds a token that can mint an OIDC identity (the OIDC request variables
   # reach every step of a job that holds id-token, and a build script or proc-macro runs in it): the `-build` job compiles and packages
-  # with contents: read, the attest job holds id-token and attestations and runs no command of its own (two `uses` steps, no `run`), and
+  # with contents: read, the attest job holds id-token and attestations and runs no command of its own (one `uses` step, no `run`, no download), and
   # the lifecycle job installs the package and runs with contents: read. The installer verifies the attestation of the binary by its digest.
   service-macos-build:
     name: service-macos-build ${{ matrix.target }}
@@ -104,6 +104,10 @@ jobs:
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    # The sha256 of the packaged binary, per target: attest-macos attests this digest and downloads nothing (security-2-1).
+    outputs:
+      aarch64-apple-darwin: ${{ steps.pkg.outputs.aarch64-apple-darwin }}
+      x86_64-apple-darwin: ${{ steps.pkg.outputs.x86_64-apple-darwin }}
     env:
       AWS_LC_SYS_USE_SYSTEM: "0"
     steps:
@@ -130,8 +134,8 @@ jobs:
       # Its binary is attested by attest-macos below, by this workflow, with the action release.yml uses; the installer then verifies that
       # attestation with `--signer-workflow .github/workflows/native-service.yml --source-digest <this commit>` (the repository pin stays),
       # with every check of the installer left on. The step output names the binary by its exact path: an upload by glob keeps the package
-      # directory in the artifact (ci-binary-*/probation-<version>-<target>/probation), where attest-macos looks for ci-binary-*/probation
-      # (hosted run 46132783086: "Could not find subject"); an upload of one named file stores it at the artifact root.
+      # directory in the artifact (ci-binary-*/probation-<version>-<target>/probation; hosted run 46132783086: "Could not find subject" when
+      # attest-macos still downloaded it); an upload of one named file stores it at the artifact root. The step output also names the binary's sha256.
       - name: Mark the package as a CI build and name what to upload
         id: pkg
         run: |
@@ -140,6 +144,7 @@ jobs:
           grep -v ' RELEASE-PACKAGE$' "$pkg/SHA256SUMS" > "$pkg/SHA256SUMS.new"
           mv "$pkg/SHA256SUMS.new" "$pkg/SHA256SUMS"
           echo "binary=$pkg/probation" >> "$GITHUB_OUTPUT"
+          echo "${{ matrix.target }}=$(shasum -a 256 "$pkg/probation" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       # The package must not depend on Homebrew's OpenSSL: no dylib path of it in the binary, and the formula hidden while it runs.
       - name: The packaged binary needs no OpenSSL dylib
         run: |
@@ -166,9 +171,15 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  # Compiles nothing and runs no command: it holds the OIDC and attestation permissions, so it has two `uses` steps and no `run`.
+  # Compiles nothing and runs no command: it holds the OIDC and attestation permissions, so its one step is a `uses`. It attests the digest the
+  # build job computed from the binary it packaged (no download: an artifact another job of the run replaced cannot become the subject, security-2-1).
   attest-macos:
+    name: attest-macos ${{ matrix.target }}
     needs: service-macos-build
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -176,13 +187,10 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: ci-binary-*-apple-darwin
-          merge-multiple: false
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: ci-binary-*-apple-darwin/probation
+          subject-name: probation
+          subject-digest: sha256:${{ needs.service-macos-build.outputs[matrix.target] }}
 
   service-macos:
     name: service-macos ${{ matrix.target }}
@@ -241,6 +249,8 @@ jobs:
   service-windows-build:
     runs-on: windows-2025
     timeout-minutes: 60
+    outputs:
+      sha256: ${{ steps.pkg.outputs.sha256 }}
     env:
       AWS_LC_SYS_USE_SYSTEM: "0"
     steps:
@@ -277,6 +287,7 @@ jobs:
           mv "$pkg/SHA256SUMS.new" "$pkg/SHA256SUMS"
           echo "root=${RUNNER_TEMP//\\//}/pkg" >> "$GITHUB_OUTPUT"
           echo "binary=${pkg//\\//}/probation.exe" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum "$pkg/probation.exe" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       # No OpenSSL, and no DLL of any kind that is not part of Windows or the C runtime, in what the binary imports.
       - name: The packaged exe imports only system libraries
         shell: powershell
@@ -302,7 +313,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  # Compiles nothing and runs no command: it holds the OIDC and attestation permissions, so it has two `uses` steps and no `run`.
+  # Compiles nothing and runs no command: one `uses` step that attests the digest service-windows-build computed (no download, security-2-1).
   attest-windows:
     needs: service-windows-build
     runs-on: ubuntu-24.04
@@ -312,13 +323,10 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: ci-binary-windows
-          merge-multiple: false
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: ci-binary-windows/probation.exe
+          subject-name: probation.exe
+          subject-digest: sha256:${{ needs.service-windows-build.outputs.sha256 }}
 
   service-windows:
     needs: attest-windows
@@ -516,6 +524,16 @@ jobs:
         with:
           path: ${{ runner.temp }}/seed-m2
           key: maven-seed-dependency-plugin-3.8.1-${{ runner.os }}
+      # A RESTORED seed is compared with the committed manifest before Maven runs any of it (security-2-2); an empty directory is a cache miss.
+      - name: Verify a restored Maven plugin seed before Maven runs
+        shell: bash
+        run: |
+          if command -v sha256sum >/dev/null 2>&1; then sum="sha256sum"; else sum="shasum -a 256"; fi
+          if [ -n "$(find "$RUNNER_TEMP/seed-m2" -type f 2>/dev/null | head -n 1)" ]; then
+            (cd "$RUNNER_TEMP/seed-m2" && find . \( -name '*.jar' -o -name '*.pom' \) | LC_ALL=C sort | xargs $sum | sed -E 's/^([0-9a-f]{64}) \*/\1  /') | diff - tests/e2e/compose/clients/maven-seed.sha256
+          else
+            echo "cache miss: no restored seed to check before Maven runs"
+          fi
       - name: Seed the Maven plugin repository
         run: |
           mkdir -p "$RUNNER_TEMP/seed-m2" "$RUNNER_TEMP/seedproj"
@@ -527,7 +545,8 @@ jobs:
             [ "$attempt" = 3 ] || { echo "seed attempt $attempt failed; retrying in $((attempt * 60)) s"; sleep $((attempt * 60)); }
           done
           [ "$seeded" = yes ] || { echo "the Maven plugin seed failed after 3 attempts"; false; }
-      # The seed is compared with the committed manifest on a cache hit and on a miss alike (no `if`): a poisoned cache or a changed mirror fails here.
+      # After the seed step, on a hit and a miss alike (no `if`): a changed mirror fails here. On a miss Maven has already run the plugin it fetched;
+      # a restored cache was checked before Maven ran (step above).
       - name: Verify the Maven plugin seed against its committed manifest
         shell: bash
         run: |

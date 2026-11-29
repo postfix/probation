@@ -291,7 +291,7 @@ for gated in ("release", "publish", "images"):
     need("native-service" in needed(gated), f"release.yml's {gated} job must transitively need native-service (needs: {sorted(needed(gated))})")
 
 # D30: release.yml and rust.yml can be dispatched by hand, and a dispatch publishes and attests nothing. `tag-guard` fails on any ref that is not a
-# v*.*.* tag (its script is run below with a branch and a tag), and every job that writes outside the run, holds id-token or attestations, uses an
+# v*.*.* tag and on a workflow_dispatch of any ref, a tag included (its script is run below with a branch and a tag), and every job that writes outside the run, holds id-token or attestations, uses an
 # environment or a secret, or calls the attesting native-service workflow needs it directly. The jobs that publish nothing must not need it.
 need(set(release_wf.get(True) or {}) == {"push", "workflow_dispatch"} and (release_wf.get(True) or {}).get("push") == {"tags": ["v*.*.*"]}, f"release.yml triggers must be exactly a v*.*.* tag push and workflow_dispatch (D30), found {release_wf.get(True)!r}")
 TAG_GUARD_FREE = ("test", "e2e", "native", "codeql", "build", "build-windows")
@@ -302,11 +302,13 @@ if guard_steps and "run" in guard_steps[0]:
     import shutil, subprocess
     bash = shutil.which("bash")
     need(bash is not None, "bash is required to run release.yml's tag-guard script")
-    for ref_type, ref, passes in (("branch", "refs/heads/main", False), ("branch", "refs/heads/v1.2.3", False), ("tag", "refs/heads/main", False),
-                                  ("tag", "refs/tags/nightly", False), ("tag", "refs/tags/v1.2", False), ("tag", "refs/tags/v1.2.3", True), ("tag", "refs/tags/v0.2.3-ci.1", True)):
+    for event, ref_type, ref, passes in (("push", "branch", "refs/heads/main", False), ("push", "branch", "refs/heads/v1.2.3", False), ("push", "tag", "refs/heads/main", False),
+                                         ("push", "tag", "refs/tags/nightly", False), ("push", "tag", "refs/tags/v1.2", False), ("push", "tag", "refs/tags/v1.2.3", True), ("push", "tag", "refs/tags/v0.2.3-ci.1", True),
+                                         # code-review-2-4: a dispatch on an existing release tag must publish nothing either
+                                         ("workflow_dispatch", "tag", "refs/tags/v1.2.3", False), ("workflow_dispatch", "tag", "refs/tags/v0.2.3-ci.1", False), ("workflow_dispatch", "branch", "refs/heads/main", False)):
         if bash:
-            ran = subprocess.run([bash, "-eo", "pipefail", "-c", str(guard_steps[0]["run"])], env={"PATH": os.environ.get("PATH", ""), "GITHUB_REF_TYPE": ref_type, "GITHUB_REF": ref}, capture_output=True)
-            need((ran.returncode == 0) == passes, f"release.yml tag-guard must {'pass' if passes else 'fail'} for {ref_type} {ref} (exit {ran.returncode})")
+            ran = subprocess.run([bash, "-eo", "pipefail", "-c", str(guard_steps[0]["run"])], env={"PATH": os.environ.get("PATH", ""), "GITHUB_EVENT_NAME": event, "GITHUB_REF_TYPE": ref_type, "GITHUB_REF": ref}, capture_output=True)
+            need((ran.returncode == 0) == passes, f"release.yml tag-guard must {'pass' if passes else 'fail'} for {event} {ref_type} {ref} (exit {ran.returncode})")
 for job_name, job in release.items():
     needs_ = job.get("needs") or []
     needs_ = [needs_] if isinstance(needs_, str) else needs_
@@ -486,6 +488,7 @@ need(credential_runs == [CREDENTIAL_RUN], f"native-service.yml `{CREDENTIAL_STEP
 # miss alike (no `if`), so a poisoned cache or a changed mirror fails the job instead of feeding the Maven lane.
 host_steps = ((service.get("jobs") or {}).get("tools-host") or {}).get("steps") or []
 SEED_STEP, VERIFY_STEP = "Seed the Maven plugin repository", "Verify the Maven plugin seed against its committed manifest"
+PRE_SEED_STEP = "Verify a restored Maven plugin seed before Maven runs"
 seed_at = [i for i, st in enumerate(host_steps) if st.get("name") == SEED_STEP]
 verify_at = [i for i, st in enumerate(host_steps) if st.get("name") == VERIFY_STEP]
 need(len(seed_at) == 1 and len(verify_at) == 1 and verify_at[0] == seed_at[0] + 1, f"native-service.yml job tools-host must have exactly one `{VERIFY_STEP}` step directly after the `{SEED_STEP}` step")
@@ -497,6 +500,15 @@ if len(verify_at) == 1:
     # Hosted run 46132783086: Git for Windows' sha256sum prints `<hash> *<path>` (binary-mode marker) where the manifest has two spaces, so every
     # line differed on Windows. The sums are normalised to the two-space form before the diff; hashing itself stays binary.
     need("xargs $sum | sed -E 's/^([0-9a-f]{64}) \\*/\\1  /')" in verify_run, f"native-service.yml `{VERIFY_STEP}` must rewrite the `<hash> *<path>` binary-mode marker of sha256sum to two spaces (sed -E 's/^([0-9a-f]{{64}}) \\*/\\1  /') before the diff, so Windows enforces the same manifest")
+# security-2-2: a RESTORED seed is checked before Maven runs any of it: one step directly before the seed step, no `if`, the same manifest diff.
+pre_at = [i for i, st in enumerate(host_steps) if st.get("name") == PRE_SEED_STEP]
+need(len(pre_at) == 1 and len(seed_at) == 1 and pre_at[0] == seed_at[0] - 1, f"native-service.yml job tools-host must have exactly one `{PRE_SEED_STEP}` step directly before the `{SEED_STEP}` step")
+if len(pre_at) == 1:
+    pre_step = host_steps[pre_at[0]]
+    pre_run = str(pre_step.get("run", ""))
+    need("if" not in pre_step and "continue-on-error" not in pre_step, f"native-service.yml `{PRE_SEED_STEP}` must have no `if` or continue-on-error")
+    need(re.search(r"\|\s*diff - tests/e2e/compose/clients/maven-seed\.sha256\s*$", pre_run, re.M) is not None and "seed-m2" in pre_run and "mvn" not in pre_run, f"native-service.yml `{PRE_SEED_STEP}` must diff the restored seed's checksums against tests/e2e/compose/clients/maven-seed.sha256 and run no mvn")
+    need("xargs $sum | sed -E 's/^([0-9a-f]{64}) \\*/\\1  /')" in pre_run, f"native-service.yml `{PRE_SEED_STEP}` must normalise the binary-mode marker like the post-seed check")
 # Recheck 1 (RC1-2): the static OpenSSL of the Windows release is vcpkg's x64-windows-static-md (static libraries, dynamic CRT = rustc's
 # default /MD). The plain x64-windows-static triplet links the static CRT, which the Rust binary does not use. Every Windows and macOS
 # release or gate build turns the feature on, so the default dev build is the only one without it.
@@ -513,6 +525,32 @@ for label_, path_ in (("install-service.sh", root / "scripts/install-service.sh"
     need("probation-<version>-<target>.sigstore.json" in path_.read_text(encoding="utf-8"), f"{label_} must name the bundle probation-<version>-<target>.sigstore.json")
 need("--draft --generate-notes" in release_text_, "release.yml must create the release as a draft")
 need("publish-release" in release and "attest" in (release.get("publish-release", {}).get("needs") or []), "release.yml must publish the draft only after attest")
+# security-2-1: `release` and `attest` download the five build artifacts by id (immutable: a re-upload under the same name gets a new one), taken from the
+# build jobs' outputs, after a step that fails unless all five are present. No name or pattern, so an artifact another job of the run uploaded or replaced
+# is never signed, attested or published.
+BUILD_TARGETS = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin"]
+BUILD_IDS = ",".join(["${{ needs.build.outputs." + t + " }}" for t in BUILD_TARGETS] + ["${{ needs.build-windows.outputs.x86_64-pc-windows-msvc }}"])
+ID_GUARD = '[[ "$IDS" =~ ^[0-9]+(,[0-9]+){4}$ ]]'
+build_matrix_targets = [entry.get("target") for entry in ((((release.get("build") or {}).get("strategy") or {}).get("matrix") or {}).get("include") or [])]
+need(build_matrix_targets == BUILD_TARGETS and set((release.get("build") or {}).get("outputs") or {}) == set(BUILD_TARGETS) and all((release["build"]["outputs"]).get(t) == "${{ steps.ids.outputs." + t + " }}" for t in BUILD_TARGETS), "release.yml job build: outputs must be exactly the matrix targets, each `${{ steps.ids.outputs.<target> }}`")
+need((release.get("build-windows") or {}).get("outputs") == {"x86_64-pc-windows-msvc": "${{ steps.upload.outputs.artifact-id }}"}, "release.yml job build-windows: outputs must be exactly x86_64-pc-windows-msvc: ${{ steps.upload.outputs.artifact-id }}")
+for build_job_, id_step_ in (("build", "ids"), ("build-windows", None)):
+    uploads = [st for st in (release.get(build_job_) or {}).get("steps", []) if str(st.get("uses", "")).startswith("actions/upload-artifact@")]
+    need(len(uploads) == 1 and uploads[0].get("id") == "upload", f"release.yml job {build_job_} must have one upload-artifact step with id upload (its artifact-id output is what release and attest download)")
+ids_steps = [st for st in (release.get("build") or {}).get("steps", []) if st.get("id") == "ids"]
+need(len(ids_steps) == 1 and ids_steps[0].get("run") == 'echo "$TARGET=$ID" >> "$GITHUB_OUTPUT"' and ids_steps[0].get("env") == {"TARGET": "${{ matrix.target }}", "ID": "${{ steps.upload.outputs.artifact-id }}"} and ids_steps[0].get("shell") == "bash", "release.yml job build must have one step with id ids that writes $TARGET=$ID (the upload's artifact-id) to $GITHUB_OUTPUT")
+for dl_job in ("release", "attest"):
+    dl_job_ = release.get(dl_job) or {}
+    dl_needs = dl_job_.get("needs") or []
+    need("build" in dl_needs and "build-windows" in dl_needs, f"release.yml job {dl_job} must need build and build-windows (a job sees only the outputs of its direct needs)")
+    dl_steps = dl_job_.get("steps") or []
+    downloads = [i for i, st in enumerate(dl_steps) if str(st.get("uses", "")).startswith("actions/download-artifact@")]
+    need(len(downloads) == 1 and set(dl_steps[downloads[0]]) == {"uses", "with"} and dl_steps[downloads[0]]["with"] == {"artifact-ids": BUILD_IDS, "merge-multiple": True}, f"release.yml job {dl_job} must download the build artifacts by artifact-ids {BUILD_IDS} with merge-multiple only (no name, no pattern)")
+    if len(downloads) == 1 and downloads[0] > 0:
+        guard_ = dl_steps[downloads[0] - 1]
+        need(guard_.get("name") == "Require the five build artifact ids" and guard_.get("shell") == "bash" and guard_.get("env") == {"IDS": BUILD_IDS} and guard_.get("run") == ID_GUARD and "if" not in guard_, f"release.yml job {dl_job}: the step directly before the download must be `Require the five build artifact ids` (IDS env = the five ids, run `{ID_GUARD}`, no `if`)")
+    else:
+        need(False, f"release.yml job {dl_job}: the download must be directly preceded by the `Require the five build artifact ids` step")
 # id-token: write exists only on the jobs that sign or attest (RC1-5).
 for job_name, job in release.items():
     perms = job.get("permissions") or {}
@@ -527,16 +565,30 @@ for job_name, job in service_jobs.items():
         need(steps_only(job), f"native-service.yml job {job_name} holds id-token or attestations, so it must compile nothing: `uses` steps only, no `run`")
 # The attest jobs only get their token if the caller grants it (a called workflow cannot hold more than its caller gives it).
 need((release.get("native-service") or {}).get("permissions") == ATTEST_PERMS, f"release.yml's native-service call must grant exactly {ATTEST_PERMS}: native-service.yml's attest jobs hold id-token and attestations and a called workflow cannot hold more than its caller grants")
-for attest, build, lifecycle in (("attest-macos", "service-macos-build", "service-macos"), ("attest-windows", "service-windows-build", "service-windows")):
+for attest, build, lifecycle, digest in (("attest-macos", "service-macos-build", "service-macos", "sha256:${{ needs.service-macos-build.outputs[matrix.target] }}"), ("attest-windows", "service-windows-build", "service-windows", "sha256:${{ needs.service-windows-build.outputs.sha256 }}")):
     job = service_jobs.get(attest) or {}
     need(bool(job), f"native-service.yml must have the job {attest} (it attests the binary {build} built, D28)")
     need(job.get("permissions") == ATTEST_PERMS, f"native-service.yml job {attest} must attest its CI package: permissions exactly {ATTEST_PERMS}")
     need(job.get("needs") == build, f"native-service.yml job {attest} must need exactly {build}")
+    # security-2-1: one `uses` step, no download: the subject is the sha256 the build job computed from the binary it packaged, so an artifact another
+    # job of the run uploaded or replaced cannot become the subject.
     steps = job.get("steps") or []
-    need(len(steps) == 2 and all(set(step) == {"uses", "with"} for step in steps), f"native-service.yml job {attest} must have exactly two steps (download-artifact, attest-build-provenance), each only `uses` and `with`")
-    if len(steps) == 2:
-        need(str(steps[0].get("uses", "")).startswith("actions/download-artifact@") and str((steps[0].get("with") or {}).get("pattern", "")).startswith("ci-binary-"), f"native-service.yml job {attest}: step 1 must download the ci-binary-* artifact of the build job")
-        need(str(steps[1].get("uses", "")).startswith("actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8") and str((steps[1].get("with") or {}).get("subject-path", "")).startswith("ci-binary-"), f"native-service.yml job {attest}: step 2 must attest the downloaded ci-binary-* file with the release.yml action pin")
+    need(len(steps) == 1 and set(steps[0]) == {"uses", "with"}, f"native-service.yml job {attest} must have exactly one step (attest-build-provenance), only `uses` and `with`: no download")
+    if len(steps) == 1:
+        with_ = steps[0].get("with") or {}
+        need(steps[0].get("uses") == "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8", f"native-service.yml job {attest}: the step must be actions/attest-build-provenance with the release.yml action pin")
+        need(set(with_) == {"subject-name", "subject-digest"}, f"native-service.yml job {attest}: `with` must be exactly subject-name and subject-digest (no subject-path), found {sorted(with_)}")
+        need(with_.get("subject-digest") == digest, f"native-service.yml job {attest}: subject-digest must be {digest}, found {with_.get('subject-digest')!r}")
+    build_job = service_jobs.get(build) or {}
+    build_matrix = [entry.get("target") for entry in (((build_job.get("strategy") or {}).get("matrix") or {}).get("include") or [])]
+    if attest == "attest-macos":
+        need((((job.get("strategy") or {}).get("matrix") or {}).get("target")) is not None and sorted((((job.get("strategy") or {}).get("matrix") or {}).get("target")) or []) == sorted(build_matrix) and len(build_matrix) == 2, f"native-service.yml job {attest}: strategy.matrix.target must be exactly the targets of {build} ({build_matrix})")
+        need(set(job.get("strategy") or {}) <= {"fail-fast", "matrix"} and set((job.get("strategy") or {}).get("matrix") or {}) == {"target"}, f"native-service.yml job {attest}: strategy may hold only fail-fast and a matrix of `target`")
+        output_keys = set(build_matrix)
+    else:
+        need("strategy" not in job, f"native-service.yml job {attest} must not have a matrix")
+        output_keys = {"sha256"}
+    need(set(build_job.get("outputs") or {}) == output_keys and all((build_job.get("outputs") or {}).get(k) == "${{ steps.pkg.outputs." + k + " }}" for k in output_keys), f"native-service.yml job {build}: outputs must be exactly {sorted(output_keys)}, each `${{{{ steps.pkg.outputs.<key> }}}}`")
     need((service_jobs.get(lifecycle) or {}).get("needs") == attest, f"native-service.yml job {lifecycle} must need exactly {attest}: the lifecycle installs only what was attested")
     # security-1-2: the lane pins the commit it was built from, so an attestation of another branch's run is refused by the installer.
     signing = [step for step in (service_jobs.get(lifecycle) or {}).get("steps", []) if "E2E_SERVICE_SIGNER_WORKFLOW" in (step.get("env") or {})]
@@ -548,6 +600,9 @@ for build, binary_name in (("service-macos-build", "probation"), ("service-windo
     build_steps = (service_jobs.get(build) or {}).get("steps") or []
     pkg_steps = [st for st in build_steps if st.get("id") == "pkg"]
     need(len(pkg_steps) == 1 and re.search(r'echo "binary=[^"\n]*' + re.escape(binary_name) + r'" >> "\$GITHUB_OUTPUT"', str(pkg_steps[0].get("run", ""))) is not None, f"native-service.yml job {build} must have one step with id pkg that writes binary=<path of {binary_name}> to $GITHUB_OUTPUT")
+    # security-2-1: the same step writes the sha256 of that binary under the key the attest job reads (`<target>` on macOS, `sha256` on Windows).
+    digest_line = r'echo "(\$\{\{ matrix\.target \}\})=\$\(shasum -a 256 "\$pkg/probation" \| cut -d\' \' -f1\)" >> "\$GITHUB_OUTPUT"' if build == "service-macos-build" else r'echo "sha256=\$\(sha256sum "\$pkg/probation\.exe" \| cut -d\' \' -f1\)" >> "\$GITHUB_OUTPUT"'
+    need(len(pkg_steps) == 1 and re.search(digest_line, str(pkg_steps[0].get("run", ""))) is not None, f"native-service.yml job {build}: the pkg step must write the sha256 of {binary_name} to $GITHUB_OUTPUT (`<target>=` on macOS, `sha256=` on Windows)")
     binary_uploads = [st for st in build_steps if str(st.get("uses", "")).startswith("actions/upload-artifact@") and str((st.get("with") or {}).get("name", "")).startswith("ci-binary-")]
     need(len(binary_uploads) == 1 and (binary_uploads[0].get("with") or {}).get("path") == "${{ steps.pkg.outputs.binary }}", f"native-service.yml job {build} must upload its ci-binary-* artifact from `${{{{ steps.pkg.outputs.binary }}}}` (one named file, no glob), so the artifact root holds {binary_name}")
 need("UNATTESTED" not in service_text and "--no-verify" not in service_text and "-NoVerify" not in service_text and "allow-unverified" not in service_text, "native-service.yml must not switch the installer's verification off (D28)")

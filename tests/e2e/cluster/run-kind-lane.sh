@@ -103,13 +103,14 @@ if [ "$LANE" = cri ]; then
   lane_pod secret-other "$PRIV_IMAGE" Always other-server-pull
   AUTH_FAILED='Failed to pull image.*(401|unauthorized|authoriz|authenticat|credential)'
   expect "pull secret: a pod whose imagePullSecrets name the registry's own server ($PRIVATE) runs" wait_until 150 pod_phase_is default secret-ok Running
-  expect "pull secret: the registry saw the pull with the secret's user (puller), not an anonymous one" bash -c "docker logs $REG 2>&1 | grep -Eq 'auth.user.name=\"?puller'"
+  expect "pull secret: the registry authorized a request from the node ($(node_ip "$NODE")), and htpasswd holds only puller, so the kubelet presented the secret's user" registry_authorized_from_node puller "$(node_ip "$NODE")"
   expect "pull secret: the same image with NO pull secret is refused for authorization (the kubelet sends no credential)" wait_until 150 pod_event_matches default secret-none "$AUTH_FAILED"
   expect "pull secret: a pod with a secret of ANOTHER server (other.kind.test:5000) is refused the same way (matching is by the image's host)" wait_until 150 pod_event_matches default secret-other "$AUTH_FAILED"
   expect "pull secret: the pod with no secret does not run" not pod_phase_is default secret-none Running
   expect "pull secret: the pod with the other server's secret does not run" not pod_phase_is default secret-other Running
   kubectl delete pod secret-ok secret-none secret-other --ignore-not-found --wait=false
   docker exec "$NODE" rm -rf "/etc/containerd/certs.d/$PRIVATE"
+  registry_log > "$WORK_DIR/logs/private-registry-cri.log"
   docker rm -f "$REG" >/dev/null
 
   # ---- the node: the installer, with the service's own image preloaded BY DIGEST (the kubelet's use of a preloaded image is checked below) ----

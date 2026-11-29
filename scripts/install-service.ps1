@@ -32,7 +32,7 @@ param(
   [switch]$DevPackage,
   [string]$CosignBundle,
   # The workflow file whose attestation gh accepts: one file under .github/workflows of the pinned repository (no other path, `..`, URL or repository).
-  [ValidatePattern('^\.github/workflows/[A-Za-z0-9_-][A-Za-z0-9._-]*\.ya?ml\z')][string]$SignerWorkflow = '.github/workflows/release.yml',
+  [ValidatePattern('^(?-i:\.github/workflows/[A-Za-z0-9_-][A-Za-z0-9._-]*\.ya?ml)\z')][string]$SignerWorkflow = '.github/workflows/release.yml',
   # The commit the attestation was built from (gh attestation verify --source-digest): required with a -SignerWorkflow other than release.yml,
   # because any writer can run such a workflow on any branch. 40 lower-case hex characters (ValidatePattern ignores case unless told not to).
   [ValidatePattern('^(?-i:[0-9a-f]{40})\z')][string]$SourceDigest,
@@ -55,7 +55,7 @@ $Utf8 = New-Object System.Text.UTF8Encoding($false)   # no byte-order mark, and 
 
 function Say([string]$Text) { Write-Host "==> $Text" }
 function Die([string]$Text) { throw "install-service: $Text" }
-if ($SignerWorkflow -ne '.github/workflows/release.yml' -and -not $SourceDigest) { Die "-SignerWorkflow $SignerWorkflow (other than the release workflow) needs -SourceDigest SHA (the commit the attestation was built from)" }
+if ($SignerWorkflow -cne '.github/workflows/release.yml' -and -not $SourceDigest) { Die "-SignerWorkflow $SignerWorkflow (other than the release workflow) needs -SourceDigest SHA (the commit the attestation was built from)" }
 
 # ---- arguments: refusing is the escaping (paths end up in TOML, in a service command line and in icacls)
 function Test-SafePath([string]$Label, [string]$Value, [bool]$Absolute = $true) {
@@ -252,14 +252,22 @@ function Assert-PackageHashes {
   }
   # Provenance, pinned to this repository and its release workflow. In a release package a missing gh, cosign or bundle REFUSES.
   $repo = if ($env:PROBATION_RELEASE_REPO) { $env:PROBATION_RELEASE_REPO } else { 'postfix/probation' }
+  # The certificate identity of release.yml run for a v<semver> tag (gh and cosign both use it).
+  $releaseIdentity = "^https://github\.com/" + [regex]::Escape($repo).Replace("\/", "/") + "/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$"
   if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
     if ($release) { Die 'this is a release package and gh is not installed, so its attestation cannot be verified: install gh, or pass -NoVerify to accept it unchecked' }
+    if ($SourceDigest) { Die "-SourceDigest $SourceDigest (workflow $SignerWorkflow) pins the attestation, and gh is not installed, so the pin cannot be checked: install gh, or leave out the pin to install a dev package unverified" }
     Say "gh is not installed: the release attestation of $Binary was NOT verified"
   } else {
-    $pinned = "workflow $SignerWorkflow"
-    $digestArgs = @()
-    if ($SourceDigest) { $digestArgs = @('--source-digest', $SourceDigest); $pinned += ", source $SourceDigest" }
-    & gh attestation verify $Binary --repo $repo --signer-workflow "$repo/$SignerWorkflow" @digestArgs 2>$null | Out-Null
+    # The release workflow is pinned by certificate identity to a v<semver> tag; any other workflow by --signer-workflow plus the source commit.
+    if ($SignerWorkflow -ceq '.github/workflows/release.yml') {
+      $pinned = "workflow $SignerWorkflow, tag v*.*.*"
+      $pinArgs = @('--cert-identity-regex', $releaseIdentity)
+    } else {
+      $pinned = "workflow $SignerWorkflow, source $SourceDigest"
+      $pinArgs = @('--signer-workflow', "$repo/$SignerWorkflow", '--source-digest', $SourceDigest)
+    }
+    & gh attestation verify $Binary --repo $repo @pinArgs 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0) { Die "the attestation of probation.exe does not verify (gh attestation verify, pinned to $repo, $pinned); use -NoVerify only for a build you made yourself" }
     Say "Verified the attestation of probation.exe ($pinned)"
   }
@@ -271,7 +279,7 @@ function Assert-PackageHashes {
     if ($release) { Die "this is a release package and its cosign bundle is missing ($bundle): download probation-<version>-<target>.sigstore.json, or pass -NoVerify" }
     Say "no cosign bundle ($bundle): the cosign signature of $Binary was NOT verified"
   } else {
-    & cosign verify-blob --bundle $bundle --certificate-identity-regexp ("^https://github\.com/" + [regex]::Escape($repo).Replace("\/", "/") + "/\.github/workflows/release\.yml@refs/tags/.+$") --certificate-oidc-issuer https://token.actions.githubusercontent.com $Binary 2>$null | Out-Null
+    & cosign verify-blob --bundle $bundle --certificate-identity-regexp $releaseIdentity --certificate-oidc-issuer https://token.actions.githubusercontent.com $Binary 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0) { Die "the cosign signature of $Binary does not verify; use -NoVerify only for a build you made yourself" }
     Say 'Verified the cosign signature of probation.exe'
   }

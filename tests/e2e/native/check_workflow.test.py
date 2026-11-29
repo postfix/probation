@@ -15,6 +15,21 @@ scratch = os.environ.get("NATIVE_TEST_SCRATCH")  # small text files only; unset 
 
 
 good_release = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+IDS5 = "${{ needs.build.outputs.x86_64-unknown-linux-gnu }},${{ needs.build.outputs.aarch64-unknown-linux-gnu }},${{ needs.build.outputs.aarch64-apple-darwin }},${{ needs.build.outputs.x86_64-apple-darwin }},${{ needs.build-windows.outputs.x86_64-pc-windows-msvc }}"
+GUARD_RUN = "        run: '[[ \"$IDS\" =~ ^[0-9]+(,[0-9]+){4}$ ]]'\n"
+GUARD_STEP = "      - name: Require the five build artifact ids\n        shell: bash\n        env:\n          IDS: " + IDS5 + "\n" + GUARD_RUN
+DL_NEW = "      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0\n        with:\n          artifact-ids: " + IDS5 + "\n          merge-multiple: true\n"
+DL_OLD = "      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0\n        with:\n          pattern: probation-*\n          merge-multiple: true\n"
+assert good_release.count(GUARD_STEP + DL_NEW) == 2, "release.yml must hold the guard and download twice"
+
+
+def rel_edit(job, old, new):
+    """good_release with the first `old` at or after the header of `job` replaced (release and attest hold the same download text)."""
+    at = good_release.index(f"\n  {job}:\n")
+    assert old in good_release[at:], f"mutation anchor missing in {job}: {old!r}"
+    return good_release[:at] + good_release[at:].replace(old, new, 1)
+
+
 good_rust = (root / ".github/workflows/rust.yml").read_text(encoding="utf-8")
 
 
@@ -138,14 +153,14 @@ mutations = {
 release_mutations = {
     "native job without the actions: read grant": good_release.replace("    permissions:\n      contents: read\n      actions: read\n    uses: ./.github/workflows/native-clients.yml\n", "    uses: ./.github/workflows/native-clients.yml\n", 1),
     "native job with actions: write": good_release.replace("      actions: read\n    uses: ./.github/workflows/native-clients.yml", "      actions: write\n    uses: ./.github/workflows/native-clients.yml", 1),
-    "if always() on release (D1)": good_release.replace("  release:\n    needs: [build, e2e, native, native-service, tag-guard]\n", "  release:\n    needs: [build, e2e, native, native-service, tag-guard]\n    if: always()\n", 1),
+    "if always() on release (D1)": good_release.replace("  release:\n    needs: [build, build-windows, e2e, native, native-service, tag-guard]\n", "  release:\n    needs: [build, build-windows, e2e, native, native-service, tag-guard]\n    if: always()\n", 1),
     "if !cancelled() on publish (D1)": good_release.replace("  publish:\n    needs: [release, e2e, native, tag-guard]\n", "  publish:\n    needs: [release, e2e, native, tag-guard]\n    if: ${{ !cancelled() }}\n", 1),
     "empty needs on the native job (D1)": good_release.replace("  native:\n    needs: test\n", "  native:\n    needs: []\n", 1),
     "if always() on the test job (D1)": good_release.replace("  test:\n    runs-on: ubuntu-latest\n", "  test:\n    if: always()\n    runs-on: ubuntu-latest\n", 1),
     "if always() under images (H1)": good_release.replace("  images:\n    needs: [release, e2e, tag-guard]\n", "  images:\n    needs: [release, e2e, tag-guard]\n    if: always()\n", 1),
     "images needs only e2e (H1)": good_release.replace("  images:\n    needs: [release, e2e, tag-guard]\n", "  images:\n    needs: [e2e, tag-guard]\n", 1),
     "continue-on-error on the e2e run.mjs step (H1)": good_release.replace("      - run: node tests/e2e/harness/run.mjs --suite release\n", "      - run: node tests/e2e/harness/run.mjs --suite release\n        continue-on-error: true\n", 1),
-    "release needs build and native only (H1)": good_release.replace("  release:\n    needs: [build, e2e, native, native-service, tag-guard]\n", "  release:\n    needs: [build, native, native-service, tag-guard]\n", 1),
+    "release needs build and native only (H1)": good_release.replace("  release:\n    needs: [build, build-windows, e2e, native, native-service, tag-guard]\n", "  release:\n    needs: [build, build-windows, native, native-service, tag-guard]\n", 1),
     "an extra job running cargo publish with no needs (H1)": good_release + "\n  stray:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo publish --workspace\n        env:\n          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}\n",
     "an extra job pushing images with no needs (H1)": good_release + "\n  stray:\n    runs-on: ubuntu-latest\n    steps:\n      - run: docker push ghcr.io/x/y:z\n",
     '|| echo in a release step (F5)': good_release.replace('      - run: cargo package --workspace --exclude probation-server --locked\n', '      - run: cargo package --workspace --exclude probation-server --locked || echo ignored\n', 1),
@@ -160,7 +175,7 @@ release_mutations = {
     "step if outside the upload-artifact exception (H1)": good_release.replace("      - run: cargo publish --workspace --locked --no-verify\n", "      - if: always()\n        run: cargo publish --workspace --locked --no-verify\n", 1),
     "continue-on-error on a job (H1)": good_release.replace("  codeql:\n    needs: test\n", "  codeql:\n    needs: test\n    continue-on-error: true\n", 1),
     "if always() on the e2e job (D1)": good_release.replace("  e2e:\n    needs: test\n", "  e2e:\n    needs: test\n    if: always()\n", 1),
-    "release job no longer needs native (C6)": good_release.replace("needs: [build, e2e, native, native-service, tag-guard]", "needs: [build, e2e, native-service, tag-guard]", 1),
+    "release job no longer needs native (C6)": good_release.replace("needs: [build, build-windows, e2e, native, native-service, tag-guard]", "needs: [build, build-windows, e2e, native-service, tag-guard]", 1),
     "publish job no longer needs native (C6)": good_release.replace("needs: [release, e2e, native, tag-guard]", "needs: [release, e2e, tag-guard]", 1),
     "job-level if on the native job (C6)": good_release.replace("  native:\n    needs: test\n", "  native:\n    needs: test\n    if: false\n", 1),
     "native job passes secrets (C6)": good_release.replace("    uses: ./.github/workflows/native-clients.yml\n", "    uses: ./.github/workflows/native-clients.yml\n    secrets: inherit\n", 1),
@@ -179,16 +194,18 @@ release_mutations = {
     "top-level permissions contents: write (F5r2)": good_release.replace("permissions:\n  contents: read\n\nenv:", "permissions:\n  contents: write\n\nenv:", 1),
     "test job with a write grant and no native/e2e chain (F5r2)": good_release.replace("  test:\n    runs-on: ubuntu-latest\n", "  test:\n    runs-on: ubuntu-latest\n    permissions:\n      packages: write\n", 1),
     "build job with id-token: write (F5r2)": good_release.replace("  build:\n    needs: [codeql, build-windows]\n", "  build:\n    needs: [codeql, build-windows]\n    permissions:\n      id-token: write\n", 1),
-    "release no longer gated by the native service lanes (slice 25)": good_release.replace("    needs: [build, e2e, native, native-service, tag-guard]\n", "    needs: [build, e2e, native, tag-guard]\n"),
+    "release no longer gated by the native service lanes (slice 25)": good_release.replace("    needs: [build, build-windows, e2e, native, native-service, tag-guard]\n", "    needs: [build, build-windows, e2e, native, tag-guard]\n"),
     "D30: workflow_dispatch removed from release.yml": good_release.replace("  workflow_dispatch:\n", "", 1),
     "D30: a branch push trigger added to release.yml": good_release.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n  pull_request:\n", 1),
-    "D30: tag-guard job removed": good_release.replace(good_release[good_release.index("  # Fails unless this run is a release tag."):good_release.index("  test:\n")], "", 1),
+    "D30: tag-guard job removed": good_release.replace(good_release[good_release.index("  # Fails unless this run is a push of a release tag"):good_release.index("  test:\n")], "", 1),
     "D30: tag-guard passes on a branch (type check dropped)": good_release.replace('          test "$GITHUB_REF_TYPE" = tag\n', "", 1).replace("refs/tags/v*.*.*) ;;", "*) ;;", 1),
+    "D30: tag-guard does not check the event (a dispatch on a v*.*.* tag publishes) (code-review-2-4)": good_release.replace('          test "$GITHUB_EVENT_NAME" = push\n', "", 1),
+    "D30: tag-guard checks the event against workflow_dispatch instead of push (code-review-2-4)": good_release.replace('test "$GITHUB_EVENT_NAME" = push', 'test "$GITHUB_EVENT_NAME" = workflow_dispatch', 1),
     "D30: tag-guard accepts any tag name": good_release.replace("refs/tags/v*.*.*) ;;", "refs/tags/*) ;;", 1),
     "D30: tag-guard never fails (exit 1 removed)": good_release.replace('echo "not a release tag: $GITHUB_REF"; exit 1 ;;', 'echo "not a release tag: $GITHUB_REF" ;;', 1),
     "D30: tag-guard has a job-level if": good_release.replace("  tag-guard:\n    runs-on: ubuntu-latest\n", "  tag-guard:\n    if: always()\n    runs-on: ubuntu-latest\n", 1),
-    "D30: release no longer needs tag-guard": good_release.replace("needs: [build, e2e, native, native-service, tag-guard]", "needs: [build, e2e, native, native-service]", 1),
-    "D30: attest no longer needs tag-guard": good_release.replace("needs: [e2e, native, release, tag-guard]", "needs: [e2e, native, release]", 1),
+    "D30: release no longer needs tag-guard": good_release.replace("needs: [build, build-windows, e2e, native, native-service, tag-guard]", "needs: [build, build-windows, e2e, native, native-service]", 1),
+    "D30: attest no longer needs tag-guard": good_release.replace("needs: [build, build-windows, e2e, native, release, tag-guard]", "needs: [build, build-windows, e2e, native, release]", 1),
     "D30: publish-release no longer needs tag-guard": good_release.replace("needs: [attest, e2e, native, tag-guard]", "needs: [attest, e2e, native]", 1),
     "D30: publish no longer needs tag-guard": good_release.replace("needs: [release, e2e, native, tag-guard]", "needs: [release, e2e, native]", 1),
     "D30: images no longer needs tag-guard": good_release.replace("needs: [release, e2e, tag-guard]", "needs: [release, e2e]", 1),
@@ -196,6 +213,25 @@ release_mutations = {
     "D30: a new publishing job without tag-guard": good_release + "\n  extra-push:\n    needs: [release, e2e, native]\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n    steps:\n      - run: gh release delete-asset x\n",
     "D30: the build job needs tag-guard (it would not run on a dispatch)": good_release.replace("  build:\n    needs: [codeql, build-windows]\n", "  build:\n    needs: [codeql, build-windows, tag-guard]\n", 1),
     "D30: the e2e job needs tag-guard (it would not run on a dispatch)": good_release.replace("  e2e:\n    needs: test\n", "  e2e:\n    needs: [test, tag-guard]\n", 1),
+    # security-2-1: release and attest download the five build artifacts by id, after a guard step.
+    "security-2-1: release downloads by pattern and merge-multiple again": rel_edit("release", DL_NEW, DL_OLD),
+    "security-2-1: attest downloads by pattern and merge-multiple again": rel_edit("attest", DL_NEW, DL_OLD),
+    "security-2-1: release artifact-ids lack the Windows id": rel_edit("release", ",${{ needs.build-windows.outputs.x86_64-pc-windows-msvc }}\n          merge", "\n          merge"),
+    "security-2-1: release artifact-ids lack the macOS x86_64 id": rel_edit("release", "${{ needs.build.outputs.x86_64-apple-darwin }},", "").replace("IDS: ${{ needs.build.outputs.x86_64-unknown-linux-gnu }},${{ needs.build.outputs.aarch64-unknown-linux-gnu }},${{ needs.build.outputs.aarch64-apple-darwin }},${{ needs.build.outputs.x86_64-apple-darwin }},", "IDS: ${{ needs.build.outputs.x86_64-unknown-linux-gnu }},${{ needs.build.outputs.aarch64-unknown-linux-gnu }},${{ needs.build.outputs.aarch64-apple-darwin }},", 1),
+    "security-2-1: release artifact-ids hold a sixth id": rel_edit("release", "\n          merge", ",${{ needs.build.outputs.x86_64-unknown-linux-gnu }}\n          merge"),
+    "security-2-1: attest artifact-ids hold a sixth id": rel_edit("attest", "\n          merge", ",${{ needs.build.outputs.x86_64-unknown-linux-gnu }}\n          merge"),
+    "security-2-1: release download with both name and artifact-ids": rel_edit("release", "          merge-multiple: true\n", "          name: probation-x86_64-unknown-linux-gnu\n          merge-multiple: true\n"),
+    "security-2-1: attest download with a pattern next to artifact-ids": rel_edit("attest", "          merge-multiple: true\n", "          pattern: probation-*\n          merge-multiple: true\n"),
+    "security-2-1: the id guard step removed from release": rel_edit("release", GUARD_STEP, ""),
+    "security-2-1: the id guard step removed from attest": rel_edit("attest", GUARD_STEP, ""),
+    "security-2-1: the id guard accepts any number of ids": good_release.replace("{4}$", "{0,4}$", 1),
+    "security-2-1: the id guard hides its failure": good_release.replace(GUARD_RUN, GUARD_RUN[:-1] + " || true'", 1),
+    "security-2-1: attest no longer needs build-windows": good_release.replace("needs: [build, build-windows, e2e, native, release, tag-guard]", "needs: [build, e2e, native, release, tag-guard]", 1),
+    "security-2-1: release no longer needs build-windows": good_release.replace("needs: [build, build-windows, e2e, native, native-service, tag-guard]", "needs: [build, e2e, native, native-service, tag-guard]", 1),
+    "security-2-1: build outputs lack x86_64-apple-darwin": good_release.replace("      x86_64-apple-darwin: ${{ steps.ids.outputs.x86_64-apple-darwin }}\n", "", 1),
+    "security-2-1: build-windows outputs removed": good_release.replace("    outputs:\n      x86_64-pc-windows-msvc: ${{ steps.upload.outputs.artifact-id }}\n", "", 1),
+    "security-2-1: the build upload loses its id": good_release.replace("        id: upload\n        with:\n          name: probation-${{ matrix.target }}", "        with:\n          name: probation-${{ matrix.target }}", 1),
+    "security-2-1: the build leg writes no id output": good_release.replace('        run: echo "$TARGET=$ID" >> "$GITHUB_OUTPUT"\n', '        run: echo "$TARGET=" >> "$GITHUB_OUTPUT"\n', 1),
     "native-service job removed (slice 25)": good_release.replace(good_release[good_release.index("  native-service:\n"):good_release.index("  codeql:")], "", 1),
     "cargo test piped without pipefail (F5r2)": good_release.replace("      - run: cargo test --workspace --locked\n", "      - run: cargo test --workspace --locked | cat\n", 1),
     "cargo test inside an if (F5r2)": good_release.replace("      - run: cargo test --workspace --locked\n", "      - run: if cargo test --workspace --locked; then echo ok; fi\n", 1),
@@ -254,6 +290,15 @@ def swap(old, new):
     return good_service.replace(old, new, 1)
 
 
+ATT = "      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2\n        with:\n"
+ATT_MAC = ATT + "          subject-name: probation\n          subject-digest: sha256:${{ needs.service-macos-build.outputs[matrix.target] }}\n"
+ATT_WIN = ATT + "          subject-name: probation.exe\n          subject-digest: sha256:${{ needs.service-windows-build.outputs.sha256 }}\n"
+DL_STEP = "      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0\n        with:\n"
+PRE_SEED = "      - name: Verify a restored Maven plugin seed before Maven runs\n"
+PRE_SEED_TEXT = good_service[good_service.index(PRE_SEED):good_service.index("      - name: Seed the Maven plugin repository\n")]
+MATRIX_MAC = "        target: [aarch64-apple-darwin, x86_64-apple-darwin]\n"
+
+
 service_mutations = {
     "native-service: no pipefail (defaults.run.shell removed) (slice 25)": swap("defaults:\n  run:\n    shell: bash\n", "").replace("      - name: Install the pinned Rust toolchain\n        run: |\n", "      - name: Install the pinned Rust toolchain\n        shell: bash\n        run: |\n"),
     "native-service: pull_request_target trigger": swap("on:\n  workflow_call:\n", "on:\n  pull_request_target:\n  workflow_call:\n"),
@@ -265,18 +310,12 @@ service_mutations = {
     "native-service: a job-level if": swap("  docker-engine:\n    runs-on: ubuntu-24.04\n", "  docker-engine:\n    if: false\n    runs-on: ubuntu-24.04\n"),
     "native-service: Conan installed without the hash-locked file (slice 25)": swap("python -m pip install --require-hashes -r tests/e2e/native/conan-requirements.txt", 'python -m pip install "conan==2.21.0"'),
     "native-service: the lifecycle lane switches the installer's verification off again (D28)": swap('E2E_SERVICE_SIGNER_WORKFLOW: .github/workflows/native-service.yml\n          E2E_SERVICE_SOURCE_DIGEST: ${{ github.sha }}\n        run: |\n          pkg=$(echo "$RUNNER_TEMP"/pkg/probation-*)\n          sudo', 'E2E_SERVICE_UNATTESTED: "1"\n          E2E_SERVICE_SOURCE_DIGEST: ${{ github.sha }}\n        run: |\n          pkg=$(echo "$RUNNER_TEMP"/pkg/probation-*)\n          sudo'),
-    "native-service: the attestation step is dropped from the job that attests the package (D28)": swap("      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2\n        with:\n          subject-path: ci-binary-*-apple-darwin/probation\n", ""),
     # security-1-1: every holder of id-token or attestations compiles nothing (two `uses` steps, no `run`).
     "native-service: id-token: write on the macOS build job (security-1-1)": swap("    name: service-macos-build ${{ matrix.target }}\n", "    name: service-macos-build ${{ matrix.target }}\n    permissions:\n      contents: read\n      id-token: write\n"),
     "native-service: id-token: write on the Windows lifecycle job (security-1-1)": swap("  service-windows:\n    needs: attest-windows\n", "  service-windows:\n    needs: attest-windows\n    permissions:\n      contents: read\n      id-token: write\n"),
     "native-service: attestations: write alone on the Windows build job (security-1-1)": swap("  service-windows-build:\n    runs-on: windows-2025\n", "  service-windows-build:\n    runs-on: windows-2025\n    permissions:\n      contents: read\n      attestations: write\n"),
     "native-service: permissions: write-all on the macOS build job (security-1-1)": swap("    name: service-macos-build ${{ matrix.target }}\n", "    name: service-macos-build ${{ matrix.target }}\n    permissions: write-all\n"),
-    "native-service: a cargo build step in attest-macos (security-1-1)": swap("      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0\n        with:\n          pattern: ci-binary-*-apple-darwin\n", "      - run: cargo build\n      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0\n        with:\n          pattern: ci-binary-*-apple-darwin\n"),
-    "native-service: a brew install step in attest-macos (security-1-1)": swap("      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0\n        with:\n          pattern: ci-binary-*-apple-darwin\n", "      - run: brew install openssl@3\n      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0\n        with:\n          pattern: ci-binary-*-apple-darwin\n"),
-    "native-service: attest-windows downloads the package, not the built binary (D28)": swap("          pattern: ci-binary-windows\n", "          pattern: ci-package-windows\n"),
-    "native-service: a third step in attest-windows (security-1-1)": swap("          subject-path: ci-binary-windows/probation.exe\n", "          subject-path: ci-binary-windows/probation.exe\n      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0\n"),
     "native-service: a new job holds id-token and compiles (security-1-1)": swap("  tools:\n", "  attest-extra:\n    runs-on: ubuntu-24.04\n    permissions:\n      contents: read\n      id-token: write\n      attestations: write\n    steps:\n      - run: cargo build\n  tools:\n"),
-    "native-service: attest-macos attests something other than the built binary (D28)": swap("          subject-path: ci-binary-*-apple-darwin/probation\n", "          subject-path: README.md\n"),
     "native-service: attest-windows loses its write permissions (D28)": swap("  attest-windows:\n    needs: service-windows-build\n    runs-on: ubuntu-24.04\n    timeout-minutes: 10\n    permissions:\n      contents: read\n      id-token: write\n      attestations: write\n", "  attest-windows:\n    needs: service-windows-build\n    runs-on: ubuntu-24.04\n    timeout-minutes: 10\n"),
     "native-service: the macOS lifecycle job no longer needs attest-macos (security-1-1)": swap("    name: service-macos ${{ matrix.target }}\n    needs: attest-macos\n", "    name: service-macos ${{ matrix.target }}\n"),
     "native-service: the Windows lifecycle job no longer needs attest-windows (security-1-1)": swap("  service-windows:\n    needs: attest-windows\n", "  service-windows:\n"),
@@ -307,11 +346,35 @@ service_mutations = {
     "native-service: the Maven seed manifest step skipped on a cache hit (slice 30 review)": swap('      - name: Verify the Maven plugin seed against its committed manifest\n        shell: bash\n', '      - name: Verify the Maven plugin seed against its committed manifest\n        shell: bash\n'.replace("        shell: bash\n", "        if: steps.cache.outputs.cache-hit != 'true'\n        shell: bash\n")),
     "native-service: the Maven seed manifest keeps the Windows binary-mode marker in the sums (run 46132783086)": swap(" | xargs $sum | sed -E 's/^([0-9a-f]{64}) \\*/\\1  /')", " | xargs $sum)"),
     "native-service: the Maven seed manifest normalises with a sed that leaves the marker (run 46132783086)": swap("sed -E 's/^([0-9a-f]{64}) \\*/\\1  /'", "sed -E 's/^([0-9a-f]{64}) x/\\1  /'"),
-    "native-service: the macOS binary is uploaded by glob, which nests it in the package directory (run 46132783086)": swap("          path: ${{ steps.pkg.outputs.binary }}\n          retention-days: 1\n          if-no-files-found: error\n\n  # Compiles nothing and runs no command: it holds the OIDC and attestation permissions, so it has two `uses` steps and no `run`.\n  attest-macos", "          path: ${{ runner.temp }}/pkg/probation-*/probation\n          retention-days: 1\n          if-no-files-found: error\n\n  # Compiles nothing and runs no command: it holds the OIDC and attestation permissions, so it has two `uses` steps and no `run`.\n  attest-macos"),
+    "native-service: the macOS binary is uploaded by glob, which nests it in the package directory (run 46132783086)": swap("          path: ${{ steps.pkg.outputs.binary }}\n          retention-days: 1\n          if-no-files-found: error\n\n  # Compiles nothing and runs no command: it holds the OIDC and attestation permissions, so its one step is a `uses`.", "          path: ${{ runner.temp }}/pkg/probation-*/probation\n          retention-days: 1\n          if-no-files-found: error\n\n  # Compiles nothing and runs no command: it holds the OIDC and attestation permissions, so its one step is a `uses`."),
     "native-service: the macOS step that names the binary is gone (run 46132783086)": swap('          echo "binary=$pkg/probation" >> "$GITHUB_OUTPUT"\n', ""),
-    "native-service: the Windows binary is uploaded by glob (run 46132783086)": swap("          path: ${{ steps.pkg.outputs.binary }}\n          retention-days: 1\n          if-no-files-found: error\n\n  # Compiles nothing and runs no command: it holds the OIDC and attestation permissions, so it has two `uses` steps and no `run`.\n  attest-windows", "          path: ${{ runner.temp }}/pkg/probation-*/probation.exe\n          retention-days: 1\n          if-no-files-found: error\n\n  # Compiles nothing and runs no command: it holds the OIDC and attestation permissions, so it has two `uses` steps and no `run`.\n  attest-windows"),
+    "native-service: the Windows binary is uploaded by glob (run 46132783086)": swap("          path: ${{ steps.pkg.outputs.binary }}\n          retention-days: 1\n          if-no-files-found: error\n\n  # Compiles nothing and runs no command: one `uses` step", "          path: ${{ runner.temp }}/pkg/probation-*/probation.exe\n          retention-days: 1\n          if-no-files-found: error\n\n  # Compiles nothing and runs no command: one `uses` step"),
     "native-service: the Maven seed manifest step diffs another file (slice 30 review)": swap("| diff - tests/e2e/compose/clients/maven-seed.sha256", "| diff - tests/e2e/compose/clients/other.sha256"),
     "native-service: the Maven seed manifest step moved before the seed step (slice 30 review)": swap("      - name: Seed the Maven plugin repository\n", '      - name: Verify the Maven plugin seed against its committed manifest\n        shell: bash\n' + "        run: true\n      - name: Seed the Maven plugin repository\n"),
+    # security-2-1: the attest jobs attest the digest of the build job and download nothing.
+    "native-service: the attestation step is dropped from the job that attests the package (D28)": swap(ATT_MAC, ""),
+    "native-service: a cargo build step in attest-macos (security-1-1)": swap(ATT_MAC, "      - run: cargo build\n" + ATT_MAC),
+    "native-service: a brew install step in attest-macos (security-1-1)": swap(ATT_MAC, "      - run: brew install openssl@3\n" + ATT_MAC),
+    "native-service: attest-macos downloads by pattern and attests a path again (security-2-1)": swap(ATT_MAC, DL_STEP + "          pattern: ci-binary-*-apple-darwin\n          merge-multiple: false\n" + ATT + "          subject-path: ci-binary-*-apple-darwin/probation\n"),
+    "native-service: attest-macos with subject-path next to the digest (security-2-1)": swap(ATT_MAC, ATT_MAC + "          subject-path: ci-binary-*-apple-darwin/probation\n"),
+    "native-service: attest-macos attests another digest (security-2-1)": swap(ATT_MAC, ATT.replace("with:\n", "with:\n") + "          subject-name: probation\n          subject-digest: sha256:${{ github.sha }}\n"),
+    "native-service: attest-macos attests a digest without the matrix target (security-2-1)": swap("subject-digest: sha256:${{ needs.service-macos-build.outputs[matrix.target] }}", "subject-digest: sha256:${{ needs.service-macos-build.outputs.x86_64-apple-darwin }}"),
+    "native-service: the attest-macos matrix has a third target (security-2-1)": swap(MATRIX_MAC, "        target: [aarch64-apple-darwin, x86_64-apple-darwin, x86_64-unknown-linux-gnu]\n"),
+    "native-service: the attest-macos matrix lacks a target (security-2-1)": swap(MATRIX_MAC, "        target: [aarch64-apple-darwin]\n"),
+    "native-service: the macOS build job output of a target is missing (security-2-1)": swap("      x86_64-apple-darwin: ${{ steps.pkg.outputs.x86_64-apple-darwin }}\n", ""),
+    "native-service: the macOS build job writes no digest (security-2-1)": swap('          echo "${{ matrix.target }}=$(shasum -a 256 "$pkg/probation" | cut -d\' \' -f1)" >> "$GITHUB_OUTPUT"\n', ""),
+    "native-service: the Windows build job writes no digest (security-2-1)": swap('          echo "sha256=$(sha256sum "$pkg/probation.exe" | cut -d\' \' -f1)" >> "$GITHUB_OUTPUT"\n', ""),
+    "native-service: the Windows build job outputs no sha256 (security-2-1)": swap("    outputs:\n      sha256: ${{ steps.pkg.outputs.sha256 }}\n", ""),
+    "native-service: attest-windows downloads the package again (security-2-1)": swap(ATT_WIN, DL_STEP + "          pattern: ci-package-windows\n          merge-multiple: false\n" + ATT_WIN),
+    "native-service: attest-windows attests the digest of the macOS build (security-2-1)": swap("subject-digest: sha256:${{ needs.service-windows-build.outputs.sha256 }}", "subject-digest: sha256:${{ needs.service-macos-build.outputs.sha256 }}"),
+    "native-service: attest-windows attests a path (security-2-1)": swap(ATT_WIN, ATT + "          subject-path: ci-binary-windows/probation.exe\n"),
+    "native-service: a third step in attest-windows (security-1-1)": swap(ATT_WIN, ATT_WIN + "      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0\n"),
+    # security-2-2: a restored Maven seed is checked before Maven runs.
+    "native-service: the pre-Maven seed check removed (security-2-2)": swap(PRE_SEED, "      - name: Something else\n"),
+    "native-service: the pre-Maven seed check moved after the seed step (security-2-2)": swap(PRE_SEED_TEXT, "").replace("      - name: Verify the Maven plugin seed against its committed manifest\n", PRE_SEED_TEXT + "      - name: Verify the Maven plugin seed against its committed manifest\n", 1),
+    "native-service: the pre-Maven seed check skipped on a cache hit (security-2-2)": swap(PRE_SEED + "        shell: bash\n", PRE_SEED + "        if: steps.cache.outputs.cache-hit != 'true'\n        shell: bash\n"),
+    "native-service: the pre-Maven seed check diffs another file (security-2-2)": swap("| diff - tests/e2e/compose/clients/maven-seed.sha256", "| diff - tests/e2e/compose/clients/other.sha256"),
+    "native-service: the pre-Maven seed check runs mvn (security-2-2)": swap("echo \"cache miss: no restored seed to check before Maven runs\"", "mvn -v"),
     "native-service: a secret": swap("env:\n  CARGO_TERM_COLOR: always\n", "env:\n  CARGO_TERM_COLOR: always\n  TOKEN: ${{ secrets.X }}\n"),
 }
 with tempfile.TemporaryDirectory(dir=scratch) as d:
@@ -349,7 +412,7 @@ assert code == 0, f"the known-good native-service.yml and release.yml must pass 
 GRANT = "    permissions:\n      contents: read\n      id-token: write\n      attestations: write\n    uses: ./.github/workflows/native-service.yml"
 assert GRANT in good_release
 pair_mutations = {
-    "release.yml keeps the native-service grant while attest-macos gains a run step (security-1-1)": (swap("      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0\n        with:\n          pattern: ci-binary-*-apple-darwin\n", "      - run: brew install openssl@3\n      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0\n        with:\n          pattern: ci-binary-*-apple-darwin\n"), good_release),
+    "release.yml keeps the native-service grant while attest-macos gains a run step (security-1-1)": (swap(ATT_MAC, "      - run: brew install openssl@3\n" + ATT_MAC), good_release),
     "release.yml keeps the native-service grant while a build job gets id-token (security-1-1)": (swap("    name: service-macos-build ${{ matrix.target }}\n", "    name: service-macos-build ${{ matrix.target }}\n    permissions:\n      contents: read\n      id-token: write\n"), good_release),
     "release.yml no longer grants the native-service call id-token and attestations, so the attest jobs get no token (D28)": (good_service, good_release.replace(GRANT, "    permissions:\n      contents: read\n    uses: ./.github/workflows/native-service.yml", 1)),
     "release.yml grants attestations: write alone to the native-service call (security-1-1)": (good_service, good_release.replace(GRANT, "    permissions:\n      contents: read\n      attestations: write\n    uses: ./.github/workflows/native-service.yml", 1)),

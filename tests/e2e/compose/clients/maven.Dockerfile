@@ -3,8 +3,11 @@
 # /opt/seed-m2 through a mirror named `probation` (Maven records the id of the repository an artifact came from, and the
 # scenarios' mirror has the same id, so the seeded files are accepted as already downloaded from it). At run time the
 # package source is the firewall, reached over TLS (the scenarios import the CA into a Java trust store).
+# The seed is compared with maven-image-seed.sha256 after the fetch (the plugins have run by then, in the build container, which holds no
+# secret): a changed, missing or extra jar or pom fails the build.
 ARG MAVEN_IMAGE=docker.io/library/maven:3.9.16-eclipse-temurin-21@sha256:99e61abcff91a9b1333463bd8451fb18495d6eba9250ac66a338b518f8278320
 FROM ${MAVEN_IMAGE}
+COPY maven-image-seed.sha256 /opt/seed/maven-image-seed.sha256
 RUN mkdir -p /opt/seed /opt/seed-m2 /opt/seed-repo \
  && printf '%s\n' '<settings><mirrors><mirror><id>probation</id><mirrorOf>*</mirrorOf><url>https://maven-central.storage-download.googleapis.com/maven2/</url></mirror></mirrors></settings>' > /opt/seed/settings.xml \
  && printf '%s\n' '<project><modelVersion>4.0.0</modelVersion><groupId>seed</groupId><artifactId>seed</artifactId><version>1</version><packaging>pom</packaging></project>' > /opt/seed/pom.xml \
@@ -14,5 +17,6 @@ RUN mkdir -p /opt/seed /opt/seed-m2 /opt/seed-repo \
         && mvn -B -q -s settings.xml -Dmaven.repo.local=/opt/seed-m2 org.apache.maven.plugins:maven-deploy-plugin:3.1.4:deploy-file -Dfile=pom.xml -DpomFile=pom.xml -Durl=file:///opt/seed-repo -DrepositoryId=seed; } && break; \
       [ "$i" = 5 ] && exit 1; sleep $((i * 5)); \
     done \
+ && (cd /opt/seed-m2 && find . \( -name '*.jar' -o -name '*.pom' \) | LC_ALL=C sort | xargs sha256sum) | diff - /opt/seed/maven-image-seed.sha256 \
  && chmod -R a+rX /opt/seed-m2
 WORKDIR /work

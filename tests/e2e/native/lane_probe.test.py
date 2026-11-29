@@ -99,4 +99,10 @@ for rc, present in ((0, True), (1, False)):
     assert (r.returncode == 0) == present, f"nft_table_present on `nft list table` rc {rc}"
     r = helper("nft_table_absent node1 probation_lane_marker", docker=f"exit {rc}")
     assert (r.returncode == 0) != present, f"nft_table_absent on `nft list table` rc {rc}"
+# registry_never_saw: the key followed by more than a pipe buffer of log must still count as seen (a `| grep -q` under pipefail ends in SIGPIPE, and the negation passed).
+registry_lib = here.parent / "cluster" / "registry-lib.sh"
+r = helper(f"CLUSTER=c; . '{registry_lib}'; registry_never_saw KEY", docker="printf 'KEY\\n'; yes line | head -c 2000000")
+assert r.returncode != 0, f"registry_never_saw: a key followed by 2 MB of log is seen: rc={r.returncode} {r.stderr!r}"
+r = helper(f"CLUSTER=c; . '{registry_lib}'; registry_never_saw KEY", docker="yes line | head -c 2000000")
+assert r.returncode == 0, f"registry_never_saw: a log without the key is clean: rc={r.returncode} {r.stderr!r}"
 print(f"lane_probe.test: {checks} probe runs hold, {helper_runs} helper runs hold")
