@@ -90,7 +90,9 @@ if [ "$LANE" = cri ]; then
   docker exec "$NODE" sh -c "echo '$REGIP private.kind.test' >> /etc/hosts"
   docker exec "$NODE" mkdir -p "/etc/containerd/certs.d/$PRIVATE"
   docker exec -i "$NODE" sh -c "cat > '/etc/containerd/certs.d/$PRIVATE/ca.crt'" < "$WORK_DIR/registry/ca/ca.crt"
-  printf 'server = "https://%s"\n\n[host."https://%s"]\n  capabilities = ["pull", "resolve"]\n  ca = "ca.crt"\n' "$PRIVATE" "$PRIVATE" | docker exec -i "$NODE" sh -c "cat > '/etc/containerd/certs.d/$PRIVATE/hosts.toml'"
+  printf 'server = "https://%s"\n\n[host."https://%s"]\n  capabilities = ["pull", "resolve"]\n  ca = "ca.crt"\n' "$PRIVATE" "$PRIVATE" > "$WORK_DIR/hosts.toml"
+  # (A file, not a pipe: a reader that exits before printf writes would kill the writer with SIGPIPE, and pipefail would abort the lane with 141.)
+  docker exec -i "$NODE" sh -c "cat > '/etc/containerd/certs.d/$PRIVATE/hosts.toml'" < "$WORK_DIR/hosts.toml"
   # The name is containerd's to resolve, and its resolver sees the line appended above only once its 5 s /etc/hosts cache has expired (registry-lib.sh, cri_resolves).
   expect "the kind node's containerd resolves private.kind.test from the line appended to /etc/hosts (bounded wait)" wait_until 30 cri_resolves "$NODE" "$PRIV_IMAGE"
   # (Not `crictl info`: containerd 2.x reports no registry configuration there, and kind's own config_path is '', the default that reads certs.d.)

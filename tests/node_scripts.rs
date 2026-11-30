@@ -1583,6 +1583,33 @@ fn the_kind_lane_script_fails_when_a_step_aborts_or_nothing_was_asserted() {
         "{}",
         text(&ok)
     );
+    // Hosted Rust run 46450062812: a reader that exits before the writer writes (the docker stub never reads `exec -i` stdin) must not abort the
+    // lane with SIGPIPE (141). Exported functions order the two sides: docker closes its stdin, then releases the gated printf.
+    stub_all(false, false, true);
+    let fifo = root.join("gate.fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let gated = run(&[
+        ("LANE_GATE_FIFO", fifo.to_str().unwrap()),
+        (
+            "BASH_FUNC_printf%%",
+            r#"() { if [ -n "${LANE_GATE_FIFO:-}" ] && [ -p /dev/stdout ] && [[ $1 == "server = "* ]]; then { read -r -t 10 _ <&3; } 3<>"$LANE_GATE_FIFO"; fi; builtin printf "$@"; }"#,
+        ),
+        (
+            "BASH_FUNC_docker%%",
+            r#"() { if [ -n "${LANE_GATE_FIFO:-}" ] && [ "${1:-} ${2:-}" = "exec -i" ] && [ -p /dev/stdin ]; then exec 0<&-; echo gone > "$LANE_GATE_FIFO"; fi; command docker "$@"; }"#,
+        ),
+    ]);
+    assert!(
+        gated.status.success(),
+        "a reader that never reads stdin does not abort the lane (no SIGPIPE): {}",
+        text(&gated)
+    );
     stub("kind", "[ \"$1\" = create ] && exit 7\nexit 0");
     let aborted = run(&[]);
     assert_eq!(
