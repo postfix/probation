@@ -116,6 +116,13 @@ assert.ok(verify.includes("if ($SourceDigest) { $pinArgs += @('--source-digest',
 // security-3-3: the full release identity of the ps1, anchored at the end.
 const PS1_IDENTITY_TAIL = '"/\\.github/workflows/release\\.yml@refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$"';
 assert.ok(ps1.includes(PS1_IDENTITY_TAIL), "the ps1 release identity is the full v<semver> literal, anchored at the end (security-3-3)");
+assert.ok(ps1.includes('$releaseIdentity = "^https://github\\.com/" + [regex]::Escape($repo).Replace("\\/", "/") + ' + PS1_IDENTITY_TAIL), "the ps1 release identity escapes the repository with [regex]::Escape (security-4-4)");
+assert.ok(verify.includes('; the pin -SourceDigest $SourceDigest is NOT checked'), "-NoVerify names an ignored -SourceDigest (security-4-3)");
+assert.ok(!verify.includes("of probation.exe") && verify.includes('Say "Verified the attestation of $Binary ($pinned)"') && verify.includes('Say "Verified the cosign signature of $Binary"'), "the ps1 verify messages name the binary that was checked (code-review-4-3)");
+// security-4-5: one private copy is hashed, verified, checked and installed.
+assert.ok(verify.includes('Copy-Item -LiteralPath $Binary -Destination $script:Staged') && verify.includes("& gh attestation verify $script:Staged") && verify.includes("$script:Staged 2>$null"), "gh and cosign verify the staged copy (security-4-5)");
+assert.ok(ps1.includes('$source = if ($file -eq $Binary) { $script:Staged } else { $file }') && upgradeBlock().includes("Test-Config $script:Staged") && !upgradeBlock().includes("Test-Config $Binary"), "the install and the upgrade's check read the staged copy (security-4-5)");
+assert.ok(ps1.includes("Remove-Item -LiteralPath $script:StageDir -Recurse -Force"), "the staged copy is removed at the end (security-4-5)");
 // security-3-5: a -Binary outside the package is verified when pinned and said to be unchecked when not.
 assert.ok(verify.includes("if (-not $shipped -and -not $SourceDigest)") && !verify.includes("if (-not $shipped) { return }"), "a pinned -Binary outside the package is verified, an unpinned one is said unchecked (security-3-5)");
 assert.ok(verify.includes("elseif ($shipped) { Join-Path $Here 'probation.sigstore.json' }"), "the package's cosign bundle is the fallback only for the shipped binary (security-3-5)");
@@ -126,7 +133,7 @@ assert.ok(verify.includes("elseif ($shipped) { Join-Path $Here 'probation.sigsto
   for (const tag of ["v1.2.3", "v1.2.3-rc.1", "v1.2.3+build.5", "v1.2.3-rc.1+build.5", "v10.20.30"]) assert.ok(id.test(base + tag), `${tag} must match`);
   for (const bad of [base + "1.2.3", base + "v1.2", base.replace("tags/", "heads/") + "main", base + "v1.2.3/extra", base + "v1.2.3+", base.replace("release.yml", "evil.yml") + "v1.2.3"]) assert.ok(!id.test(bad), `${bad} must not match`);
   const dotted = new RegExp("^https://github\\.com/a\\.b/c" + PS1_IDENTITY_TAIL.slice(1, -1));
-  assert.ok(dotted.test("https://github.com/a.b/c/.github/workflows/release.yml@refs/tags/v1.2.3") && !dotted.test("https://github.com/aXb/c/.github/workflows/release.yml@refs/tags/v1.2.3"), "the repository dot is escaped");
+  assert.ok(dotted.test("https://github.com/a.b/c/.github/workflows/release.yml@refs/tags/v1.2.3") && !dotted.test("https://github.com/aXb/c/.github/workflows/release.yml@refs/tags/v1.2.3"), "an escaped dot in the repository part matches only a dot (the ps1 escape itself is asserted above)");
 }
 assert.ok(ps1.includes("PROBATION_SERVICE_NAME"), "the key-file check is told the service name");
 assert.ok(ps1.includes("is, or sits behind, a link"), "package-manager files behind a link are refused");
@@ -138,7 +145,7 @@ assert.ok(ps1.includes('$env:PATH = "$env:SystemRoot\\System32;$env:SystemRoot"'
 assert.ok(ps1.includes("UTF8Encoding($false)") && !/Set-Content|Get-Content/.test(ps1.replace(/<#[\s\S]*?#>/g, "")), "files are read and written as BOM-less UTF-8 bytes, not through the ANSI cmdlets");
 assert.ok(ps1.includes("Get-Command npm"), "a missing npm is a branch, not an exception");
 // Uninstall removes only paths it computes itself and that the record names; it never follows a reparse point.
-const uninstall = ps1.slice(ps1.indexOf("'uninstall' {"));
+const uninstall = ps1.slice(ps1.indexOf("'uninstall' {"), ps1.lastIndexOf("} finally {")); // the closing finally removes the staged copy, not uninstall's files
 assert.ok(uninstall.includes("$ours") && uninstall.includes("which this installer never creates: refusing it") && uninstall.includes("is behind a reparse point: refusing it"));
 const removes = [...uninstall.matchAll(/Remove-Item[^\n]*/g)].map((m) => m[0]);
 assert.equal(removes.length, 2);

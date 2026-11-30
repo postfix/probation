@@ -1920,9 +1920,18 @@ fn a_pinned_binary_outside_the_package_is_verified_and_an_unpinned_one_is_said_u
         String::from_utf8_lossy(&out.stderr)
     );
     let gh = std::fs::read_to_string(dir.path().join("bin/gh.args")).unwrap();
+    // gh reads the private staged copy (security-4-5); the messages name the file that was passed
     assert!(
-        gh.contains(&copy) && gh.contains(&format!("--source-digest {SHA40}")),
+        gh.contains("attestation verify ")
+            && gh.contains("/probation --repo")
+            && !gh.contains(&copy)
+            && gh.contains(&format!("--source-digest {SHA40}")),
         "{gh}"
+    );
+    assert!(
+        said(&out).contains(&format!("Verified the attestation of {copy}")),
+        "{}",
+        said(&out)
     );
     // pinned, gh refuses: the install is refused
     let (dir, pkg, copy) = named(1);
@@ -2014,5 +2023,215 @@ fn a_pinned_binary_outside_the_package_does_not_use_the_package_cosign_bundle() 
     assert!(
         !dir.path().join("bin/cosign.args").exists(),
         "cosign was not called"
+    );
+}
+
+// ---- round 4: --no-verify is said for any binary, the marker rules stay off a pinned --binary, one verified copy, no PATH swap
+
+/// A package with a stub gh, plus an `other/probation` copy of the package binary named with --binary.
+fn package_and_named_copy(gh_status: i32) -> (tempfile::TempDir, PathBuf, String) {
+    let (dir, pkg) = package_with_gh(gh_status);
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::copy(pkg.join("probation"), other.join("probation")).unwrap();
+    let copy = other.join("probation").display().to_string();
+    (dir, pkg, copy)
+}
+
+/// `install` with the stub `bin/` first on PATH; `args` are passed as given (no --dev-package is added).
+fn install_raw(dir: &tempfile::TempDir, pkg: &Path, args: &[&str]) -> Output {
+    Command::new("bash")
+        .arg(pkg.join("install-service.sh"))
+        .args(["install", "--root"])
+        .arg(dir.path().join("root"))
+        .args(args)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                dir.path().join("bin").display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .env("HOME", dir.path().join("home"))
+        .output()
+        .unwrap()
+}
+
+fn said(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// security-4-3: --no-verify is announced for every binary, and an explicit pin it ignores is named.
+#[test]
+fn no_verify_is_said_for_any_binary_and_names_an_ignored_pin() {
+    let (dir, pkg, copy) = package_and_named_copy(0);
+    let out = install_raw(
+        &dir,
+        &pkg,
+        &[
+            "--dev-package",
+            "--binary",
+            &copy,
+            "--source-digest",
+            SHA40,
+            "--no-verify",
+        ],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && err.contains("DISABLED") && err.contains(SHA40),
+        "{}",
+        said(&out)
+    );
+    assert!(
+        !dir.path().join("bin/gh.args").exists(),
+        "gh was not called"
+    );
+    let (dir, pkg, copy) = package_and_named_copy(0);
+    let out = install_raw(
+        &dir,
+        &pkg,
+        &["--dev-package", "--binary", &copy, "--no-verify"],
+    );
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stderr).contains("DISABLED"),
+        "{}",
+        said(&out)
+    );
+}
+
+/// code-review-4-2: a pinned --binary is not the package's binary, so neither the release marker's cosign-bundle rule nor the
+/// --dev-package rule applies to it (the two shipped-only conditions in verify_binary).
+#[test]
+fn a_pinned_binary_outside_the_package_ignores_the_marker_and_needs_no_dev_package() {
+    // a release marker, a cosign that fails on any bundle, a package bundle that must not be used
+    let (dir, pkg, copy) = {
+        let (dir, pkg) = package_with_tools(0, Some(1));
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::copy(pkg.join("probation"), other.join("probation")).unwrap();
+        let copy = other.join("probation").display().to_string();
+        (dir, pkg, copy)
+    };
+    mark_release(&pkg);
+    let out = install_raw(&dir, &pkg, &["--binary", &copy, "--source-digest", SHA40]);
+    let all = said(&out);
+    assert!(
+        out.status.success()
+            && all.contains("Verified the attestation of")
+            && all.contains("no cosign bundle"),
+        "{all}"
+    );
+    // no marker, no --dev-package
+    let (dir, pkg, copy) = package_and_named_copy(0);
+    let out = install_raw(&dir, &pkg, &["--binary", &copy, "--source-digest", SHA40]);
+    let all = said(&out);
+    assert!(
+        out.status.success() && !all.contains("--dev-package"),
+        "{all}"
+    );
+}
+
+/// security-4-5: gh (and the install) read one private copy, so a file swapped after gh answers is not what gets installed.
+#[test]
+fn the_installed_binary_is_the_verified_copy_even_if_the_named_file_changes_after_verification() {
+    let (dir, pkg, copy) = package_and_named_copy(0);
+    std::fs::write(
+        dir.path().join("bin/gh"),
+        "#!/bin/sh\necho \"$@\" >> \"$0.args\"\nprintf '#!/bin/sh\\nexit 0\\n' > \"$SWAP\"\nexit 0\n",
+    )
+    .unwrap();
+    let out = Command::new("bash")
+        .arg(pkg.join("install-service.sh"))
+        .args(["install", "--dev-package", "--root"])
+        .arg(dir.path().join("root"))
+        .args(["--binary", &copy, "--source-digest", SHA40])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                dir.path().join("bin").display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .env("HOME", dir.path().join("home"))
+        .env("SWAP", &copy)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", said(&out));
+    assert_eq!(
+        std::fs::read_to_string(&copy).unwrap(),
+        "#!/bin/sh\nexit 0\n",
+        "the stub swapped the named file"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("root/usr/local/bin/probation")).unwrap(),
+        std::fs::read(BINARY).unwrap(),
+        "the installed file is the verified bytes"
+    );
+    let all = said(&out);
+    assert!(
+        all.contains(&format!("Verified the attestation of {copy}")),
+        "{all}"
+    );
+}
+
+/// security-4-6: a package binary that is not executable is refused, never replaced by the one the PATH names.
+#[test]
+fn a_package_binary_that_is_not_executable_is_refused_not_replaced_from_path() {
+    for marked in [true, false] {
+        let (dir, pkg) = package_with_gh(0);
+        std::fs::copy(BINARY, dir.path().join("bin/probation")).unwrap();
+        std::fs::set_permissions(
+            dir.path().join("bin/probation"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            pkg.join("probation"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        if marked {
+            mark_release(&pkg);
+        }
+        let out = install_from_package(&dir, &pkg, &[]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("is not executable") && err.contains("chmod +x"),
+            "marked={marked}: {}",
+            said(&out)
+        );
+        assert!(
+            !dir.path().join("bin/gh.args").exists(),
+            "gh was not called"
+        );
+    }
+    // a package marked as a release that holds no binary at all is refused too
+    let (dir, pkg) = package_with_gh(0);
+    std::fs::copy(BINARY, dir.path().join("bin/probation")).unwrap();
+    std::fs::remove_file(pkg.join("probation")).unwrap();
+    mark_release(&pkg);
+    let out = install_from_package(&dir, &pkg, &[]);
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("holds no probation binary"),
+        "{}",
+        said(&out)
+    );
+    // control: a checkout (no binary here, no marker) still uses the PATH binary
+    let (dir, pkg) = package_with_gh(0);
+    std::fs::copy(BINARY, dir.path().join("bin/probation")).unwrap();
+    std::fs::remove_file(pkg.join("probation")).unwrap();
+    let out = install_from_package(&dir, &pkg, &[]);
+    assert!(
+        out.status.success() && said(&out).contains("its provenance is not checked"),
+        "{}",
+        said(&out)
     );
 }

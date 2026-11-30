@@ -559,7 +559,20 @@ IMG_ID = "${{ needs.build-images.outputs.images }}"
 IMG_GUARD = '[[ "$IDS" =~ ^[0-9]+$ ]]'
 IMG_LOAD = "gunzip -c images.tar.gz | docker load"
 IMG_CHECK_ENV = {"FIREWALL_ID": "${{ needs.build-images.outputs.firewall-id }}", "SERVER_ID": "${{ needs.build-images.outputs.server-id }}"}
-IMG_CHECK = "set -euo pipefail\n[ \"$(docker image inspect -f '{{.Id}}' localhost/probation:e2e)\" = \"$FIREWALL_ID\" ]\n[ \"$(docker image inspect -f '{{.Id}}' localhost/probation-server:e2e)\" = \"$SERVER_ID\" ]\n"
+IMG_FORM = '[[ "$FIREWALL_ID" =~ ^sha256:[0-9a-f]{64}$ && "$SERVER_ID" =~ ^sha256:[0-9a-f]{64}$ ]]'
+IMG_CHECK = "set -euo pipefail\n" + IMG_FORM + "\n[ \"$(docker image inspect -f '{{.Id}}' localhost/probation:e2e)\" = \"$FIREWALL_ID\" ]\n[ \"$(docker image inspect -f '{{.Id}}' localhost/probation-server:e2e)\" = \"$SERVER_ID\" ]\n"
+# security-4-1: `images` tags and pushes by the recorded ids, so nothing between the id check and the push can change what is pushed.
+IMG_PUSH = 'set -euo pipefail\necho "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin\nversion="${GITHUB_REF_NAME#v}"\nfor pair in "probation=$FIREWALL_ID" "probation-server=$SERVER_ID"; do\n  image="${pair%%=*}" id="${pair#*=}"\n  for tag in "$version" "$GITHUB_SHA"; do\n    docker tag "$id" "ghcr.io/postfix/$image:$tag"\n    docker push "ghcr.io/postfix/$image:$tag"\n  done\ndone\n'
+# security-4-1 / security-4-2: build-images is exactly these four steps (an allowlist: no other action or tool can run in the job that builds what is published).
+BI_BUILD = "docker build -t localhost/probation:e2e .\ndocker build -t localhost/probation-server:e2e -f crates/probation-server/Dockerfile .\n"
+BI_SAVE = "docker save localhost/probation:e2e localhost/probation-server:e2e | gzip > images.tar.gz\nfirewall_id=\"$(docker image inspect -f '{{.Id}}' localhost/probation:e2e)\"\nserver_id=\"$(docker image inspect -f '{{.Id}}' localhost/probation-server:e2e)\"\n[[ \"$firewall_id\" =~ ^sha256:[0-9a-f]{64}$ && \"$server_id\" =~ ^sha256:[0-9a-f]{64}$ ]]\necho \"firewall-id=$firewall_id\" >> \"$GITHUB_OUTPUT\"\necho \"server-id=$server_id\" >> \"$GITHUB_OUTPUT\"\n"
+BI_STEPS = [
+    {"uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "with": {"persist-credentials": False}},
+    {"name": "Build the two images", "run": BI_BUILD},
+    {"name": "Save the images and record their ids", "id": "save", "shell": "bash", "run": BI_SAVE},
+    {"uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", "id": "upload", "with": {"name": "images", "path": "images.tar.gz"}},
+]
+DOCKER_IMAGE_CHANGE = re.compile(r"\bdocker\s+(image\s+)?(load|import|build|tag|pull|commit)\b|\bbuildx\b|\bcompose\b.*\bbuild\b|\bpodman\b")
 bi = release.get("build-images") or {}
 bi_steps = bi.get("steps") or []
 need(bool(bi), "release.yml must have the job build-images (it builds the images `images` pushes, in a job without test tooling: security-3-2)")
@@ -573,6 +586,7 @@ need(len(bi_uploads) == 1 and bi_uploads[0].get("id") == "upload" and (bi_upload
 bi_save = [st for st in bi_steps if st.get("id") == "save"]
 need(len(bi_save) == 1 and "docker save" in str(bi_save[0].get("run", "")) and "firewall-id=" in str(bi_save[0].get("run", "")) and "server-id=" in str(bi_save[0].get("run", "")) and "docker image inspect" in str(bi_save[0].get("run", "")) and bi_save[0].get("shell") == "bash", "release.yml job build-images must have one bash step with id save that runs docker save and writes firewall-id= and server-id= (docker image inspect) to $GITHUB_OUTPUT")
 need("docker build" in " ".join(str(st.get("run", "")) for st in bi_steps), "release.yml job build-images must build the images with docker build")
+need(bi_steps == BI_STEPS, "release.yml job build-images must be exactly four steps: the pinned checkout (persist-credentials: false), `Build the two images`, `Save the images and record their ids` (id save, the ids checked as sha256:<64 hex>) and the pinned upload-artifact (id upload), with no other step, action or `if` (security-4-1, security-4-2)")
 for img_job in ("e2e", "images"):
     ij = release.get(img_job) or {}
     ij_needs = ij.get("needs") or []
@@ -593,6 +607,11 @@ for img_job in ("e2e", "images"):
         later = {"e2e": [i for i, st in enumerate(ij_steps) if "run.mjs --suite release" in str(st.get("run", ""))], "images": [i for i, st in enumerate(ij_steps) if "docker push" in str(st.get("run", "")) or "docker tag" in str(st.get("run", ""))]}[img_job]
         need(len(later) == 1 and later[0] > d_ + 2, f"release.yml job {img_job}: the {'release suite run' if img_job == 'e2e' else 'tag and push'} must be one step after the image id check")
     need("docker load" not in " ".join(str(st.get("run", "")) for i, st in enumerate(ij_steps) if st.get("name") != "Load the images"), f"release.yml job {img_job} must load the images only in its `Load the images` step")
+# security-4-1: `images` is exactly guard, download, load, check, push; the push is by the recorded ids. `e2e` changes no image outside `Load the images`.
+img_steps_ = (release.get("images") or {}).get("steps") or []
+need([st.get("name") or str(st.get("uses", "")).split("@")[0] for st in img_steps_] == ["Require the built images artifact id", "actions/download-artifact", "Load the images", "Check the loaded image ids", "Push"], "release.yml job images must be exactly the steps Require the built images artifact id, download-artifact, Load the images, Check the loaded image ids, Push, in that order (security-4-1)")
+need(img_steps_[-1:] == [{"name": "Push", "run": IMG_PUSH, "env": {"GH_TOKEN": "${{ github.token }}", **IMG_CHECK_ENV}}], "release.yml job images: the Push step must tag and push by the recorded ids $FIREWALL_ID and $SERVER_ID (run exactly the reviewed text, env GH_TOKEN and the two ids, no `if`) (security-4-1)")
+need(not any(DOCKER_IMAGE_CHANGE.search(str(st.get("run", ""))) for st in (release.get("e2e") or {}).get("steps") or [] if st.get("name") != "Load the images"), "release.yml job e2e must not load, import, build, tag, pull or commit an image outside its `Load the images` step (security-4-1)")
 e2e_job_ = release.get("e2e") or {}
 e2e_run_ = [st for st in e2e_job_.get("steps") or [] if "run.mjs --suite release" in str(st.get("run", ""))]
 need(len(e2e_run_) == 1 and e2e_run_[0].get("env") == {"E2E_PREBUILT": "1"} and e2e_run_[0].get("run") == "node tests/e2e/harness/run.mjs --suite release", "release.yml job e2e must run the release suite once, with exactly E2E_PREBUILT: \"1\" (the harness builds no image: security-3-2)")

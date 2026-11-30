@@ -313,7 +313,7 @@ write_config() {
 }
 
 install_binary() {
-  [ -x "$BINARY" ] || die "no executable probation binary at '$BINARY' (--binary)"
+  [ -x "$BINARY" ] || die "no executable probation binary at '$BINARY_NAMED' (--binary)"
   mkdir -p "$(at "$BIN_DIR")"
   local dest existed=0; dest="$(at "$BIN_PATH")"
   [ -e "$dest" ] && existed=1
@@ -369,25 +369,25 @@ canon_file() {
 
 verify_binary() {
   local repo="${PROBATION_RELEASE_REPO:-postfix/probation}" release=0 shipped=0
-  if [ -e "$HERE/probation" ] && [ -e "$BINARY" ] && [ "$(canon_file "$BINARY")" = "$(canon_file "$HERE/probation")" ]; then shipped=1; fi
+  if [ -e "$HERE/probation" ] && [ -e "$BINARY_NAMED" ] && [ "$(canon_file "$BINARY_NAMED")" = "$(canon_file "$HERE/probation")" ]; then shipped=1; fi
   # A binary named with --binary is never the release package's binary: the strict release-package rules do not apply to it.
   [ "$shipped" -eq 1 ] && [ -f "$HERE/RELEASE-PACKAGE" ] && release=1
   if [ "$VERIFY" -eq 0 ]; then
-    [ "$shipped" -eq 0 ] || echo "install-service: WARNING: verification of $BINARY is DISABLED (--no-verify): its provenance is not checked" >&2
+    echo "install-service: WARNING: verification of $BINARY_NAMED is DISABLED (--no-verify): its provenance is not checked${SOURCE_DIGEST:+; the pin --source-digest $SOURCE_DIGEST is NOT checked}" >&2
     return 0
   fi
   if [ "$shipped" -eq 0 ] && [ -z "$SOURCE_DIGEST" ]; then
-    say "$BINARY is not the binary shipped beside this script: its provenance is not checked (pin it with --source-digest to verify it)"
+    say "$BINARY_NAMED is not the binary shipped beside this script: its provenance is not checked (pin it with --source-digest to verify it)"
     return 0
   fi
   if [ "$shipped" -eq 1 ] && [ "$release" -eq 0 ]; then
     [ "$DEV_PACKAGE" -eq 1 ] || die "$HERE has no RELEASE-PACKAGE marker, so it is not a release package and its provenance cannot be verified: pass --dev-package to install a build you made yourself anyway (or --binary for an arbitrary binary)"
-    echo "install-service: WARNING: $BINARY comes from a package that is not marked as a release (--dev-package): it is installed without a provenance guarantee" >&2
+    echo "install-service: WARNING: $BINARY_NAMED comes from a package that is not marked as a release (--dev-package): it is installed without a provenance guarantee" >&2
   fi
   if ! command -v gh >/dev/null 2>&1; then
     [ "$release" -eq 0 ] || die "this is a release package and gh is not installed, so its attestation cannot be verified: install gh, or pass --allow-unverified to accept it unchecked"
     [ -z "$SOURCE_DIGEST" ] || die "--source-digest $SOURCE_DIGEST (workflow $SIGNER_WORKFLOW) pins the attestation, and gh is not installed, so the pin cannot be checked; refusing. Install gh, or leave out the pin to install a dev package unverified"
-    say "gh is not installed: the release attestation of $BINARY was NOT verified"
+    say "gh is not installed: the release attestation of $BINARY_NAMED was NOT verified"
   else
     # The release workflow is pinned by certificate identity to a v<semver> tag; any other workflow by --signer-workflow plus the source commit. An explicit --source-digest is passed with either (code-review-3-1).
     local pin_what="workflow $SIGNER_WORKFLOW${SOURCE_DIGEST:+, source $SOURCE_DIGEST}"
@@ -396,8 +396,8 @@ verify_binary() {
       pin=(--cert-identity-regex "$(release_identity_re "$repo")" ${SOURCE_DIGEST:+--source-digest "$SOURCE_DIGEST"}); pin_what="workflow $SIGNER_WORKFLOW, tag v*.*.*${SOURCE_DIGEST:+, source $SOURCE_DIGEST}"
     fi
     gh attestation verify "$BINARY" --repo "$repo" "${pin[@]}" >/dev/null 2>&1 \
-      || die "the attestation of $BINARY does not verify (gh attestation verify, pinned to $repo, $pin_what); refusing. Use --no-verify only for a build you made yourself"
-    say "Verified the attestation of $BINARY ($pin_what)"
+      || die "the attestation of $BINARY_NAMED does not verify (gh attestation verify, pinned to $repo, $pin_what); refusing. Use --no-verify only for a build you made yourself"
+    say "Verified the attestation of $BINARY_NAMED ($pin_what)"
   fi
   RELEASE_PACKAGE="$release" SHIPPED_BINARY="$shipped" verify_cosign
 }
@@ -411,21 +411,21 @@ release_identity_re() {
 # The keyless cosign signature, when cosign is installed and a bundle is beside the binary (or named): a bundle that does not verify
 # refuses the install. No cosign, or no bundle, is said out loud and is not a failure (gh attestation above is the default check).
 verify_cosign() {
-  local bundle="${COSIGN_BUNDLE:-$BINARY.sigstore.json}"
+  local bundle="${COSIGN_BUNDLE:-$BINARY_NAMED.sigstore.json}"
   # The package's own bundle signs the package's binary: it is the fallback only for that binary.
   [ -z "$COSIGN_BUNDLE" ] && [ ! -f "$bundle" ] && [ "${SHIPPED_BINARY:-0}" -eq 1 ] && bundle="$HERE/probation.sigstore.json"
   if ! command -v cosign >/dev/null 2>&1; then
     [ "${RELEASE_PACKAGE:-0}" -eq 0 ] || die "this is a release package and cosign is not installed: install cosign, or pass --allow-unverified"
-    say "cosign is not installed: the cosign signature of $BINARY was NOT verified"; return 0
+    say "cosign is not installed: the cosign signature of $BINARY_NAMED was NOT verified"; return 0
   fi
   if [ ! -f "$bundle" ]; then
     [ "${RELEASE_PACKAGE:-0}" -eq 0 ] || die "this is a release package and its cosign bundle is missing ($bundle): download probation-<version>-<target>.sigstore.json, or pass --allow-unverified"
-    say "no cosign bundle ($bundle): the cosign signature of $BINARY was NOT verified"; return 0
+    say "no cosign bundle ($bundle): the cosign signature of $BINARY_NAMED was NOT verified"; return 0
   fi
   cosign verify-blob --bundle "$bundle" \
     --certificate-identity-regexp "$(release_identity_re "${PROBATION_RELEASE_REPO:-postfix/probation}")" \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com "$BINARY" >/dev/null 2>&1 \
-    || die "the cosign signature of $BINARY does not verify; refusing. Use --no-verify only for a build you made yourself"
+    || die "the cosign signature of $BINARY_NAMED does not verify; refusing. Use --no-verify only for a build you made yourself"
   say "Verified the cosign signature of $BINARY"
 }
 
@@ -506,14 +506,32 @@ validate_as_service() { # validate_as_service BINARY : the configuration, as the
   fi
 }
 
-# A release package carries the binary beside this script; otherwise whatever `probation` the PATH names.
+# A package carries the binary beside this script; a checkout (no binary here, no marker) uses whatever `probation` the PATH names. A
+# package binary that is not executable (an unzip can drop the x bit), or a release package without one, refuses: the PATH binary is never
+# silently installed in its place (security-4-6). --binary "$(command -v probation)" still installs it on purpose.
 default_binary() {
   [ -n "$BINARY" ] && return 0
-  if [ -x "$HERE/probation" ]; then BINARY="$HERE/probation"; else BINARY="$(command -v probation || true)"; fi
+  if [ -x "$HERE/probation" ]; then BINARY="$HERE/probation"
+  elif [ -e "$HERE/probation" ]; then die "$HERE/probation is not executable (an unzip can drop the x bit): chmod +x it, or name a binary with --binary"
+  elif [ -f "$HERE/RELEASE-PACKAGE" ]; then die "$HERE is a release package but holds no probation binary: unpack the whole package, or name a binary with --binary"
+  else BINARY="$(command -v probation || true)"; fi
+}
+
+# security-4-5: the binary is read ONCE, into a copy in a directory only this user can open; gh, cosign, the upgrade's check-config probe and
+# the install all read that copy, so the bytes that are verified are the bytes that are installed. The named path still decides whether it
+# is the shipped binary, which cosign bundle is beside it, and what the messages say.
+stage_binary() {
+  BINARY_NAMED="$BINARY"
+  [ -f "$BINARY" ] && [ -x "$BINARY" ] || return 0 # install_binary and do_upgrade refuse it with their own message
+  STAGE_DIR="$(mktemp -d)" || die "cannot create a private directory for a copy of $BINARY"
+  trap 'rm -rf "$STAGE_DIR"' EXIT
+  cp "$BINARY" "$STAGE_DIR/probation" && chmod 700 "$STAGE_DIR/probation" || die "cannot copy $BINARY to $STAGE_DIR"
+  BINARY="$STAGE_DIR/probation"
 }
 
 do_install() {
   default_binary
+  stage_binary
   verify_binary
   check_home_paths
   if [ -f "$(at "$DEF_FILE")" ]; then
@@ -596,12 +614,13 @@ rollback_upgrade() {
 
 do_upgrade() {
   default_binary
+  stage_binary
   verify_binary
   check_home_paths
   [ -f "$(at "$DEF_FILE")" ] || die "nothing to upgrade: $DEF_FILE does not exist (run 'install')"
   recorded "file:$DEF_FILE" || die "$DEF_FILE was not installed by this script"
   [ -f "$(at "$CONFIG_FILE")" ] || die "$CONFIG_FILE is missing; an upgrade never creates one"
-  [ -x "$BINARY" ] || die "no executable probation binary at '$BINARY' (--binary)"
+  [ -x "$BINARY" ] || die "no executable probation binary at '$BINARY_NAMED' (--binary)"
   # The new binary must accept the existing configuration BEFORE anything is replaced. It is checked from a copy in the bin
   # directory (readable by the service account), not from the package directory, which may be in somebody's private home.
   mkdir -p "$(at "$BIN_DIR")"

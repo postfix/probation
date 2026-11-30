@@ -115,4 +115,5 @@ for call, want, why in (
 ):
     r = helper(f"CLUSTER=c WORK_DIR=\"$STATE.w\"; . '{registry_lib}'; mkdir -p \"$WORK_DIR/registry\"; echo puller:hash > \"$WORK_DIR/registry/htpasswd\"; {call}", docker=gateway_log)
     assert (r.returncode == 0) == want, f"{call} ({why}): rc={r.returncode} {r.stderr!r}"
+assert helper_runs == 29, helper_runs  # pins the helper section: deleting a vector (security-3-7 included) fails run_tests
 print(f"lane_probe.test: {checks} probe runs hold, {helper_runs} helper runs hold")

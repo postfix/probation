@@ -248,7 +248,11 @@ What the installer guarantees:
   repository and `.github/workflows/release.yml`) and the cosign bundle below, and refuse when `gh`, `cosign` or the bundle is
   missing or does not verify, unless `--allow-unverified` / `-NoVerify` is given (a loud warning). A package without the marker is checked
   softly when the tools are there. A binary named with `--binary` is verified only when you pin it with `--source-digest` (`-SourceDigest`);
-  otherwise the installer says that its provenance is not checked. The Windows installer also requires `SHA256SUMS` and checks
+  otherwise the installer says that its provenance is not checked. `--no-verify` (`-NoVerify`) warns for every binary and names a pin it
+  ignores. The binary is copied once into a private temporary directory (`TMPDIR`) and the hashes, `gh`, `cosign`, the upgrade's
+  `check-config` and the install all read that copy, so a file swapped after verification is not what gets installed. A package
+  binary that is not executable, or a release package without one, is refused rather than replaced by a `probation` from the `PATH`
+  (`--binary "$(command -v probation)"` installs that one on purpose). The Windows installer also requires `SHA256SUMS` and checks
   it before copying anything. Every binary also has a keyless cosign signature, the release asset
   `probation-<version>-<target>.sigstore.json`: with `cosign` installed, `install-service.sh` verifies it (save it beside the binary as
   `probation.sigstore.json`, or `--cosign-bundle FILE`) against this repository's release workflow and refuses a bundle that does not

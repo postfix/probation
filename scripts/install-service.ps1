@@ -232,8 +232,17 @@ function Assert-PackageHashes {
   # The release links OpenSSL into probation.exe: it ships NO library. A package that carries one is not this release, and a DLL beside a
   # service executable is a planting vector, so it is refused rather than installed.
   if ($dlls.Count -gt 0) { Die "the package holds a library ($(Split-Path -Leaf $dlls[0])); the release ships none (OpenSSL is linked in): refusing" }
+  # security-4-5: the binary is read ONCE, into a directory only SYSTEM and Administrators can open; the hashes, gh, cosign, the upgrade's
+  # check and the install all read that copy. $Binary still names it in messages and decides $shipped and the bundle.
+  $script:StageDir = Join-Path ([IO.Path]::GetTempPath()) ("probation-stage-" + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $script:StageDir | Out-Null
+  Invoke-Native icacls @($script:StageDir, '/setowner', '*S-1-5-32-544')
+  Invoke-Native icacls @($script:StageDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
+  $script:Staged = Join-Path $script:StageDir (Split-Path -Leaf $Binary)
+  Copy-Item -LiteralPath $Binary -Destination $script:Staged
+  Set-FileOwner $script:Staged
   if ($NoVerify) {
-    Write-Warning "verification of $Binary is DISABLED (-NoVerify): its hashes, attestation and signature are NOT checked"
+    Write-Warning "verification of $Binary is DISABLED (-NoVerify): its hashes, attestation and signature are NOT checked$(if ($SourceDigest) { "; the pin -SourceDigest $SourceDigest is NOT checked" })"
     return
   }
   # Verified BEFORE any file is copied. No SHA256SUMS is itself a refusal: a package that cannot say what it holds is not verified.
@@ -244,7 +253,8 @@ function Assert-PackageHashes {
   foreach ($file in Get-PackageFiles) {
     $leaf = Split-Path -Leaf $file
     if (-not $want.ContainsKey($leaf)) { Die "$leaf is not listed in SHA256SUMS" }
-    if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLower() -ne $want[$leaf]) { Die "$leaf does not match SHA256SUMS" }
+    $read = if ($file -eq $Binary) { $script:Staged } else { $file }
+    if ((Get-FileHash -LiteralPath $read -Algorithm SHA256).Hash.ToLower() -ne $want[$leaf]) { Die "$leaf does not match SHA256SUMS" }
   }
   if (-not $shipped -and -not $SourceDigest) { Say "$Binary is not the binary shipped beside this script: its provenance is not checked (pin it with -SourceDigest to verify it)"; return }
   if ($shipped -and -not $release) {
@@ -270,9 +280,9 @@ function Assert-PackageHashes {
       $pinned = "workflow $SignerWorkflow, source $SourceDigest"
       $pinArgs = @('--signer-workflow', "$repo/$SignerWorkflow", '--source-digest', $SourceDigest)
     }
-    & gh attestation verify $Binary --repo $repo @pinArgs 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) { Die "the attestation of probation.exe does not verify (gh attestation verify, pinned to $repo, $pinned); use -NoVerify only for a build you made yourself" }
-    Say "Verified the attestation of probation.exe ($pinned)"
+    & gh attestation verify $script:Staged --repo $repo @pinArgs 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) { Die "the attestation of $Binary does not verify (gh attestation verify, pinned to $repo, $pinned); use -NoVerify only for a build you made yourself" }
+    Say "Verified the attestation of $Binary ($pinned)"
   }
   $bundle = if ($CosignBundle) { $CosignBundle } elseif (Test-Path -LiteralPath "$Binary.sigstore.json") { "$Binary.sigstore.json" } elseif ($shipped) { Join-Path $Here 'probation.sigstore.json' } else { "$Binary.sigstore.json" }
   if (-not (Get-Command cosign -ErrorAction SilentlyContinue)) {
@@ -282,9 +292,9 @@ function Assert-PackageHashes {
     if ($release) { Die "this is a release package and its cosign bundle is missing ($bundle): download probation-<version>-<target>.sigstore.json, or pass -NoVerify" }
     Say "no cosign bundle ($bundle): the cosign signature of $Binary was NOT verified"
   } else {
-    & cosign verify-blob --bundle $bundle --certificate-identity-regexp $releaseIdentity --certificate-oidc-issuer https://token.actions.githubusercontent.com $Binary 2>$null | Out-Null
+    & cosign verify-blob --bundle $bundle --certificate-identity-regexp $releaseIdentity --certificate-oidc-issuer https://token.actions.githubusercontent.com $script:Staged 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0) { Die "the cosign signature of $Binary does not verify; use -NoVerify only for a build you made yourself" }
-    Say 'Verified the cosign signature of probation.exe'
+    Say "Verified the cosign signature of $Binary"
   }
 }
 
@@ -299,8 +309,9 @@ function Install-BinaryFiles {
       Die "$target exists and was not installed by this script; use 'upgrade', or -BinDir/-Name for a second install"
     }
     $existed = Test-Path -LiteralPath $target
+    $source = if ($file -eq $Binary) { $script:Staged } else { $file }
     # Beside the target, then renamed over it: a crash leaves one whole file.
-    Copy-Item -LiteralPath $file -Destination "$target.new" -Force
+    Copy-Item -LiteralPath $source -Destination "$target.new" -Force
     Move-Item -LiteralPath "$target.new" -Destination $target -Force
     # The renamed copy is owned by the elevated user, replaced target or not.
     Set-FileOwner $target
@@ -444,6 +455,7 @@ function Invoke-InstallRollback {
   }
 }
 
+try {
 switch ($Action) {
   'install' {
     if (Get-ServiceOrNull) {
@@ -482,7 +494,7 @@ switch ($Action) {
     if (-not $Binary -or -not (Test-Path -LiteralPath $Binary)) { Die "no probation binary at '$Binary' (-Binary)" }
     Assert-PackageHashes   # verified before anything is touched
     $script:Verified = $true
-    Test-Config $Binary   # the new binary must accept the existing configuration before anything is replaced
+    Test-Config $script:Staged   # the new binary must accept the existing configuration before anything is replaced
     Stop-AndWait
     $files = @(Get-ChildItem -LiteralPath $BinDir -File | Where-Object { $_.Name -eq 'probation.exe' -or $_.Extension -eq '.dll' } | ForEach-Object { $_.FullName })
     foreach ($f in $files) { Copy-Item -LiteralPath $f -Destination "$f.prev" -Force; Set-FileOwner "$f.prev" }
@@ -524,4 +536,7 @@ switch ($Action) {
     Say "Left in place: $ConfigDir, $DataDir and $LogDir. Delete them yourself if you mean to."
     if ($refused) { Die 'the install record named paths that were refused' }
   }
+}
+} finally {
+  if ($script:StageDir) { Remove-Item -LiteralPath $script:StageDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
