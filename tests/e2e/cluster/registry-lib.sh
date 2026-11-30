@@ -113,6 +113,7 @@ registry_saw_only_user() { registry_users_are "$1" && ! service_credential_refus
 htpasswd_users_are() { [ "$(cut -d: -f1 "$WORK_DIR/registry/htpasswd")" = "$1" ]; }
 registry_authorized_user_from() { # registry_authorized_user_from USER ADDRESS
   local log
+  [ -n "$2" ] || return 1  # an empty address would match every remoteaddr (security-3-7)
   htpasswd_users_are "$1" || return 1
   log=$(registry_log | grep -F 'msg="authorized request"' | grep -E "$(remoteaddr_of "$2")" || true)  # captured: `| grep -q` under pipefail can fail on SIGPIPE
   grep -qF 'useragent="probation/' <<<"$log"
@@ -121,6 +122,7 @@ registry_authorized_user_from() { # registry_authorized_user_from USER ADDRESS
 # (the lane's skopeo fill comes from the runner through 127.0.0.1:5000, so it is never from the node). Captured: no SIGPIPE under pipefail.
 registry_authorized_from_node() { # registry_authorized_from_node USER NODE_ADDRESS
   local log
+  [ -n "$2" ] || return 1  # an empty address would match every remoteaddr (security-3-7)
   htpasswd_users_are "$1" || return 1
   log=$(registry_log | grep -F 'msg="authorized request"' | grep -E "$(remoteaddr_of "$2")" || true)
   [ -n "$log" ]

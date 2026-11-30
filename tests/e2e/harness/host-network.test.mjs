@@ -47,12 +47,17 @@ test("the summary line reports host-network settles", () => {
 });
 
 test("an ERR_NETWORK_CHANGED failure dumps ip addresses next to the logs; other failures do not", async () => {
-  const { mkdtempSync, existsSync, readFileSync } = await import("node:fs");
+  const { mkdtempSync, existsSync, readFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const { dumpAddrOnNetworkChanged } = await import("./stack.mjs");
-  const base = mkdtempSync(join(process.env.TMPDIR ?? ".", "ipdump-"));
-  dumpAddrOnNetworkChanged(new Error("page.goto: net::ERR_TIMED_OUT"), join(base, "a"), () => ({ stdout: "x" }));
-  assert.ok(!existsSync(join(base, "a")));
-  dumpAddrOnNetworkChanged(new Error("page.goto: net::ERR_NETWORK_CHANGED at /signup"), join(base, "b"), () => ({ stdout: "2: eth0 inet 10.0.0.1/24\n" }));
-  assert.match(readFileSync(join(base, "b", "ip-addr.txt"), "utf8"), /eth0/);
+  const base = mkdtempSync(join(tmpdir(), "ipdump-"));
+  try {
+    dumpAddrOnNetworkChanged(new Error("page.goto: net::ERR_TIMED_OUT"), join(base, "a"), () => ({ stdout: "x" }));
+    assert.ok(!existsSync(join(base, "a")));
+    dumpAddrOnNetworkChanged(new Error("page.goto: net::ERR_NETWORK_CHANGED at /signup"), join(base, "b"), () => ({ stdout: "2: eth0 inet 10.0.0.1/24\n" }));
+    assert.match(readFileSync(join(base, "b", "ip-addr.txt"), "utf8"), /eth0/);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
 });

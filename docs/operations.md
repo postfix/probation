@@ -246,8 +246,9 @@ What the installer guarantees:
 - **Release provenance.** Each release has a GitHub build-provenance attestation for the archives and the binaries (beside the
   same-origin `.sha256` files). A release package carries a `RELEASE-PACKAGE` marker; for it the installers REQUIRE `gh attestation verify` (pinned to this
   repository and `.github/workflows/release.yml`) and the cosign bundle below, and refuse when `gh`, `cosign` or the bundle is
-  missing or does not verify, unless `--allow-unverified` / `-NoVerify` is given (a loud warning). A binary named with `--binary`, or a
-  package without the marker, is checked softly when the tools are there. The Windows installer also requires `SHA256SUMS` and checks
+  missing or does not verify, unless `--allow-unverified` / `-NoVerify` is given (a loud warning). A package without the marker is checked
+  softly when the tools are there. A binary named with `--binary` is verified only when you pin it with `--source-digest` (`-SourceDigest`);
+  otherwise the installer says that its provenance is not checked. The Windows installer also requires `SHA256SUMS` and checks
   it before copying anything. Every binary also has a keyless cosign signature, the release asset
   `probation-<version>-<target>.sigstore.json`: with `cosign` installed, `install-service.sh` verifies it (save it beside the binary as
   `probation.sigstore.json`, or `--cosign-bundle FILE`) against this repository's release workflow and refuses a bundle that does not
@@ -257,7 +258,7 @@ What the installer guarantees:
   directory, `..`, a URL or another repository is refused before anything runs, and the `--repo` pin stays. It is for a package that a
   workflow other than the release attests (the hosted service lanes attest their CI package from `native-service.yml`). A workflow
   other than the release one also needs `--source-digest SHA` (`-SourceDigest`), the 40-character commit the attestation was built
-  from: without it the install refuses: a writer can run such a workflow on any branch, and only the commit tells the runs apart. The release workflow is pinned instead to a `v*.*.*` tag (gh's certificate identity and the cosign identity both require `release.yml@refs/tags/v<major>.<minor>.<patch>`), so the guarantee is only as strong as the rule on who may create such tags (repository rulesets). A `--source-digest` pin that cannot be checked because `gh` is missing refuses the install. The option changes which attestation
+  from: without it the install refuses: a writer can run such a workflow on any branch, and only the commit tells the runs apart. The release workflow is pinned instead to a `v*.*.*` tag (gh's certificate identity and the cosign identity both require `release.yml@refs/tags/v<major>.<minor>.<patch>`, optionally followed by `-<pre-release>` and `+<build>`), so the guarantee is only as strong as the rule on who may create such tags (repository rulesets). An explicit `--source-digest` (`-SourceDigest`) is checked with the release workflow as well. A `--source-digest` pin that cannot be checked because `gh` is missing refuses the install. The option changes which attestation
   is accepted; it does not turn the check off as `--no-verify` does, and the cosign check stays pinned to the release workflow.
 - **The listener stays on loopback.** Reaching it from another machine needs the deliberate TLS plus `allowed_peer_cidrs`
   setup of the shared service (section 6); the installer does not open it.
@@ -1631,7 +1632,9 @@ Changing the retention is written to the audit log.
 The release workflow (`.github/workflows/release.yml`) runs on a pushed `v*.*.*`
 tag. Nothing is released unless the tests, the e2e release suite
 (`tests/e2e/README.md`) and CodeQL pass. It then builds the firewall archives,
-creates the GitHub release, publishes the two images the e2e suite tested to
+creates the GitHub release, publishes the two images the e2e suite tested (built
+in a job that runs no test tooling, handed to the e2e suite and to the publish job
+by artifact id, and checked against their recorded image ids before the push) to
 `ghcr.io/postfix/probation` and `ghcr.io/postfix/probation-server` (tagged with the
 version and the commit), and publishes to crates.io from the `crates-io`
 environment, which should have required reviewers. `probation-server` is never published to crates.io.

@@ -44,10 +44,20 @@ if (!process.env.NATIVE_CLIENTS_DIR) {
       if (stage) stages.add(stage);
     }
   }
-  // maven.Dockerfile checks its plugin seed against a committed manifest in the same RUN that fetches it.
+  // maven.Dockerfile checks its plugin seed in a final stage that takes only /opt/seed-m2 from the fetch stage.
   const maven = load("maven.Dockerfile");
   assert.match(maven, /^COPY maven-image-seed\.sha256 \/opt\/seed\/maven-image-seed\.sha256$/m, "maven.Dockerfile copies the seed manifest");
   assert.match(maven, /\| diff - \/opt\/seed\/maven-image-seed\.sha256/, "maven.Dockerfile compares the fetched seed with the manifest");
+  const mavenFroms = [...maven.matchAll(/^FROM\s/gm)].length;
+  assert.equal(mavenFroms, 2, "maven.Dockerfile has a fetch stage and a final stage");
+  assert.match(maven, /^FROM \$\{MAVEN_IMAGE\} AS fetch$/m, "maven.Dockerfile runs mvn in a stage named fetch");
+  const mavenFinal = maven.slice(maven.lastIndexOf("\nFROM ") + 1);
+  assert.match(mavenFinal, /^FROM \$\{MAVEN_IMAGE\}$/m, "the final stage starts from the pinned base");
+  assert.ok(mavenFinal.includes("COPY --from=fetch /opt/seed-m2 /opt/seed-m2"), "the final stage copies only /opt/seed-m2 from fetch");
+  assert.equal([...mavenFinal.matchAll(/--from=/g)].length, 1, "the final stage copies from one place only");
+  assert.match(mavenFinal, /^COPY maven-image-seed\.sha256 \/opt\/seed\/maven-image-seed\.sha256$/m, "the final stage copies the manifest from the build context");
+  assert.match(mavenFinal, /\| diff - \/opt\/seed\/maven-image-seed\.sha256/, "the final stage checks the seed with the base image's tools");
+  assert.ok(!/\bmvn\b/.test(mavenFinal), "the final stage runs no mvn");
   const manifest = load("maven-image-seed.sha256").trim().split("\n");
   assert.ok(manifest.length >= 100 && manifest.every((l) => /^[0-9a-f]{64}  \.\/\S+\.(jar|pom)$/.test(l)), `the seed manifest lists hashed jars and poms: ${manifest.length}`);
   for (const wanted of ["maven-dependency-plugin/3.8.1/maven-dependency-plugin-3.8.1.jar", "maven-deploy-plugin/3.1.4/maven-deploy-plugin-3.1.4.jar"])

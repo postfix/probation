@@ -40,7 +40,8 @@ Usage: install-service.sh {install|upgrade|uninstall} [options]
                         (default .github/workflows/release.yml). Anything else (another path, `..`, a URL, another repository) is refused.
                         For CI-built packages that a workflow other than the release attests; any other workflow also needs --source-digest.
   --source-digest SHA   the 40-character commit the attestation was built from (`gh attestation verify --source-digest`). Required with a
-                        --signer-workflow other than release.yml: any writer can run such a workflow on any branch, and this pins the commit
+                        --signer-workflow other than release.yml: any writer can run such a workflow on any branch, and this pins the commit;
+                        with release.yml it is checked as well when given. It also makes gh verify a --binary outside the package.
   --cosign-bundle FILE  the Sigstore bundle of the binary (default: probation.sigstore.json beside it); verified with `cosign` when
                         cosign is installed, keyless, against this project's release workflow identity
   --dev-package         install the binary shipped beside this script although the directory carries no RELEASE-PACKAGE marker
@@ -354,8 +355,9 @@ check_home_paths() {
 
 # A RELEASE package (it carries the RELEASE-PACKAGE marker and the binary beside this script is the one installed) must verify: `gh
 # attestation verify` pinned to this repository and its release workflow, then the keyless cosign bundle. A missing gh, cosign or bundle
-# REFUSES, unless --no-verify / --allow-unverified is passed, which is said loudly. A binary named with --binary, or a package without
-# the marker (a checkout), is not a release artifact: it is checked softly when the tools happen to be there.
+# REFUSES, unless --no-verify / --allow-unverified is passed, which is said loudly. A package without the marker (a checkout) is checked
+# softly when the tools are there. A binary named with --binary is verified only when it is pinned (--source-digest): then gh must verify
+# it. Otherwise the installer says that it is not checked.
 # The directory of a file, canonical, joined to its name: `./probation`, `../pkg/probation` and a symlink to it are all the same file.
 canon_file() {
   local f="$1" t n=0
@@ -368,13 +370,17 @@ canon_file() {
 verify_binary() {
   local repo="${PROBATION_RELEASE_REPO:-postfix/probation}" release=0 shipped=0
   if [ -e "$HERE/probation" ] && [ -e "$BINARY" ] && [ "$(canon_file "$BINARY")" = "$(canon_file "$HERE/probation")" ]; then shipped=1; fi
-  [ -f "$HERE/RELEASE-PACKAGE" ] && release=1
+  # A binary named with --binary is never the release package's binary: the strict release-package rules do not apply to it.
+  [ "$shipped" -eq 1 ] && [ -f "$HERE/RELEASE-PACKAGE" ] && release=1
   if [ "$VERIFY" -eq 0 ]; then
     [ "$shipped" -eq 0 ] || echo "install-service: WARNING: verification of $BINARY is DISABLED (--no-verify): its provenance is not checked" >&2
     return 0
   fi
-  [ "$shipped" -eq 1 ] || return 0
-  if [ "$release" -eq 0 ]; then
+  if [ "$shipped" -eq 0 ] && [ -z "$SOURCE_DIGEST" ]; then
+    say "$BINARY is not the binary shipped beside this script: its provenance is not checked (pin it with --source-digest to verify it)"
+    return 0
+  fi
+  if [ "$shipped" -eq 1 ] && [ "$release" -eq 0 ]; then
     [ "$DEV_PACKAGE" -eq 1 ] || die "$HERE has no RELEASE-PACKAGE marker, so it is not a release package and its provenance cannot be verified: pass --dev-package to install a build you made yourself anyway (or --binary for an arbitrary binary)"
     echo "install-service: WARNING: $BINARY comes from a package that is not marked as a release (--dev-package): it is installed without a provenance guarantee" >&2
   fi
@@ -383,30 +389,31 @@ verify_binary() {
     [ -z "$SOURCE_DIGEST" ] || die "--source-digest $SOURCE_DIGEST (workflow $SIGNER_WORKFLOW) pins the attestation, and gh is not installed, so the pin cannot be checked; refusing. Install gh, or leave out the pin to install a dev package unverified"
     say "gh is not installed: the release attestation of $BINARY was NOT verified"
   else
-    # The release workflow is pinned by certificate identity to a v<semver> tag; any other workflow by --signer-workflow plus the source commit.
+    # The release workflow is pinned by certificate identity to a v<semver> tag; any other workflow by --signer-workflow plus the source commit. An explicit --source-digest is passed with either (code-review-3-1).
     local pin_what="workflow $SIGNER_WORKFLOW${SOURCE_DIGEST:+, source $SOURCE_DIGEST}"
     local -a pin=(--signer-workflow "$repo/$SIGNER_WORKFLOW" ${SOURCE_DIGEST:+--source-digest "$SOURCE_DIGEST"})
     if [ "$SIGNER_WORKFLOW" = ".github/workflows/release.yml" ]; then
-      pin=(--cert-identity-regex "$(release_identity_re "$repo")"); pin_what="workflow $SIGNER_WORKFLOW, tag v*.*.*"
+      pin=(--cert-identity-regex "$(release_identity_re "$repo")" ${SOURCE_DIGEST:+--source-digest "$SOURCE_DIGEST"}); pin_what="workflow $SIGNER_WORKFLOW, tag v*.*.*${SOURCE_DIGEST:+, source $SOURCE_DIGEST}"
     fi
     gh attestation verify "$BINARY" --repo "$repo" "${pin[@]}" >/dev/null 2>&1 \
       || die "the attestation of $BINARY does not verify (gh attestation verify, pinned to $repo, $pin_what); refusing. Use --no-verify only for a build you made yourself"
     say "Verified the attestation of $BINARY ($pin_what)"
   fi
-  RELEASE_PACKAGE="$release" verify_cosign
+  RELEASE_PACKAGE="$release" SHIPPED_BINARY="$shipped" verify_cosign
 }
 
-# The certificate identity of release.yml run for a release tag (v<major>.<minor>.<patch> with an optional pre-release or build part) of repo $1.
+# The certificate identity of release.yml run for a release tag (v<major>.<minor>.<patch>, optionally -<pre-release> and +<build>) of repo $1.
 release_identity_re() {
   local repo_re; repo_re="$(printf '%s' "$1" | sed -e 's/[.[\*^$()+?{|]/\\&/g')"
-  printf '%s' "^https://github\.com/${repo_re}/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?\$"
+  printf '%s' "^https://github\.com/${repo_re}/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?\$"
 }
 
 # The keyless cosign signature, when cosign is installed and a bundle is beside the binary (or named): a bundle that does not verify
 # refuses the install. No cosign, or no bundle, is said out loud and is not a failure (gh attestation above is the default check).
 verify_cosign() {
   local bundle="${COSIGN_BUNDLE:-$BINARY.sigstore.json}"
-  [ -z "$COSIGN_BUNDLE" ] && [ ! -f "$bundle" ] && bundle="$HERE/probation.sigstore.json"
+  # The package's own bundle signs the package's binary: it is the fallback only for that binary.
+  [ -z "$COSIGN_BUNDLE" ] && [ ! -f "$bundle" ] && [ "${SHIPPED_BINARY:-0}" -eq 1 ] && bundle="$HERE/probation.sigstore.json"
   if ! command -v cosign >/dev/null 2>&1; then
     [ "${RELEASE_PACKAGE:-0}" -eq 0 ] || die "this is a release package and cosign is not installed: install cosign, or pass --allow-unverified"
     say "cosign is not installed: the cosign signature of $BINARY was NOT verified"; return 0

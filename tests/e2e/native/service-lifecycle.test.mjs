@@ -112,6 +112,22 @@ assert.ok(ps1.includes('"^https://github\\.com/"') && ps1.includes("@refs/tags/v
 assert.ok(ps1.includes("$SignerWorkflow -cne '.github/workflows/release.yml'") && !ps1.includes("$SignerWorkflow -ne") && ps1.includes("(?-i:\\.github/workflows/"), "the release-workflow comparison and the workflow pattern are case-sensitive (security-2-3)");
 assert.ok(ps1.includes("--cert-identity-regex") && ps1.includes("refs/tags/v[0-9]+") && !ps1.includes("refs/tags/.+"), "the release identity is bound to a v<semver> tag in gh and cosign (security-2-3)");
 assert.ok(verify.includes("if ($SourceDigest) { Die"), "a pinned -SourceDigest is refused when gh is missing (security-2-4)");
+assert.ok(verify.includes("if ($SourceDigest) { $pinArgs += @('--source-digest', $SourceDigest)"), "an explicit -SourceDigest is passed with the release workflow too (code-review-3-1)");
+// security-3-3: the full release identity of the ps1, anchored at the end.
+const PS1_IDENTITY_TAIL = '"/\\.github/workflows/release\\.yml@refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$"';
+assert.ok(ps1.includes(PS1_IDENTITY_TAIL), "the ps1 release identity is the full v<semver> literal, anchored at the end (security-3-3)");
+// security-3-5: a -Binary outside the package is verified when pinned and said to be unchecked when not.
+assert.ok(verify.includes("if (-not $shipped -and -not $SourceDigest)") && !verify.includes("if (-not $shipped) { return }"), "a pinned -Binary outside the package is verified, an unpinned one is said unchecked (security-3-5)");
+assert.ok(verify.includes("elseif ($shipped) { Join-Path $Here 'probation.sigstore.json' }"), "the package's cosign bundle is the fallback only for the shipped binary (security-3-5)");
+// security-3-4: the pattern accepts every SemVer 2.0 tag form of release.yml and nothing else (JavaScript, .NET and RE2 agree on these constructs).
+{
+  const id = new RegExp("^https://github\\.com/postfix/probation" + PS1_IDENTITY_TAIL.slice(1, -1));
+  const base = "https://github.com/postfix/probation/.github/workflows/release.yml@refs/tags/";
+  for (const tag of ["v1.2.3", "v1.2.3-rc.1", "v1.2.3+build.5", "v1.2.3-rc.1+build.5", "v10.20.30"]) assert.ok(id.test(base + tag), `${tag} must match`);
+  for (const bad of [base + "1.2.3", base + "v1.2", base.replace("tags/", "heads/") + "main", base + "v1.2.3/extra", base + "v1.2.3+", base.replace("release.yml", "evil.yml") + "v1.2.3"]) assert.ok(!id.test(bad), `${bad} must not match`);
+  const dotted = new RegExp("^https://github\\.com/a\\.b/c" + PS1_IDENTITY_TAIL.slice(1, -1));
+  assert.ok(dotted.test("https://github.com/a.b/c/.github/workflows/release.yml@refs/tags/v1.2.3") && !dotted.test("https://github.com/aXb/c/.github/workflows/release.yml@refs/tags/v1.2.3"), "the repository dot is escaped");
+}
 assert.ok(ps1.includes("PROBATION_SERVICE_NAME"), "the key-file check is told the service name");
 assert.ok(ps1.includes("is, or sits behind, a link"), "package-manager files behind a link are refused");
 assert.ok(ps1.includes("ReparsePoint") && ps1.includes("is a junction or other reparse point: refusing"), "reparse points are refused");

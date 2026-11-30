@@ -294,7 +294,7 @@ for gated in ("release", "publish", "images"):
 # v*.*.* tag and on a workflow_dispatch of any ref, a tag included (its script is run below with a branch and a tag), and every job that writes outside the run, holds id-token or attestations, uses an
 # environment or a secret, or calls the attesting native-service workflow needs it directly. The jobs that publish nothing must not need it.
 need(set(release_wf.get(True) or {}) == {"push", "workflow_dispatch"} and (release_wf.get(True) or {}).get("push") == {"tags": ["v*.*.*"]}, f"release.yml triggers must be exactly a v*.*.* tag push and workflow_dispatch (D30), found {release_wf.get(True)!r}")
-TAG_GUARD_FREE = ("test", "e2e", "native", "codeql", "build", "build-windows")
+TAG_GUARD_FREE = ("test", "build-images", "e2e", "native", "codeql", "build", "build-windows")
 guard = release.get("tag-guard") or {}
 guard_steps = guard.get("steps") or []
 need(bool(guard) and set(guard) == {"runs-on", "steps"} and len(guard_steps) == 1 and "run" in guard_steps[0] and guard_steps[0].get("shell") == "bash", "release.yml must have a job tag-guard of one bash run step (no needs, if or permissions) (D30)")
@@ -551,6 +551,52 @@ for dl_job in ("release", "attest"):
         need(guard_.get("name") == "Require the five build artifact ids" and guard_.get("shell") == "bash" and guard_.get("env") == {"IDS": BUILD_IDS} and guard_.get("run") == ID_GUARD and "if" not in guard_, f"release.yml job {dl_job}: the step directly before the download must be `Require the five build artifact ids` (IDS env = the five ids, run `{ID_GUARD}`, no `if`)")
     else:
         need(False, f"release.yml job {dl_job}: the download must be directly preceded by the `Require the five build artifact ids` step")
+# security-3-1 and security-3-2: the images `images` pushes are built in `build-images`, a job with no test tooling (no node, npm, npx or Playwright,
+# no Actions cache, no persisted credentials), which records their ids and uploads the saved archive. `e2e` and `images` download that one
+# artifact by id (immutable) behind a numeric guard, load it, and check the loaded image ids against the recorded ones before running the suite
+# or tagging; so the pushed bytes are the tested bytes, and neither the e2e tooling nor another job of the run can replace them.
+IMG_ID = "${{ needs.build-images.outputs.images }}"
+IMG_GUARD = '[[ "$IDS" =~ ^[0-9]+$ ]]'
+IMG_LOAD = "gunzip -c images.tar.gz | docker load"
+IMG_CHECK_ENV = {"FIREWALL_ID": "${{ needs.build-images.outputs.firewall-id }}", "SERVER_ID": "${{ needs.build-images.outputs.server-id }}"}
+IMG_CHECK = "set -euo pipefail\n[ \"$(docker image inspect -f '{{.Id}}' localhost/probation:e2e)\" = \"$FIREWALL_ID\" ]\n[ \"$(docker image inspect -f '{{.Id}}' localhost/probation-server:e2e)\" = \"$SERVER_ID\" ]\n"
+bi = release.get("build-images") or {}
+bi_steps = bi.get("steps") or []
+need(bool(bi), "release.yml must have the job build-images (it builds the images `images` pushes, in a job without test tooling: security-3-2)")
+need(bi.get("needs") in ("test", ["test"]) and bi.get("permissions") == {"contents": "read"}, "release.yml job build-images must need test and have permissions exactly contents: read (security-3-2)")
+need(bi.get("outputs") == {"images": "${{ steps.upload.outputs.artifact-id }}", "firewall-id": "${{ steps.save.outputs.firewall-id }}", "server-id": "${{ steps.save.outputs.server-id }}"}, "release.yml job build-images: outputs must be exactly images (the upload's artifact-id), firewall-id and server-id (the save step's image ids)")
+bi_checkouts = [st for st in bi_steps if str(st.get("uses", "")).startswith("actions/checkout@")]
+need(len(bi_checkouts) == 1 and (bi_checkouts[0].get("with") or {}).get("persist-credentials") is False, "release.yml job build-images must have one checkout with persist-credentials: false")
+need(not re.search(r"(?<![\w.-])(npm|npx|node|playwright|pnpm|yarn)(?![\w-])|setup-node|actions/cache|cache-from|cache-to|type=gha|build-push-action|setup-buildx", json.dumps(bi), re.I), "release.yml job build-images must run no node, npm, npx or Playwright and use no Actions cache or build action (security-3-2): the published images are built without test tooling or branch-written cache")
+bi_uploads = [st for st in bi_steps if str(st.get("uses", "")).startswith("actions/upload-artifact@")]
+need(len(bi_uploads) == 1 and bi_uploads[0].get("id") == "upload" and (bi_uploads[0].get("with") or {}).get("name") == "images" and "if" not in bi_uploads[0], "release.yml job build-images must have one upload-artifact step with id upload and name images, with no `if`")
+bi_save = [st for st in bi_steps if st.get("id") == "save"]
+need(len(bi_save) == 1 and "docker save" in str(bi_save[0].get("run", "")) and "firewall-id=" in str(bi_save[0].get("run", "")) and "server-id=" in str(bi_save[0].get("run", "")) and "docker image inspect" in str(bi_save[0].get("run", "")) and bi_save[0].get("shell") == "bash", "release.yml job build-images must have one bash step with id save that runs docker save and writes firewall-id= and server-id= (docker image inspect) to $GITHUB_OUTPUT")
+need("docker build" in " ".join(str(st.get("run", "")) for st in bi_steps), "release.yml job build-images must build the images with docker build")
+for img_job in ("e2e", "images"):
+    ij = release.get(img_job) or {}
+    ij_needs = ij.get("needs") or []
+    need("build-images" in ([ij_needs] if isinstance(ij_needs, str) else ij_needs), f"release.yml job {img_job} must need build-images (a job sees only the outputs of its direct needs)")
+    ij_steps = ij.get("steps") or []
+    dls = [i for i, st in enumerate(ij_steps) if str(st.get("uses", "")).startswith("actions/download-artifact@")]
+    need(len(dls) == 1 and set(ij_steps[dls[0]]) == {"uses", "with"} and ij_steps[dls[0]]["with"] == {"artifact-ids": IMG_ID, "merge-multiple": True}, f"release.yml job {img_job} must download the images by artifact-ids {IMG_ID} with merge-multiple only (no name, no pattern) (security-3-1)")
+    if len(dls) == 1 and dls[0] > 0:
+        g_ = ij_steps[dls[0] - 1]
+        need(g_.get("name") == "Require the built images artifact id" and g_.get("shell") == "bash" and g_.get("env") == {"IDS": IMG_ID} and g_.get("run") == IMG_GUARD and "if" not in g_, f"release.yml job {img_job}: the step directly before the download must be `Require the built images artifact id` (IDS env = {IMG_ID}, run `{IMG_GUARD}`, no `if`)")
+    else:
+        need(False, f"release.yml job {img_job}: the download must be directly preceded by the `Require the built images artifact id` step")
+    if len(dls) == 1:
+        d_ = dls[0]
+        after = ij_steps[d_ + 1:d_ + 3]
+        need(len(after) == 2 and after[0].get("name") == "Load the images" and after[0].get("shell") == "bash" and after[0].get("run") == IMG_LOAD and "if" not in after[0], f"release.yml job {img_job}: the step after the download must be `Load the images` (shell bash, run `{IMG_LOAD}`, no `if`)")
+        need(len(after) == 2 and after[1].get("name") == "Check the loaded image ids" and after[1].get("shell") == "bash" and after[1].get("env") == IMG_CHECK_ENV and after[1].get("run") == IMG_CHECK and "if" not in after[1], f"release.yml job {img_job}: the second step after the download must be `Check the loaded image ids` (the loaded images' ids equal build-images' firewall-id and server-id, no `if`)")
+        later = {"e2e": [i for i, st in enumerate(ij_steps) if "run.mjs --suite release" in str(st.get("run", ""))], "images": [i for i, st in enumerate(ij_steps) if "docker push" in str(st.get("run", "")) or "docker tag" in str(st.get("run", ""))]}[img_job]
+        need(len(later) == 1 and later[0] > d_ + 2, f"release.yml job {img_job}: the {'release suite run' if img_job == 'e2e' else 'tag and push'} must be one step after the image id check")
+    need("docker load" not in " ".join(str(st.get("run", "")) for i, st in enumerate(ij_steps) if st.get("name") != "Load the images"), f"release.yml job {img_job} must load the images only in its `Load the images` step")
+e2e_job_ = release.get("e2e") or {}
+e2e_run_ = [st for st in e2e_job_.get("steps") or [] if "run.mjs --suite release" in str(st.get("run", ""))]
+need(len(e2e_run_) == 1 and e2e_run_[0].get("env") == {"E2E_PREBUILT": "1"} and e2e_run_[0].get("run") == "node tests/e2e/harness/run.mjs --suite release", "release.yml job e2e must run the release suite once, with exactly E2E_PREBUILT: \"1\" (the harness builds no image: security-3-2)")
+need("docker save" not in json.dumps(e2e_job_) and not any((st.get("with") or {}).get("name") == "images" for st in e2e_job_.get("steps") or []), "release.yml job e2e must not save or upload the images: build-images does (security-3-2)")
 # id-token: write exists only on the jobs that sign or attest (RC1-5).
 for job_name, job in release.items():
     perms = job.get("permissions") or {}

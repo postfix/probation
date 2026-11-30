@@ -105,4 +105,14 @@ r = helper(f"CLUSTER=c; . '{registry_lib}'; registry_never_saw KEY", docker="pri
 assert r.returncode != 0, f"registry_never_saw: a key followed by 2 MB of log is seen: rc={r.returncode} {r.stderr!r}"
 r = helper(f"CLUSTER=c; . '{registry_lib}'; registry_never_saw KEY", docker="yes line | head -c 2000000")
 assert r.returncode == 0, f"registry_never_saw: a log without the key is clean: rc={r.returncode} {r.stderr!r}"
+# An empty address would make remoteaddr_of match every remoteaddr, so both positive helpers refuse it (security-3-7); a set address filters.
+gateway_log = "printf '%s\\n' 'level=info msg=\"authorized request\" remoteaddr=\"172.18.0.1:41234\" useragent=\"probation/0.3.0\"'"
+for call, want, why in (
+    ("registry_authorized_from_node puller ''", False, "an empty node address"),
+    ("registry_authorized_user_from puller ''", False, "an empty service address"),
+    ("registry_authorized_from_node puller 172.18.0.1", True, "the address of the authorized request"),
+    ("registry_authorized_from_node puller 172.18.0.5", False, "another address than the authorized request's"),
+):
+    r = helper(f"CLUSTER=c WORK_DIR=\"$STATE.w\"; . '{registry_lib}'; mkdir -p \"$WORK_DIR/registry\"; echo puller:hash > \"$WORK_DIR/registry/htpasswd\"; {call}", docker=gateway_log)
+    assert (r.returncode == 0) == want, f"{call} ({why}): rc={r.returncode} {r.stderr!r}"
 print(f"lane_probe.test: {checks} probe runs hold, {helper_runs} helper runs hold")

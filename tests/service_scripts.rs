@@ -1175,7 +1175,7 @@ fn the_pins_given_to_gh_and_cosign_are_the_repository_the_workflow_the_issuer_an
     assert!(
         gh.contains("attestation verify")
             && gh.contains("--repo postfix/probation")
-            && gh.contains("--cert-identity-regex ^https://github\\.com/postfix/probation/\\.github/workflows/release\\.yml@refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+([-+][0-9A-Za-z.-]+)?$")
+            && gh.contains("--cert-identity-regex ^https://github\\.com/postfix/probation/\\.github/workflows/release\\.yml@refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$")
             && !gh.contains("--signer-workflow"),
         "{gh}"
     );
@@ -1190,7 +1190,7 @@ fn the_pins_given_to_gh_and_cosign_are_the_repository_the_workflow_the_issuer_an
         cosign.contains("--certificate-oidc-issuer https://token.actions.githubusercontent.com"),
         "{cosign}"
     );
-    assert!(cosign.contains("--certificate-identity-regexp ^https://github\\.com/postfix/probation/\\.github/workflows/release\\.yml@refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+([-+][0-9A-Za-z.-]+)?$"), "{cosign}");
+    assert!(cosign.contains("--certificate-identity-regexp ^https://github\\.com/postfix/probation/\\.github/workflows/release\\.yml@refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$"), "{cosign}");
     // A release package with gh and cosign but no bundle refuses too.
     let (nobundle, pkg) = package_with_tools(0, Some(0));
     mark_release(&pkg);
@@ -1761,4 +1761,258 @@ fn the_windows_installer_sets_the_owner_of_every_file_it_writes() {
             "the installer writes {dest} without Set-FileOwner {dest}"
         );
     }
+}
+
+// ---- round 3: code-review-3-1, security-3-4, security-3-5
+
+const SHA40: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// code-review-3-1: an explicit --source-digest reaches gh with the default release workflow too, next to the tag-bound identity.
+#[test]
+fn an_explicit_source_digest_is_enforced_with_the_release_workflow_too() {
+    let (dir, pkg) = package_with_gh(0);
+    mark_release(&pkg);
+    // a dev package: no cosign is needed on this soft path
+    std::fs::remove_file(pkg.join("RELEASE-PACKAGE")).unwrap();
+    let out = install_from_package(&dir, &pkg, &["--source-digest", SHA40]);
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{said}");
+    let gh = std::fs::read_to_string(dir.path().join("bin/gh.args")).unwrap();
+    assert!(
+        gh.contains("--cert-identity-regex ^https://github\\.com/postfix/probation/")
+            && gh.contains(&format!("--source-digest {SHA40}"))
+            && !gh.contains("--signer-workflow"),
+        "{gh}"
+    );
+    assert!(
+        said.contains("Verified the attestation of") && said.contains(&format!("source {SHA40}")),
+        "{said}"
+    );
+}
+
+/// security-3-4: the release identity matches every SemVer 2.0 tag form release.yml signs, and nothing else. The pattern is the one gh
+/// received; the constructs are the same in POSIX ERE and in Go's RE2.
+#[test]
+fn the_release_identity_accepts_every_semver_tag_and_nothing_else() {
+    let matches = |re: &str, subject: &str| {
+        let mut child = Command::new("grep")
+            .args(["-E", "-q", "-e", re])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(subject.as_bytes())
+            .unwrap();
+        child.wait().unwrap().success()
+    };
+    let pattern_of = |repo: Option<&str>| {
+        let (dir, pkg) = package_with_gh(0);
+        std::fs::remove_file(pkg.join("RELEASE-PACKAGE")).ok();
+        let mut cmd = Command::new("bash");
+        cmd.arg(pkg.join("install-service.sh"))
+            .args(["install", "--dev-package", "--root"])
+            .arg(dir.path().join("root"))
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    dir.path().join("bin").display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .env("HOME", dir.path().join("home"));
+        if let Some(repo) = repo {
+            cmd.env("PROBATION_RELEASE_REPO", repo);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let gh = std::fs::read_to_string(dir.path().join("bin/gh.args")).unwrap();
+        let after = gh.split("--cert-identity-regex ").nth(1).expect(&gh);
+        after.split_whitespace().next().unwrap().to_owned()
+    };
+    let re = pattern_of(None);
+    let id = "https://github.com/postfix/probation/.github/workflows/release.yml@refs/tags/";
+    for tag in [
+        "v1.2.3",
+        "v1.2.3-rc.1",
+        "v1.2.3+build.5",
+        "v1.2.3-rc.1+build.5",
+        "v10.20.30",
+    ] {
+        assert!(matches(&re, &format!("{id}{tag}")), "{tag} must match {re}");
+    }
+    for bad in [
+        format!("{id}1.2.3"),
+        format!("{id}v1.2"),
+        "https://github.com/postfix/probation/.github/workflows/release.yml@refs/heads/main"
+            .to_owned(),
+        format!("{id}v1.2.3/extra"),
+        format!("{id}v1.2.3+"),
+        "https://github.com/postfix/probation/.github/workflows/evil.yml@refs/tags/v1.2.3"
+            .to_owned(),
+    ] {
+        assert!(!matches(&re, &bad), "{bad} must not match {re}");
+    }
+    let re = pattern_of(Some("a.b/c"));
+    assert!(
+        matches(
+            &re,
+            "https://github.com/a.b/c/.github/workflows/release.yml@refs/tags/v1.2.3"
+        ),
+        "{re}"
+    );
+    assert!(
+        !matches(
+            &re,
+            "https://github.com/aXb/c/.github/workflows/release.yml@refs/tags/v1.2.3"
+        ),
+        "{re}"
+    );
+}
+
+/// security-3-5: a --binary outside the package is verified when it is pinned (--source-digest) and said to be unchecked when it is not.
+#[test]
+fn a_pinned_binary_outside_the_package_is_verified_and_an_unpinned_one_is_said_unchecked() {
+    let named = |gh_status: i32| {
+        let (dir, pkg) = package_with_gh(gh_status);
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::copy(pkg.join("probation"), other.join("probation")).unwrap();
+        let copy = other.join("probation").display().to_string();
+        (dir, pkg, copy)
+    };
+    let run = |dir: &tempfile::TempDir, pkg: &Path, copy: &str, pin: bool| {
+        let path = format!(
+            "{}:{}",
+            dir.path().join("bin").display(),
+            std::env::var("PATH").unwrap()
+        );
+        let mut cmd = Command::new("bash");
+        cmd.arg(pkg.join("install-service.sh"))
+            .args(["install", "--dev-package", "--root"])
+            .arg(dir.path().join("root"))
+            .args(["--binary", copy])
+            .env("PATH", path)
+            .env("HOME", dir.path().join("home"));
+        if pin {
+            cmd.args(["--source-digest", SHA40]);
+        }
+        cmd.output().unwrap()
+    };
+    // pinned, gh verifies: installed, gh was asked about this very binary with the pin
+    let (dir, pkg, copy) = named(0);
+    let out = run(&dir, &pkg, &copy, true);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let gh = std::fs::read_to_string(dir.path().join("bin/gh.args")).unwrap();
+    assert!(
+        gh.contains(&copy) && gh.contains(&format!("--source-digest {SHA40}")),
+        "{gh}"
+    );
+    // pinned, gh refuses: the install is refused
+    let (dir, pkg, copy) = named(1);
+    let out = run(&dir, &pkg, &copy, true);
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("does not verify"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // pinned, no gh at all: refused, naming the pin. The PATH is a farm of the host's tools without gh.
+    let (dir, pkg, copy) = named(0);
+    let farm = dir.path().join("farm");
+    std::fs::create_dir_all(&farm).unwrap();
+    for entry in std::fs::read_dir("/usr/bin").unwrap().flatten() {
+        if entry.file_name() != "gh" {
+            let _ = std::os::unix::fs::symlink(entry.path(), farm.join(entry.file_name()));
+        }
+    }
+    let out = Command::new("bash")
+        .arg(pkg.join("install-service.sh"))
+        .args(["install", "--dev-package", "--root"])
+        .arg(dir.path().join("root"))
+        .args(["--binary", &copy, "--source-digest", SHA40])
+        .env("PATH", &farm)
+        .env("HOME", dir.path().join("home"))
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("pins the attestation"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // unpinned: installed as today, said to be unchecked, gh never called
+    let (dir, pkg, copy) = named(1);
+    let out = run(&dir, &pkg, &copy, false);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(said.contains("its provenance is not checked"), "{said}");
+    assert!(
+        !dir.path().join("bin/gh.args").exists(),
+        "gh was not called"
+    );
+}
+
+/// security-3-5 follow-up: the package's bundle signs the package's binary, so a pinned --binary outside the package is never checked
+/// against it (a cosign that would fail on it is not even called); the install says that no bundle was found.
+#[test]
+fn a_pinned_binary_outside_the_package_does_not_use_the_package_cosign_bundle() {
+    let (dir, pkg) = package_with_tools(0, Some(1)); // cosign fails on any bundle; the package carries one
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::copy(pkg.join("probation"), other.join("probation")).unwrap();
+    let out = Command::new("bash")
+        .arg(pkg.join("install-service.sh"))
+        .args(["install", "--dev-package", "--root"])
+        .arg(dir.path().join("root"))
+        .arg("--binary")
+        .arg(other.join("probation"))
+        .args(["--source-digest", SHA40])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                dir.path().join("bin").display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .env("HOME", dir.path().join("home"))
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success() && said.contains("no cosign bundle"),
+        "{said}"
+    );
+    assert!(
+        !dir.path().join("bin/cosign.args").exists(),
+        "cosign was not called"
+    );
 }

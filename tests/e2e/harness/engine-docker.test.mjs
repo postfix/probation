@@ -6,10 +6,10 @@
 // newest container with firewall-1's labels, the extra, was read as firewall-1. A fake `docker` here keeps
 // Docker's behaviour for exactly these points: label inheritance is in the state, `rm` rejects -t.
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { ops } from "./ops.mjs";
 import { Stack } from "./stack.mjs";
 
@@ -51,8 +51,14 @@ if (cmd === "volume") process.exit(0);
 fail("fake docker: no " + cmd);
 `;
 
+const dirs = [];
+after(() => {
+  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+});
+
 function fakeDocker() {
   const dir = mkdtempSync(join(tmpdir(), "fake-docker-"));
+  dirs.push(dir);
   const bin = join(dir, "docker");
   writeFileSync(bin, FAKE);
   chmodSync(bin, 0o755);

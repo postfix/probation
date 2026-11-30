@@ -34,7 +34,7 @@ param(
   # The workflow file whose attestation gh accepts: one file under .github/workflows of the pinned repository (no other path, `..`, URL or repository).
   [ValidatePattern('^(?-i:\.github/workflows/[A-Za-z0-9_-][A-Za-z0-9._-]*\.ya?ml)\z')][string]$SignerWorkflow = '.github/workflows/release.yml',
   # The commit the attestation was built from (gh attestation verify --source-digest): required with a -SignerWorkflow other than release.yml,
-  # because any writer can run such a workflow on any branch. 40 lower-case hex characters (ValidatePattern ignores case unless told not to).
+  # because any writer can run such a workflow on any branch; with release.yml it is checked as well when given. 40 lower-case hex characters (ValidatePattern ignores case unless told not to).
   [ValidatePattern('^(?-i:[0-9a-f]{40})\z')][string]$SourceDigest,
   [switch]$ConfigureTools,
   [string]$NpmRc,
@@ -226,7 +226,8 @@ function Assert-PackageHashes {
   $dir = Split-Path -Parent $Binary
   # The same file however it is spelled (forward slashes, `..`, a relative path): compared canonically.
   $shipped = (Test-Path -LiteralPath $Binary) -and ([IO.Path]::GetFullPath($Binary) -ieq [IO.Path]::GetFullPath((Join-Path $Here 'probation.exe')))
-  $release = Test-Path -LiteralPath (Join-Path $Here 'RELEASE-PACKAGE')
+  # A binary named with -Binary is never the release package's binary: the strict release-package rules do not apply to it.
+  $release = $shipped -and (Test-Path -LiteralPath (Join-Path $Here 'RELEASE-PACKAGE'))
   $dlls = @(Get-PackageFiles | Where-Object { $_ -ne $Binary })
   # The release links OpenSSL into probation.exe: it ships NO library. A package that carries one is not this release, and a DLL beside a
   # service executable is a planting vector, so it is refused rather than installed.
@@ -245,24 +246,26 @@ function Assert-PackageHashes {
     if (-not $want.ContainsKey($leaf)) { Die "$leaf is not listed in SHA256SUMS" }
     if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLower() -ne $want[$leaf]) { Die "$leaf does not match SHA256SUMS" }
   }
-  if (-not $shipped) { return }
-  if (-not $release) {
+  if (-not $shipped -and -not $SourceDigest) { Say "$Binary is not the binary shipped beside this script: its provenance is not checked (pin it with -SourceDigest to verify it)"; return }
+  if ($shipped -and -not $release) {
     if (-not $DevPackage) { Die "$Here has no RELEASE-PACKAGE marker, so it is not a release package and its provenance cannot be verified: pass -DevPackage to install a build you made yourself anyway (or -Binary for an arbitrary binary)" }
     Write-Warning "$Binary comes from a package that is not marked as a release (-DevPackage): it is installed without a provenance guarantee"
   }
   # Provenance, pinned to this repository and its release workflow. In a release package a missing gh, cosign or bundle REFUSES.
   $repo = if ($env:PROBATION_RELEASE_REPO) { $env:PROBATION_RELEASE_REPO } else { 'postfix/probation' }
-  # The certificate identity of release.yml run for a v<semver> tag (gh and cosign both use it).
-  $releaseIdentity = "^https://github\.com/" + [regex]::Escape($repo).Replace("\/", "/") + "/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$"
+  # The certificate identity of release.yml run for a v<semver> tag, optionally -<pre-release> and +<build> (gh and cosign both use it).
+  $releaseIdentity = "^https://github\.com/" + [regex]::Escape($repo).Replace("\/", "/") + "/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$"
   if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
     if ($release) { Die 'this is a release package and gh is not installed, so its attestation cannot be verified: install gh, or pass -NoVerify to accept it unchecked' }
     if ($SourceDigest) { Die "-SourceDigest $SourceDigest (workflow $SignerWorkflow) pins the attestation, and gh is not installed, so the pin cannot be checked: install gh, or leave out the pin to install a dev package unverified" }
     Say "gh is not installed: the release attestation of $Binary was NOT verified"
   } else {
     # The release workflow is pinned by certificate identity to a v<semver> tag; any other workflow by --signer-workflow plus the source commit.
+    # An explicit -SourceDigest is passed with either (code-review-3-1).
     if ($SignerWorkflow -ceq '.github/workflows/release.yml') {
       $pinned = "workflow $SignerWorkflow, tag v*.*.*"
       $pinArgs = @('--cert-identity-regex', $releaseIdentity)
+      if ($SourceDigest) { $pinArgs += @('--source-digest', $SourceDigest); $pinned += ", source $SourceDigest" }
     } else {
       $pinned = "workflow $SignerWorkflow, source $SourceDigest"
       $pinArgs = @('--signer-workflow', "$repo/$SignerWorkflow", '--source-digest', $SourceDigest)
@@ -271,7 +274,7 @@ function Assert-PackageHashes {
     if ($LASTEXITCODE -ne 0) { Die "the attestation of probation.exe does not verify (gh attestation verify, pinned to $repo, $pinned); use -NoVerify only for a build you made yourself" }
     Say "Verified the attestation of probation.exe ($pinned)"
   }
-  $bundle = if ($CosignBundle) { $CosignBundle } elseif (Test-Path -LiteralPath "$Binary.sigstore.json") { "$Binary.sigstore.json" } else { Join-Path $Here 'probation.sigstore.json' }
+  $bundle = if ($CosignBundle) { $CosignBundle } elseif (Test-Path -LiteralPath "$Binary.sigstore.json") { "$Binary.sigstore.json" } elseif ($shipped) { Join-Path $Here 'probation.sigstore.json' } else { "$Binary.sigstore.json" }
   if (-not (Get-Command cosign -ErrorAction SilentlyContinue)) {
     if ($release) { Die 'this is a release package and cosign is not installed: install cosign, or pass -NoVerify' }
     Say "cosign is not installed: the cosign signature of $Binary was NOT verified"
