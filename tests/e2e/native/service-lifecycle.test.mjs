@@ -121,8 +121,20 @@ assert.ok(verify.includes('; the pin -SourceDigest $SourceDigest is NOT checked'
 assert.ok(!verify.includes("of probation.exe") && verify.includes('Say "Verified the attestation of $Binary ($pinned)"') && verify.includes('Say "Verified the cosign signature of $Binary"'), "the ps1 verify messages name the binary that was checked (code-review-4-3)");
 // security-4-5: one private copy is hashed, verified, checked and installed.
 assert.ok(verify.includes('Copy-Item -LiteralPath $Binary -Destination $script:Staged') && verify.includes("& gh attestation verify $script:Staged") && verify.includes("$script:Staged 2>$null"), "gh and cosign verify the staged copy (security-4-5)");
-assert.ok(ps1.includes('$source = if ($file -eq $Binary) { $script:Staged } else { $file }') && upgradeBlock().includes("Test-Config $script:Staged") && !upgradeBlock().includes("Test-Config $Binary"), "the install and the upgrade's check read the staged copy (security-4-5)");
+assert.ok(ps1.includes('$source = $script:Staged') && !ps1.includes('$source = if ($file -eq $Binary)') && upgradeBlock().includes("Test-Config $script:Staged") && !upgradeBlock().includes("Test-Config $Binary"), "the install and the upgrade's check read the staged copy (security-4-5)");
 assert.ok(ps1.includes("Remove-Item -LiteralPath $script:StageDir -Recurse -Force"), "the staged copy is removed at the end (security-4-5)");
+// security-5-1: the finally reads the stage variables, so they are set before the try even when the action never stages (uninstall).
+assert.ok(ps1.indexOf("$script:StageDir = $null") > 0 && ps1.indexOf("$script:StageDir = $null") < ps1.indexOf("\ntry {"), "the stage variables are set before the try whose finally reads them (security-5-1)");
+// security-5-2: only the verified, staged binary is installed; no directory listing feeds the copy.
+{
+  const files = ps1.slice(ps1.indexOf("function Install-BinaryFiles"), ps1.indexOf("function Set-PreshutdownTimeout") > 0 ? ps1.indexOf("function Set-PreshutdownTimeout") : undefined);
+  assert.ok(!files.includes("Get-PackageFiles") && files.includes("$source = $script:Staged") && files.split("Copy-Item -LiteralPath $source").length === 2, "Install-BinaryFiles installs only the staged binary (security-5-2)");
+}
+// security-5-4: the stage must hold exactly the one private copy, its hash is recorded, and the installed target must match it.
+assert.ok(verify.includes("Get-DaclViolation $script:StageDir") && verify.includes("$script:StagedHash = (Get-FileHash -LiteralPath $script:Staged") && verify.includes("Join-Path $env:SystemRoot 'Temp'"), "the stage is checked for strangers and hashed, and a missing TEMP falls back to the system Temp (security-5-4)");
+assert.ok(ps1.slice(ps1.indexOf("function Install-BinaryFiles")).includes("-ne $script:StagedHash"), "the installed target must hold the staged bytes (security-5-4)");
+// code-review-5-3: the runtime harness (service-windows) checks that no stage directory is left after any action.
+assert.ok(readFileSync(join(here, "service-lifecycle.mjs"), "utf8").includes('startsWith("probation-stage-")'), "the lifecycle harness checks for a left-over stage directory (code-review-5-3)");
 // security-3-5: a -Binary outside the package is verified when pinned and said to be unchecked when not.
 assert.ok(verify.includes("if (-not $shipped -and -not $SourceDigest)") && !verify.includes("if (-not $shipped) { return }"), "a pinned -Binary outside the package is verified, an unpinned one is said unchecked (security-3-5)");
 assert.ok(verify.includes("elseif ($shipped) { Join-Path $Here 'probation.sigstore.json' }"), "the package's cosign bundle is the fallback only for the shipped binary (security-3-5)");

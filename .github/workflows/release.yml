@@ -108,7 +108,7 @@ jobs:
   # in under 10 minutes, and changes reach two firewalls within one sync interval.
   # Nothing is published unless this passes. It runs the images `build-images` built (downloaded by artifact id,
   # loaded and checked against the recorded image ids; E2E_PREBUILT keeps the harness from building any), and `images`
-  # publishes those same images.
+  # publishes those same images. After the suite it checks the ids again, so a rebuild during the run fails the gate (security-5-7).
   e2e:
     needs: [test, build-images]
     runs-on: ubuntu-latest
@@ -146,6 +146,16 @@ jobs:
       - run: node tests/e2e/harness/run.mjs --suite release
         env:
           E2E_PREBUILT: "1"
+      - name: Check the tested image ids
+        shell: bash
+        env:
+          FIREWALL_ID: ${{ needs.build-images.outputs.firewall-id }}
+          SERVER_ID: ${{ needs.build-images.outputs.server-id }}
+        run: |
+          set -euo pipefail
+          [[ "$FIREWALL_ID" =~ ^sha256:[0-9a-f]{64}$ && "$SERVER_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [ "$(docker image inspect -f '{{.Id}}' localhost/probation:e2e)" = "$FIREWALL_ID" ]
+          [ "$(docker image inspect -f '{{.Id}}' localhost/probation-server:e2e)" = "$SERVER_ID" ]
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
@@ -273,7 +283,7 @@ jobs:
           ID: ${{ steps.upload.outputs.artifact-id }}
         run: echo "$TARGET=$ID" >> "$GITHUB_OUTPUT"
 
-  # Windows: a zip with probation.exe, the OpenSSL DLL it loads, the service installer (install-service.ps1) and the files it
+  # Windows: a zip with probation.exe, the service installer (install-service.ps1) and the files it
   # installs from. Built after the same gate as the other targets.
   build-windows:
     needs: codeql

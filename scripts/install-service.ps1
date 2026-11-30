@@ -219,10 +219,11 @@ function New-ConfigIfAbsent {
   Say "Created $ConfigFile (listen $Listen, public_url $url)"
 }
 
-# The libraries the release ships beside probation.exe (libcrypto, for the OCSP code) go next to it in BinDir, verified against the
-# package's SHA256SUMS, so the service finds them without anything on a machine-wide PATH.
+# The release links OpenSSL into probation.exe and ships no library: Assert-PackageHashes refuses a package that holds one, and
+# Install-BinaryFiles installs only the verified, staged binary (security-5-2).
 function Get-PackageFiles { @($Binary) + @(Get-ChildItem -LiteralPath (Split-Path -Parent $Binary) -Filter '*.dll' -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) }
 function Assert-PackageHashes {
+  if (-not $Binary -or -not (Test-Path -LiteralPath $Binary)) { Die "no probation binary at '$Binary' (-Binary)" }
   $dir = Split-Path -Parent $Binary
   # The same file however it is spelled (forward slashes, `..`, a relative path): compared canonically.
   $shipped = (Test-Path -LiteralPath $Binary) -and ([IO.Path]::GetFullPath($Binary) -ieq [IO.Path]::GetFullPath((Join-Path $Here 'probation.exe')))
@@ -234,13 +235,19 @@ function Assert-PackageHashes {
   if ($dlls.Count -gt 0) { Die "the package holds a library ($(Split-Path -Leaf $dlls[0])); the release ships none (OpenSSL is linked in): refusing" }
   # security-4-5: the binary is read ONCE, into a directory only SYSTEM and Administrators can open; the hashes, gh, cosign, the upgrade's
   # check and the install all read that copy. $Binary still names it in messages and decides $shipped and the bundle.
-  $script:StageDir = Join-Path ([IO.Path]::GetTempPath()) ("probation-stage-" + [guid]::NewGuid().ToString('N'))
+  $temp = [IO.Path]::GetTempPath(); if (-not (Test-Path -LiteralPath $temp)) { $temp = Join-Path $env:SystemRoot 'Temp' }   # a missing TMP/TEMP installed before staging existed
+  $script:StageDir = Join-Path $temp ("probation-stage-" + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Path $script:StageDir | Out-Null
   Invoke-Native icacls @($script:StageDir, '/setowner', '*S-1-5-32-544')
   Invoke-Native icacls @($script:StageDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
   $script:Staged = Join-Path $script:StageDir (Split-Path -Leaf $Binary)
   Copy-Item -LiteralPath $Binary -Destination $script:Staged
   Set-FileOwner $script:Staged
+  # security-5-4: TEMP may be shared (C:\Temp): until icacls ran, another user could add a file or an ACE here. Only the one copy, owned by
+  # the Administrators with no other grant, is accepted, and its hash is what the install must produce.
+  if (@(Get-ChildItem -LiteralPath $script:StageDir -Force).Count -ne 1) { Die "$script:StageDir holds more than the copy of ${Binary}: set TMP and TEMP to a directory only administrators can write, then run this again" }
+  if ($violation = Get-DaclViolation $script:StageDir) { Die "the private copy of $Binary is not private ($violation): set TMP and TEMP to a directory only administrators can write, then run this again" }
+  $script:StagedHash = (Get-FileHash -LiteralPath $script:Staged -Algorithm SHA256).Hash
   if ($NoVerify) {
     Write-Warning "verification of $Binary is DISABLED (-NoVerify): its hashes, attestation and signature are NOT checked$(if ($SourceDigest) { "; the pin -SourceDigest $SourceDigest is NOT checked" })"
     return
@@ -302,17 +309,18 @@ function Install-BinaryFiles {
   if (-not $Binary -or -not (Test-Path -LiteralPath $Binary)) { Die "no probation binary at '$Binary' (-Binary)" }
   if (-not $script:Verified) { Assert-PackageHashes; $script:Verified = $true }
   New-ProtectedDirectory $BinDir
-  foreach ($file in Get-PackageFiles) {
+  foreach ($file in @($Binary)) {   # only the verified, staged binary is installed; no library can pass verification (security-5-2)
     $target = Join-Path $BinDir (Split-Path -Leaf $file)
     if ($Action -eq 'install' -and (Test-Path -LiteralPath $target) -and -not (Test-Recorded "file:$target") `
-        -and ((Get-FileHash -LiteralPath $file).Hash -ne (Get-FileHash -LiteralPath $target).Hash)) {
+        -and ($script:StagedHash -ne (Get-FileHash -LiteralPath $target).Hash)) {
       Die "$target exists and was not installed by this script; use 'upgrade', or -BinDir/-Name for a second install"
     }
     $existed = Test-Path -LiteralPath $target
-    $source = if ($file -eq $Binary) { $script:Staged } else { $file }
+    $source = $script:Staged
     # Beside the target, then renamed over it: a crash leaves one whole file.
     Copy-Item -LiteralPath $source -Destination "$target.new" -Force
     Move-Item -LiteralPath "$target.new" -Destination $target -Force
+    if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $script:StagedHash) { Die "$target does not hold the verified bytes of ${Binary}: refusing" }
     # The renamed copy is owned by the elevated user, replaced target or not.
     Set-FileOwner $target
     if (-not $existed) { $Created.Add($target); Add-Record "file:$target" }
@@ -455,6 +463,9 @@ function Invoke-InstallRollback {
   }
 }
 
+# Set before the try: the finally reads them, and an action that never stages (uninstall, a refusal before staging) must not fail on an
+# unset variable under Set-StrictMode (security-5-1).
+$script:StageDir = $null; $script:Staged = $null; $script:StagedHash = $null
 try {
 switch ($Action) {
   'install' {

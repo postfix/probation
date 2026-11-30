@@ -59,7 +59,7 @@ ACTION="${1:-}"
 case "$ACTION" in install|upgrade|uninstall) ;; *) usage ;; esac
 
 SCOPE=system BINARY="" CONFIG_DIR="" DATA_DIR="" LOG_DIR="" BIN_DIR="" LISTEN="127.0.0.1:8080" NAME=probation
-COSIGN_BUNDLE="" SERVICE_USER="" LOG_NS="" PLATFORM="" START=1 ROOT="" ROOT_GIVEN=0 NO_STAGING=0 VERIFY=1 DEV_PACKAGE=0 SIGNER_WORKFLOW=".github/workflows/release.yml" SOURCE_DIGEST="" PUBLIC_URL="" TLS_CERT="" TLS_KEY=""
+COSIGN_BUNDLE="" SERVICE_USER="" LOG_NS="" PLATFORM="" START=1 ROOT="" ROOT_GIVEN=0 NO_STAGING=0 VERIFY=1 DEV_PACKAGE=0 SIGNER_WORKFLOW=".github/workflows/release.yml" SOURCE_DIGEST="" PUBLIC_URL="" TLS_CERT="" TLS_KEY="" STAGE_DIR="" BINARY_NAMED=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --scope) SCOPE="$2"; shift 2 ;;
@@ -313,7 +313,7 @@ write_config() {
 }
 
 install_binary() {
-  [ -x "$BINARY" ] || die "no executable probation binary at '$BINARY_NAMED' (--binary)"
+  [ -x "$BINARY_NAMED" ] || die "no executable probation binary at '$BINARY_NAMED' (--binary)" # the named file: the copy may be on a noexec TMPDIR (code-review-5-5)
   mkdir -p "$(at "$BIN_DIR")"
   local dest existed=0; dest="$(at "$BIN_PATH")"
   [ -e "$dest" ] && existed=1
@@ -426,7 +426,7 @@ verify_cosign() {
     --certificate-identity-regexp "$(release_identity_re "${PROBATION_RELEASE_REPO:-postfix/probation}")" \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com "$BINARY" >/dev/null 2>&1 \
     || die "the cosign signature of $BINARY_NAMED does not verify; refusing. Use --no-verify only for a build you made yourself"
-  say "Verified the cosign signature of $BINARY"
+  say "Verified the cosign signature of $BINARY_NAMED"
 }
 
 # ---------------------------------------------------------------- the service manager
@@ -517,15 +517,26 @@ default_binary() {
   else BINARY="$(command -v probation || true)"; fi
 }
 
-# security-4-5: the binary is read ONCE, into a copy in a directory only this user can open; gh, cosign, the upgrade's check-config probe and
-# the install all read that copy, so the bytes that are verified are the bytes that are installed. The named path still decides whether it
-# is the shipped binary, which cosign bundle is beside it, and what the messages say.
+# security-4-5: the binary is read ONCE, into a copy in a new 0700 directory; gh, cosign, the upgrade's check-config probe and the install
+# all read that copy, so the bytes that are verified are the bytes that are installed. The named path still decides whether it is the
+# shipped binary, which cosign bundle is beside it, and what the messages say. Any executable path is copied, a FIFO included, so it is
+# read once (security-5-3). The directory is made under TMPDIR (default /tmp) only when that parent is owned by root or by this user and
+# nobody else can rename entries in it (sticky, or no group/other write); otherwise (missing, shared, not writable) under the bin directory,
+# the install target, which whoever could reach the copy can already write (code-review-5-4, security-5-5).
 stage_binary() {
-  BINARY_NAMED="$BINARY"
-  [ -f "$BINARY" ] && [ -x "$BINARY" ] || return 0 # install_binary and do_upgrade refuse it with their own message
-  STAGE_DIR="$(mktemp -d)" || die "cannot create a private directory for a copy of $BINARY"
+  BINARY_NAMED="$BINARY" STAGE_DIR=""
+  [ -e "$BINARY" ] && [ -x "$BINARY" ] || return 0 # install_binary and do_upgrade refuse it with their own message
+  local parent="${TMPDIR:-/tmp}"
+  if [ -d "$parent" ] && [ -n "$(find -H "$parent" -maxdepth 0 \( -user 0 -o -user "$UID_NOW" \) \( -perm -1000 -o \( ! -perm -0020 ! -perm -0002 \) \) -print 2>/dev/null)" ]; then
+    STAGE_DIR="$(mktemp -d "$parent/probation-stage.XXXXXX" 2>/dev/null)" || STAGE_DIR=""
+  fi
+  if [ -z "$STAGE_DIR" ]; then
+    say "TMPDIR ($parent) is missing, shared with other users or not writable: the copy of $BINARY_NAMED is made under $BIN_DIR"
+    mkdir -p "$(at "$BIN_DIR")" && STAGE_DIR="$(mktemp -d "$(at "$BIN_DIR")/.probation-stage.XXXXXX")" \
+      || die "cannot create a private directory for a copy of $BINARY_NAMED"
+  fi
   trap 'rm -rf "$STAGE_DIR"' EXIT
-  cp "$BINARY" "$STAGE_DIR/probation" && chmod 700 "$STAGE_DIR/probation" || die "cannot copy $BINARY to $STAGE_DIR"
+  cp "$BINARY" "$STAGE_DIR/probation" && chmod 700 "$STAGE_DIR/probation" || die "cannot copy $BINARY_NAMED to $STAGE_DIR"
   BINARY="$STAGE_DIR/probation"
 }
 
@@ -620,7 +631,7 @@ do_upgrade() {
   [ -f "$(at "$DEF_FILE")" ] || die "nothing to upgrade: $DEF_FILE does not exist (run 'install')"
   recorded "file:$DEF_FILE" || die "$DEF_FILE was not installed by this script"
   [ -f "$(at "$CONFIG_FILE")" ] || die "$CONFIG_FILE is missing; an upgrade never creates one"
-  [ -x "$BINARY" ] || die "no executable probation binary at '$BINARY_NAMED' (--binary)"
+  [ -x "$BINARY_NAMED" ] || die "no executable probation binary at '$BINARY_NAMED' (--binary)" # the named file: the copy may be on a noexec TMPDIR (code-review-5-5)
   # The new binary must accept the existing configuration BEFORE anything is replaced. It is checked from a copy in the bin
   # directory (readable by the service account), not from the package directory, which may be in somebody's private home.
   mkdir -p "$(at "$BIN_DIR")"

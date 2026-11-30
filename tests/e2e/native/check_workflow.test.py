@@ -14,6 +14,49 @@ checker = pathlib.Path(os.environ.get("NATIVE_CHECKER", here / "check_workflow.p
 scratch = os.environ.get("NATIVE_TEST_SCRATCH")  # small text files only; unset uses the system temp dir
 
 
+
+# Speed (Release run 46397082958: this file hit run_tests.py's 900 s timeout on Windows, where every process start is slow). Each vector still
+# runs the real checker, from a fresh runpy namespace with its own argv and captured output, and is judged by the exit code and message it
+# produces; the checker holds no module-level state that outlives a run (it only reads files and prints). Only the checker's own child
+# processes (the tag-guard script under bash, `node run.mjs --list`) are memoised by command line and environment: a vector that changes the
+# tag-guard script has another command line and runs it for real.
+_child_cache = {}
+_real_run = subprocess.run
+
+
+def _memo_run(args, **kw):
+    key = (tuple(args) if isinstance(args, (list, tuple)) else args, json.dumps(kw.get("env"), sort_keys=True, default=str), str(kw.get("cwd")))
+    if key not in _child_cache:
+        _child_cache[key] = _real_run(args, **kw)
+    return _child_cache[key]
+
+
+def run_checker_in_process(argv):
+    """Run `python <checker> <args>` in this process: the exit code, stdout and stderr it would have produced (a Traceback counts as exit 1)."""
+    import contextlib, io, runpy, traceback, types
+    stream = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", errors="backslashreplace", write_through=True)  # has .reconfigure, like a real stdout
+    code = 0
+    old_argv = sys.argv
+    sys.argv = list(argv)
+    subprocess.run = _memo_run
+    try:
+        with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
+            try:
+                runpy.run_path(argv[0], run_name="__main__")
+            except SystemExit as stop:
+                code = stop.code if isinstance(stop.code, int) else (0 if stop.code is None else 1)
+                if isinstance(stop.code, str):
+                    print(stop.code, file=sys.stderr)
+            except BaseException:
+                traceback.print_exc()
+                code = 1
+    finally:
+        sys.argv = old_argv
+        subprocess.run = _real_run
+    stream.flush()
+    return types.SimpleNamespace(returncode=code, stdout=stream.buffer.getvalue().decode("utf-8", "replace"), stderr="")
+
+
 good_release = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
 IDS5 = "${{ needs.build.outputs.x86_64-unknown-linux-gnu }},${{ needs.build.outputs.aarch64-unknown-linux-gnu }},${{ needs.build.outputs.aarch64-apple-darwin }},${{ needs.build.outputs.x86_64-apple-darwin }},${{ needs.build-windows.outputs.x86_64-pc-windows-msvc }}"
 GUARD_RUN = "        run: '[[ \"$IDS\" =~ ^[0-9]+(,[0-9]+){4}$ ]]'\n"
@@ -22,6 +65,11 @@ DL_NEW = "      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90
 DL_OLD = "      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0\n        with:\n          pattern: probation-*\n          merge-multiple: true\n"
 assert good_release.count(GUARD_STEP + DL_NEW) == 2, "release.yml must hold the guard and download twice"
 
+
+# Round 5, card 7: e2e's post-suite check and its upload step, as release.yml spells them.
+POST_CHECK = "      - name: Check the tested image ids\n        shell: bash\n        env:\n          FIREWALL_ID: ${{ needs.build-images.outputs.firewall-id }}\n          SERVER_ID: ${{ needs.build-images.outputs.server-id }}\n        run: |\n          set -euo pipefail\n          [[ \"$FIREWALL_ID\" =~ ^sha256:[0-9a-f]{64}$ && \"$SERVER_ID\" =~ ^sha256:[0-9a-f]{64}$ ]]\n          [ \"$(docker image inspect -f '{{.Id}}' localhost/probation:e2e)\" = \"$FIREWALL_ID\" ]\n          [ \"$(docker image inspect -f '{{.Id}}' localhost/probation-server:e2e)\" = \"$SERVER_ID\" ]\n"
+UPLOAD_E2E = "      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2\n        if: always()\n        with:\n          name: e2e-release\n          path: target/e2e/out\n          if-no-files-found: ignore\n"
+assert good_release.count(POST_CHECK + UPLOAD_E2E) == 1, "release.yml e2e must hold the post-suite check directly before its upload"
 
 def rel_edit(job, old, new):
     """good_release with the first `old` at or after the header of `job` replaced (release and attest hold the same download text)."""
@@ -37,7 +85,7 @@ def check(text, release=None, rust=None):
     with tempfile.TemporaryDirectory(dir=scratch) as d:
         path = pathlib.Path(d) / "wf.yml"
         path.write_text(text, encoding="utf-8")
-        command = [sys.executable, str(checker), "--file", str(path)]
+        command = [str(checker), "--file", str(path)]
         if release is not None:
             rel = pathlib.Path(d) / "release.yml"
             rel.write_text(release, encoding="utf-8")
@@ -46,7 +94,7 @@ def check(text, release=None, rust=None):
             rs = pathlib.Path(d) / "rust.yml"
             rs.write_text(rust, encoding="utf-8")
             command += ["--rust", str(rs)]
-        r = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace")
+        r = run_checker_in_process(command)
         return r.returncode, r.stdout + r.stderr
 
 
@@ -204,6 +252,35 @@ release_mutations = {
         ("needs nothing", "    needs: test\n    runs-on: ubuntu-latest\n    timeout-minutes: 90\n", "    runs-on: ubuntu-latest\n    timeout-minutes: 90\n"),
         ("needs tag-guard (it publishes nothing)", "    needs: test\n    runs-on: ubuntu-latest\n    timeout-minutes: 90\n", "    needs: [test, tag-guard]\n    runs-on: ubuntu-latest\n    timeout-minutes: 90\n"),
     ]},
+    # Round 5, card 7 (security-5-6, -5-7, -5-8, code-review-5-6): e2e is an exact step list and the three image jobs have exact key sets.
+    **{f"round-5 card 7: {name}": text for name, text in {
+        "a second Load the images step that rebuilds (security-5-6)": rel_edit("e2e", "      - run: npm ci --prefix tests/e2e --no-audit --no-fund\n", "      - name: Load the images\n        shell: bash\n        run: docker build -t localhost/probation:e2e .\n      - run: npm ci --prefix tests/e2e --no-audit --no-fund\n"),
+        "e2e: docker rmi after the id check (security-5-7)": rel_edit("e2e", "      - run: npm ci --prefix tests/e2e --no-audit --no-fund\n", "      - run: docker rmi localhost/probation:e2e\n      - run: npm ci --prefix tests/e2e --no-audit --no-fund\n"),
+        "e2e: docker image rm after the id check (security-5-7)": rel_edit("e2e", "      - run: npm ci --prefix tests/e2e --no-audit --no-fund\n", "      - run: docker image rm localhost/probation:e2e\n      - run: npm ci --prefix tests/e2e --no-audit --no-fund\n"),
+        "e2e: docker image prune -a -f after the id check (security-5-7)": rel_edit("e2e", "      - run: npm ci --prefix tests/e2e --no-audit --no-fund\n", "      - run: docker image prune -a -f\n      - run: npm ci --prefix tests/e2e --no-audit --no-fund\n"),
+        "e2e: docker system prune -af after the id check (security-5-7)": rel_edit("e2e", "      - run: npm ci --prefix tests/e2e --no-audit --no-fund\n", "      - run: docker system prune -af\n      - run: npm ci --prefix tests/e2e --no-audit --no-fund\n"),
+        "e2e: docker container commit after the id check (security-5-7)": rel_edit("e2e", "      - run: npm ci --prefix tests/e2e --no-audit --no-fund\n", "      - run: docker container commit x localhost/probation:e2e\n      - run: npm ci --prefix tests/e2e --no-audit --no-fund\n"),
+        "e2e: D=docker; $D build after the id check (security-5-7)": rel_edit("e2e", "      - run: npm ci --prefix tests/e2e --no-audit --no-fund\n", "      - run: D=docker; $D build -t localhost/probation:e2e .\n      - run: npm ci --prefix tests/e2e --no-audit --no-fund\n"),
+        "workflow env E2E_FIREWALL_IMAGE (code-review-5-6)": good_release.replace("env:\n  CARGO_TERM_COLOR: always\n", "env:\n  CARGO_TERM_COLOR: always\n  E2E_FIREWALL_IMAGE: ghcr.io/x/y:1\n", 1),
+        "workflow defaults.run.shell (code-review-5-6)": good_release.replace("\njobs:\n", "\ndefaults:\n  run:\n    shell: sh\n\njobs:\n", 1),
+        "build-images container (code-review-5-6)": rel_edit("build-images", "    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    container: some/builder:latest\n"),
+        "build-images services sidecar (code-review-5-6)": rel_edit("build-images", "    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    services:\n      side:\n        image: some/sidecar\n"),
+        "build-images defaults.run.shell (code-review-5-6)": rel_edit("build-images", "    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    defaults:\n      run:\n        shell: sh\n"),
+        "build-images job env DOCKER_HOST (code-review-5-6)": rel_edit("build-images", "    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    env:\n      DOCKER_HOST: ssh://x\n"),
+        "e2e: a step uses some/loader@v1 (code-review-5-6)": rel_edit("e2e", "      - run: npm ci --prefix tests/e2e --no-audit --no-fund\n", "      - uses: some/loader@v1\n      - run: npm ci --prefix tests/e2e --no-audit --no-fund\n"),
+        "e2e: skopeo copy into the daemon (code-review-5-6)": rel_edit("e2e", "      - run: npm ci --prefix tests/e2e --no-audit --no-fund\n", "      - run: skopeo copy docker-archive:x.tar docker-daemon:localhost/probation:e2e\n      - run: npm ci --prefix tests/e2e --no-audit --no-fund\n"),
+        "images job env DOCKER_HOST (security-5-8)": rel_edit("images", "    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    env:\n      DOCKER_HOST: ssh://x\n"),
+        "images container (security-5-8)": rel_edit("images", "    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    container: some/image\n"),
+        "images defaults.run.shell (security-5-8)": rel_edit("images", "    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    defaults:\n      run:\n        shell: sh\n"),
+        "images download at @v4 (security-5-8)": rel_edit("images", "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0", "actions/download-artifact@v4"),
+        "images download at @main (security-5-8)": rel_edit("images", "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0", "actions/download-artifact@main"),
+        "build-images runs-on self-hosted (security-5-8)": rel_edit("build-images", "    runs-on: ubuntu-latest\n", "    runs-on: self-hosted\n"),
+        "e2e runs-on self-hosted (triage, same class)": rel_edit("e2e", "    runs-on: ubuntu-latest\n", "    runs-on: self-hosted\n"),
+        "images runs-on self-hosted (triage, same class)": rel_edit("images", "    runs-on: ubuntu-latest\n", "    runs-on: self-hosted\n"),
+        "e2e job env E2E_FIREWALL_IMAGE (triage, same class)": rel_edit("e2e", "    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    env:\n      E2E_FIREWALL_IMAGE: ghcr.io/x/y:1\n"),
+        "e2e: the post-suite id check removed (security-5-7)": rel_edit("e2e", POST_CHECK, ""),
+        "e2e: the post-suite id check moved after the upload (security-5-7)": rel_edit("e2e", POST_CHECK + UPLOAD_E2E, UPLOAD_E2E + POST_CHECK),
+    }.items()},
     "native job without the actions: read grant": good_release.replace("    permissions:\n      contents: read\n      actions: read\n    uses: ./.github/workflows/native-clients.yml\n", "    uses: ./.github/workflows/native-clients.yml\n", 1),
     "native job with actions: write": good_release.replace("      actions: read\n    uses: ./.github/workflows/native-clients.yml", "      actions: write\n    uses: ./.github/workflows/native-clients.yml", 1),
     "if always() on release (D1)": good_release.replace("  release:\n    needs: [build, build-windows, e2e, native, native-service, tag-guard]\n", "  release:\n    needs: [build, build-windows, e2e, native, native-service, tag-guard]\n    if: always()\n", 1),
@@ -334,7 +411,7 @@ def check_service(text):
     with tempfile.TemporaryDirectory(dir=scratch) as d:
         path = pathlib.Path(d) / "native-service.yml"
         path.write_text(text, encoding="utf-8")
-        r = subprocess.run([sys.executable, str(checker), "--native-service", str(path)], capture_output=True, encoding="utf-8", errors="replace")
+        r = run_checker_in_process([str(checker), "--native-service", str(path)])
         return r.returncode, r.stdout + r.stderr
 
 
@@ -436,7 +513,7 @@ service_mutations = {
 with tempfile.TemporaryDirectory(dir=scratch) as d:
     bad_setup = pathlib.Path(d) / "openssl-setup.mjs"
     bad_setup.write_text((here / "openssl-setup.mjs").read_text(encoding="utf-8").replace("x64-windows-static-md", "x64-windows-static"), encoding="utf-8")
-    r = subprocess.run([sys.executable, str(checker), "--openssl-setup", str(bad_setup)], capture_output=True, encoding="utf-8", errors="replace")
+    r = run_checker_in_process([str(checker), "--openssl-setup", str(bad_setup)])
     extra_checks.append("the plain x64-windows-static triplet (RC1-2)")
     if r.returncode == 0:
         failed.append("the plain x64-windows-static triplet (RC1-2)")
@@ -459,7 +536,7 @@ def check_pair(service_text, release_text):
         s.write_text(service_text, encoding="utf-8")
         r_ = pathlib.Path(d) / "release.yml"
         r_.write_text(release_text, encoding="utf-8")
-        r = subprocess.run([sys.executable, str(checker), "--native-service", str(s), "--release", str(r_)], capture_output=True, encoding="utf-8", errors="replace")
+        r = run_checker_in_process([str(checker), "--native-service", str(s), "--release", str(r_)])
         return r.returncode, r.stdout + r.stderr
 
 
@@ -488,9 +565,9 @@ probe_mutations = {"native-call-probe.yml present": None}
 with tempfile.TemporaryDirectory(dir=scratch) as d:
     probe_file = pathlib.Path(d) / "probe.yml"
     probe_file.write_text("name: Native call probe\n", encoding="utf-8")
-    r = subprocess.run([sys.executable, str(checker), "--probe", str(probe_file)], capture_output=True, encoding="utf-8", errors="replace")
+    r = run_checker_in_process([str(checker), "--probe", str(probe_file)])
     assert r.returncode != 0 and "FAIL " in r.stdout + r.stderr and "Traceback" not in r.stdout + r.stderr, f"a present probe must fail cleanly: {r.stdout}{r.stderr}"
-r = subprocess.run([sys.executable, str(checker), "--probe", str(here / "no-such-probe.yml")], capture_output=True, encoding="utf-8", errors="replace")
+r = run_checker_in_process([str(checker), "--probe", str(here / "no-such-probe.yml")])
 assert r.returncode == 0, f"without the probe the workflow must pass: {r.stdout}{r.stderr}"
 # Under workflow_call github.run_id is the CALLER's id: every artifact wait and upload of the called workflow must key on it
 # (never a fixed run), so the direct run and the probe's run cannot read each other's handshake or completion records.
@@ -506,7 +583,7 @@ for name, text in {"wait-done on another run": sub('--repo "$GITHUB_REPOSITORY" 
     if code == 0:
         failed.append(name)
         print(f"BYPASS (checker passed): {name}")
-ids_check = subprocess.run([sys.executable, str(checker), "--verify-ids", "E2E-publishing-native-linux", "E2E-no-such-scenario"], capture_output=True, encoding="utf-8", errors="replace")
+ids_check = run_checker_in_process([str(checker), "--verify-ids", "E2E-publishing-native-linux", "E2E-no-such-scenario"])
 assert ids_check.returncode == 1 and "E2E-no-such-scenario" in ids_check.stdout and "native-linux" not in ids_check.stdout.replace("E2E-publishing-native-linux exists", ""), f"--verify-ids must name only the unknown ID: {ids_check.stdout}"
 
 code, out = check(good)
@@ -540,7 +617,7 @@ for name, release_text in release_mutations.items():
         failed.append(name)
         print(f"CRASH (not a clean FAIL): {name}: {out[-300:]}")
 def run_checker(*extra):
-    r = subprocess.run([sys.executable, str(checker), *extra], capture_output=True, encoding="utf-8", errors="replace")
+    r = run_checker_in_process([str(checker), *extra])
     return r.returncode, r.stdout + r.stderr
 
 

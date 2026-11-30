@@ -1039,7 +1039,10 @@ fn the_cosign_signature_is_verified_when_cosign_and_a_bundle_are_there() {
     let out = install_from_package(&good, &pkg, &[]);
     assert!(
         out.status.success()
-            && String::from_utf8_lossy(&out.stdout).contains("Verified the cosign signature"),
+            && String::from_utf8_lossy(&out.stdout).contains(&format!(
+                "Verified the cosign signature of {}",
+                pkg.join("probation").display()
+            )),
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
@@ -2141,6 +2144,9 @@ fn a_pinned_binary_outside_the_package_ignores_the_marker_and_needs_no_dev_packa
 #[test]
 fn the_installed_binary_is_the_verified_copy_even_if_the_named_file_changes_after_verification() {
     let (dir, pkg, copy) = package_and_named_copy(0);
+    let stage = dir.path().join("stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(
         dir.path().join("bin/gh"),
         "#!/bin/sh\necho \"$@\" >> \"$0.args\"\nprintf '#!/bin/sh\\nexit 0\\n' > \"$SWAP\"\nexit 0\n",
@@ -2161,9 +2167,14 @@ fn the_installed_binary_is_the_verified_copy_even_if_the_named_file_changes_afte
         )
         .env("HOME", dir.path().join("home"))
         .env("SWAP", &copy)
+        .env("TMPDIR", &stage)
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", said(&out));
+    assert!(
+        std::fs::read_dir(&stage).unwrap().next().is_none(),
+        "the copy's directory is removed (code-review-5-3)"
+    );
     assert_eq!(
         std::fs::read_to_string(&copy).unwrap(),
         "#!/bin/sh\nexit 0\n",
@@ -2234,4 +2245,331 @@ fn a_package_binary_that_is_not_executable_is_refused_not_replaced_from_path() {
         "{}",
         said(&out)
     );
+}
+
+// ---- round 5: the copy's directory (code-review-5-4, security-5-5, code-review-5-3), a noexec TMPDIR (code-review-5-5), a FIFO binary
+// (security-5-3), the message that names the named file (code-review-5-2)
+
+/// `install --root .. <args>` with the stub `bin/` first on PATH, the working directory at `dir`, and `envs` added.
+fn install_env(
+    dir: &tempfile::TempDir,
+    pkg: &Path,
+    args: &[&str],
+    envs: &[(&str, &Path)],
+) -> Output {
+    let mut cmd = Command::new("bash");
+    cmd.arg(pkg.join("install-service.sh"))
+        .args(["install", "--root"])
+        .arg(dir.path().join("root"))
+        .args(args)
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                dir.path().join("bin").display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .env("HOME", dir.path().join("home"));
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    cmd.output().unwrap()
+}
+
+/// A pinned install of the named copy with TMPDIR = `tmpdir`.
+fn staged_install(dir: &tempfile::TempDir, pkg: &Path, copy: &str, tmpdir: &Path) -> Output {
+    install_env(
+        dir,
+        pkg,
+        &["--dev-package", "--binary", copy, "--source-digest", SHA40],
+        &[("TMPDIR", tmpdir)],
+    )
+}
+
+fn gh_args(dir: &tempfile::TempDir) -> String {
+    std::fs::read_to_string(dir.path().join("bin/gh.args")).unwrap_or_default()
+}
+
+fn make_dir(path: &Path, mode: u32) {
+    std::fs::create_dir_all(path).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn entries(path: &Path) -> Vec<String> {
+    std::fs::read_dir(path)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// code-review-5-4: a TMPDIR that does not exist installed before the copy existed; it still installs, the copy is made in the bin directory.
+#[test]
+fn a_missing_tmpdir_stages_under_the_bin_dir_and_installs() {
+    let (dir, pkg, copy) = package_and_named_copy(0);
+    let out = staged_install(&dir, &pkg, &copy, &dir.path().join("missing"));
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .contains("is missing, shared with other users or not writable"),
+        "{}",
+        said(&out)
+    );
+    let bin = dir.path().join("root/usr/local/bin");
+    assert!(
+        gh_args(&dir).contains(&format!("{}/.probation-stage.", bin.display())),
+        "gh read: {}",
+        gh_args(&dir)
+    );
+    assert_eq!(
+        std::fs::read(bin.join("probation")).unwrap(),
+        std::fs::read(&copy).unwrap()
+    );
+    assert_eq!(
+        entries(&bin),
+        ["probation"],
+        "the copy's directory is removed"
+    );
+}
+
+/// security-5-5: a TMPDIR other users can rename entries in (0777, not sticky) is not trusted with the copy.
+#[test]
+fn a_shared_tmpdir_is_not_used_for_the_copy() {
+    let (dir, pkg, copy) = package_and_named_copy(0);
+    let shared = dir.path().join("shared");
+    make_dir(&shared, 0o777);
+    let out = staged_install(&dir, &pkg, &copy, &shared);
+    assert!(out.status.success(), "{}", said(&out));
+    let bin = dir.path().join("root/usr/local/bin");
+    assert!(
+        gh_args(&dir).contains(&format!("{}/.probation-stage.", bin.display())),
+        "gh read: {}",
+        gh_args(&dir)
+    );
+    assert!(
+        entries(&shared).is_empty(),
+        "nothing was put in the shared TMPDIR"
+    );
+}
+
+/// A private TMPDIR (also given relative, and with a refused install) holds the copy and is empty afterwards (code-review-5-3, sh).
+#[test]
+fn a_private_tmpdir_holds_the_copy_and_is_empty_afterwards() {
+    let (dir, pkg, copy) = package_and_named_copy(0);
+    let private = dir.path().join("private");
+    make_dir(&private, 0o700);
+    let out = staged_install(&dir, &pkg, &copy, &private);
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(
+        gh_args(&dir).contains(&format!("{}/probation-stage.", private.display())),
+        "gh read: {}",
+        gh_args(&dir)
+    );
+    assert!(entries(&private).is_empty(), "removed after an install");
+    // a relative TMPDIR keeps working
+    let (dir, pkg, copy) = package_and_named_copy(0);
+    make_dir(&dir.path().join("rel"), 0o700);
+    let out = staged_install(&dir, &pkg, &copy, Path::new("rel"));
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(
+        gh_args(&dir).contains("rel/probation-stage."),
+        "{}",
+        gh_args(&dir)
+    );
+    assert!(entries(&dir.path().join("rel")).is_empty());
+    // a refused install (gh exits 1) removes it too
+    let (dir, pkg, copy) = package_and_named_copy(1);
+    let private = dir.path().join("private");
+    make_dir(&private, 0o700);
+    let out = staged_install(&dir, &pkg, &copy, &private);
+    assert!(!out.status.success(), "{}", said(&out));
+    assert!(entries(&private).is_empty(), "removed after a refusal");
+}
+
+/// security-5-3: an executable FIFO is read once into the copy; gh and the install read the copy, not the FIFO.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_executable_fifo_binary_is_read_once_into_the_copy() {
+    let (dir, pkg, _) = package_and_named_copy(0);
+    let fifo = dir.path().join("fifo/probation");
+    std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bytes = std::fs::read(BINARY).unwrap();
+    // One writer, one open: a second read of the FIFO finds no writer and blocks, so `timeout` ends a run that reads it twice.
+    let path = fifo.clone();
+    std::thread::spawn(move || {
+        let _ = std::fs::write(&path, &bytes);
+    });
+    let mut cmd = Command::new("timeout");
+    cmd.args(["30", "bash"])
+        .arg(pkg.join("install-service.sh"))
+        .args(["install", "--dev-package", "--root"])
+        .arg(dir.path().join("root"))
+        .args(["--binary", fifo.to_str().unwrap(), "--source-digest", SHA40])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                dir.path().join("bin").display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .env("HOME", dir.path().join("home"));
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(
+        !gh_args(&dir).contains(fifo.to_str().unwrap()),
+        "gh read the FIFO itself: {}",
+        gh_args(&dir)
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("root/usr/local/bin/probation")).unwrap(),
+        std::fs::read(BINARY).unwrap()
+    );
+}
+
+/// code-review-5-5 (case L): a file that is not executable stays refused, with the named path in the message, whatever STAGE_DIR the
+/// environment carries (an inherited value must not make the install trust a copy).
+#[test]
+fn a_non_executable_binary_is_refused_even_with_stage_dir_in_the_environment() {
+    let (dir, pkg, copy) = package_and_named_copy(0);
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let preset = dir.path().join("preset");
+    let out = install_env(
+        &dir,
+        &pkg,
+        &["--dev-package", "--binary", &copy],
+        &[("STAGE_DIR", &preset)],
+    );
+    assert!(!out.status.success(), "{}", said(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains(&format!("no executable probation binary at '{copy}'")),
+        "{}",
+        said(&out)
+    );
+    assert!(!dir.path().join("root/usr/local/bin/probation").exists());
+}
+
+/// Runs `[ -x probe ]` through `wrap` (an argv prefix, so a namespace sees its own mounts): true when it is NOT executable.
+fn is_noexec(wrap: &[&str], probe: &Path) -> bool {
+    let mut cmd = match wrap.split_first() {
+        Some((first, rest)) => {
+            let mut c = Command::new(first);
+            c.args(rest).arg("bash");
+            c
+        }
+        None => Command::new("bash"),
+    };
+    !cmd.args(["-c", "[ -x \"$1\" ]", "_"])
+        .arg(probe)
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// install then upgrade of a script binary with TMPDIR = `nx`, a directory on a noexec mount.
+fn noexec_install_then_upgrade(
+    dir: &tempfile::TempDir,
+    pkg: &Path,
+    named: &str,
+    wrap: &[&str],
+    nx: &Path,
+) {
+    // The copy goes under TMPDIR only when no other user can rename entries in it (a default directory here is 0775).
+    std::fs::set_permissions(nx, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let probe = nx.join("x-probe");
+    std::fs::write(&probe, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        is_noexec(wrap, &probe),
+        "precondition: {} is not on a noexec mount here",
+        nx.display()
+    );
+    std::fs::remove_file(&probe).unwrap();
+    let installed = dir.path().join("root/usr/local/bin/probation");
+    for (action, version) in [("install", "v1"), ("upgrade", "v2")] {
+        let body = format!("#!/bin/sh\necho {version}\n");
+        std::fs::write(named, &body).unwrap();
+        let mut cmd = match wrap.split_first() {
+            Some((first, rest)) => {
+                let mut c = Command::new(first);
+                c.args(rest).arg("bash");
+                c
+            }
+            None => Command::new("bash"),
+        };
+        let out = cmd
+            .arg(pkg.join("install-service.sh"))
+            .args([action, "--root"])
+            .arg(dir.path().join("root"))
+            .args(["--binary", named, "--source-digest", SHA40])
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    dir.path().join("bin").display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .env("HOME", dir.path().join("home"))
+            .env("TMPDIR", nx)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{action} with a noexec TMPDIR: {}",
+            said(&out)
+        );
+        assert_eq!(std::fs::read(&installed).unwrap(), body.as_bytes());
+    }
+    assert!(
+        gh_args(dir).contains(&format!("{}/probation-stage.", nx.display())),
+        "the copy was made under the noexec TMPDIR: {}",
+        gh_args(dir)
+    );
+    assert!(entries(nx).is_empty(), "the copy is removed");
+}
+
+/// code-review-5-5: the copy sits under TMPDIR, and sudo sends it to a /tmp that CIS hardening mounts noexec; `[ -x copy ]` is false there,
+/// but nothing runs the copy, so install and upgrade must not refuse. /run/lock is a noexec tmpfs on Debian and Ubuntu (the precondition
+/// fails loudly on a host where it is not).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_noexec_tmpdir_does_not_refuse_install_or_upgrade_run_lock() {
+    let (dir, pkg, named) = package_and_named_copy(0);
+    let nx = tempfile::Builder::new()
+        .prefix("probation-nx")
+        .tempdir_in("/run/lock")
+        .unwrap();
+    noexec_install_then_upgrade(&dir, &pkg, &named, &[], nx.path());
+}
+
+/// The same inside an unprivileged user namespace (ubuntu-24.04 needs sysctl kernel.apparmor_restrict_unprivileged_userns=0, as the
+/// credential_temp job in cluster.yml sets; run with --include-ignored).
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs an unprivileged user namespace"]
+fn a_noexec_tmpdir_does_not_refuse_install_or_upgrade_userns() {
+    let (dir, pkg, named) = package_and_named_copy(0);
+    let nx = dir.path().join("nx");
+    std::fs::create_dir_all(&nx).unwrap();
+    let wrap = [
+        "unshare",
+        "-rm",
+        "sh",
+        "-c",
+        r#"m="$1"; shift; mount --bind "$m" "$m" && mount -o remount,bind,noexec "$m" && exec "$@""#,
+        "sh",
+        nx.to_str().unwrap(),
+    ];
+    noexec_install_then_upgrade(&dir, &pkg, &named, &wrap, &nx);
 }

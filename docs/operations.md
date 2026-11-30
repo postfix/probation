@@ -249,8 +249,8 @@ What the installer guarantees:
   missing or does not verify, unless `--allow-unverified` / `-NoVerify` is given (a loud warning). A package without the marker is checked
   softly when the tools are there. A binary named with `--binary` is verified only when you pin it with `--source-digest` (`-SourceDigest`);
   otherwise the installer says that its provenance is not checked. `--no-verify` (`-NoVerify`) warns for every binary and names a pin it
-  ignores. The binary is copied once into a private temporary directory (`TMPDIR`) and the hashes, `gh`, `cosign`, the upgrade's
-  `check-config` and the install all read that copy, so a file swapped after verification is not what gets installed. A package
+  ignores. The binary is copied once into a new private directory, and `gh`, `cosign`, the upgrade's
+  `check-config` and the install all read that copy (on Windows the hashes as well), so a file swapped after verification is not what gets installed. On Linux and macOS the directory is made under `TMPDIR` (default `/tmp`) when that is owned by root or by you and nobody else can rename files in it, and otherwise under the bin directory (the installer says so); an executable `--binary` that is a FIFO is read once, into the copy. On Windows the copy is made under `TMP`/`TEMP` (the system `Temp` when that is missing); it is refused unless it is the only file there and nobody but SYSTEM and the Administrators can reach it, the installed file must match its hash, and only that binary is installed. A package
   binary that is not executable, or a release package without one, is refused rather than replaced by a `probation` from the `PATH`
   (`--binary "$(command -v probation)"` installs that one on purpose). The Windows installer also requires `SHA256SUMS` and checks
   it before copying anything. Every binary also has a keyless cosign signature, the release asset

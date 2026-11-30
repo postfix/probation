@@ -567,12 +567,28 @@ IMG_PUSH = 'set -euo pipefail\necho "$GH_TOKEN" | docker login ghcr.io -u "$GITH
 BI_BUILD = "docker build -t localhost/probation:e2e .\ndocker build -t localhost/probation-server:e2e -f crates/probation-server/Dockerfile .\n"
 BI_SAVE = "docker save localhost/probation:e2e localhost/probation-server:e2e | gzip > images.tar.gz\nfirewall_id=\"$(docker image inspect -f '{{.Id}}' localhost/probation:e2e)\"\nserver_id=\"$(docker image inspect -f '{{.Id}}' localhost/probation-server:e2e)\"\n[[ \"$firewall_id\" =~ ^sha256:[0-9a-f]{64}$ && \"$server_id\" =~ ^sha256:[0-9a-f]{64}$ ]]\necho \"firewall-id=$firewall_id\" >> \"$GITHUB_OUTPUT\"\necho \"server-id=$server_id\" >> \"$GITHUB_OUTPUT\"\n"
 BI_STEPS = [
-    {"uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "with": {"persist-credentials": False}},
+    CHECKOUT,
     {"name": "Build the two images", "run": BI_BUILD},
     {"name": "Save the images and record their ids", "id": "save", "shell": "bash", "run": BI_SAVE},
-    {"uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", "id": "upload", "with": {"name": "images", "path": "images.tar.gz"}},
+    {"uses": UPLOAD_SHA, "id": "upload", "with": {"name": "images", "path": "images.tar.gz"}},
 ]
-DOCKER_IMAGE_CHANGE = re.compile(r"\bdocker\s+(image\s+)?(load|import|build|tag|pull|commit)\b|\bbuildx\b|\bcompose\b.*\bbuild\b|\bpodman\b")
+# security-5-6, -5-7, cr-5-6: e2e is an allowlist too (the same one round 4 gave build-images and `images`), so a second load, a deletion
+# (rmi, prune), a commit, an indirection (`D=docker; $D build`), a loader action or a skopeo copy cannot follow the id check. The ids are
+# checked again after the suite, so a rebuild during the run (compose after a deletion) fails the gate.
+DOWNLOAD_SHA = "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
+E2E_STEPS = [
+    {"uses": CHECKOUT["uses"], "with": {**CHECKOUT["with"], "fetch-depth": 0}},
+    {"name": "Require the built images artifact id", "shell": "bash", "env": {"IDS": IMG_ID}, "run": IMG_GUARD},
+    {"uses": DOWNLOAD_SHA, "with": {"artifact-ids": IMG_ID, "merge-multiple": True}},
+    {"name": "Load the images", "shell": "bash", "run": IMG_LOAD},
+    {"name": "Check the loaded image ids", "shell": "bash", "env": IMG_CHECK_ENV, "run": IMG_CHECK},
+    {"run": "npm ci --prefix tests/e2e --no-audit --no-fund"},
+    {"run": "npx --prefix tests/e2e playwright install --with-deps chromium"},
+    {"run": "node tests/e2e/harness/run.mjs --suite release", "env": {"E2E_PREBUILT": "1"}},
+    {"name": "Check the tested image ids", "shell": "bash", "env": IMG_CHECK_ENV, "run": IMG_CHECK},
+    {"uses": UPLOAD_SHA, "if": "always()", "with": {"name": "e2e-release", "path": "target/e2e/out", "if-no-files-found": "ignore"}},
+]
+DOCKER_IMAGE_CHANGE = re.compile(r"\bdocker\s+((image|container|system|builder)\s+)?(load|import|build|tag|pull|commit|rmi|rm|prune)\b|\bskopeo\b|\w=docker\b|\bbuildx\b|\bcompose\b.*\bbuild\b|\bpodman\b")
 bi = release.get("build-images") or {}
 bi_steps = bi.get("steps") or []
 need(bool(bi), "release.yml must have the job build-images (it builds the images `images` pushes, in a job without test tooling: security-3-2)")
@@ -615,6 +631,14 @@ need(not any(DOCKER_IMAGE_CHANGE.search(str(st.get("run", ""))) for st in (relea
 e2e_job_ = release.get("e2e") or {}
 e2e_run_ = [st for st in e2e_job_.get("steps") or [] if "run.mjs --suite release" in str(st.get("run", ""))]
 need(len(e2e_run_) == 1 and e2e_run_[0].get("env") == {"E2E_PREBUILT": "1"} and e2e_run_[0].get("run") == "node tests/e2e/harness/run.mjs --suite release", "release.yml job e2e must run the release suite once, with exactly E2E_PREBUILT: \"1\" (the harness builds no image: security-3-2)")
+# Exact job contexts (security-5-8, cr-5-6): no `container`, `services`, `defaults`, `env` or other key, and a GitHub-hosted runner, for the job that builds what
+# is published, the one that tests it and the one that pushes it; no workflow-level env or defaults reaches them; `images` downloads with a full-SHA action.
+for job_key, job_keys in (("build-images", {"needs", "runs-on", "timeout-minutes", "permissions", "outputs", "steps"}), ("e2e", {"needs", "runs-on", "timeout-minutes", "steps"}), ("images", {"needs", "runs-on", "permissions", "steps"})):
+    jk = release.get(job_key) or {}
+    need(set(jk) == job_keys and jk.get("runs-on") == "ubuntu-latest", f"release.yml job {job_key} must have exactly the keys {sorted(job_keys)} and runs-on: ubuntu-latest (no container, services, defaults, env or self-hosted runner) (security-5-8, code-review-5-6)")
+need(same(release_wf.get("env"), {"CARGO_TERM_COLOR": "always"}) and "defaults" not in release_wf, "release.yml workflow env must be exactly CARGO_TERM_COLOR: always and it must have no defaults: neither may reach the image jobs (code-review-5-6)")
+need(same(e2e_job_.get("steps"), E2E_STEPS), "release.yml job e2e must be exactly: the pinned checkout (fetch-depth 0), the artifact id guard, the pinned download, `Load the images`, `Check the loaded image ids`, npm ci, the Playwright install, the release suite (E2E_PREBUILT 1), `Check the tested image ids` and the pinned upload, with no other step, action or `if` (security-5-6, security-5-7, code-review-5-6)")
+need(img_steps_[1:2] and img_steps_[1].get("uses") == DOWNLOAD_SHA, "release.yml job images must download with actions/download-artifact pinned to its full commit SHA (security-5-8)")
 need("docker save" not in json.dumps(e2e_job_) and not any((st.get("with") or {}).get("name") == "images" for st in e2e_job_.get("steps") or []), "release.yml job e2e must not save or upload the images: build-images does (security-3-2)")
 # id-token: write exists only on the jobs that sign or attest (RC1-5).
 for job_name, job in release.items():

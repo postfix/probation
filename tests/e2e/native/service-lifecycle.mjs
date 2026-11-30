@@ -6,7 +6,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import net from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -170,7 +170,14 @@ export async function exercise(ctx) {
   const listen = `127.0.0.1:${port}`;
   const c = commands({ platform, scope, name, script: ctx.script, binary: ctx.binary, dirs, listen, uid: process.getuid?.() ?? 0 });
   const run = (argv, options) => sh(argv, options);
-  const must = (argv, what) => { const r = run(argv); expect(r.status === 0, `${what}: ${argv.join(" ")} -> ${r.status}: ${r.stdout}${r.stderr}`); return r; };
+  // security-4-5, code-review-5-3: the installer's private copy of the binary (probation-stage-*) is removed after every action, refused or not.
+  // Only Windows stages in a temp directory the harness can name (the PowerShell child inherits TEMP); install-service.sh is covered by tests/service_scripts.rs.
+  const noStageLeft = (what) => {
+    if (platform !== "win32") return;
+    const left = readdirSync(process.env.TEMP ?? tmpdir()).filter((entry) => entry.startsWith("probation-stage-"));
+    expect(left.length === 0, `${what}: the installer left its private copy behind: ${left.join(", ")}`);
+  };
+  const must = (argv, what) => { const r = run(argv); expect(r.status === 0, `${what}: ${argv.join(" ")} -> ${r.status}: ${r.stdout}${r.stderr}`); noStageLeft(what); return r; };
   const evidence = { manager: c.manager, platform, scope, steps: [] };
   const note = (step, detail) => { evidence.steps.push({ step, detail }); log(`${step}: ${detail}`); };
   const configFile = join(dirs.config, "config.toml");
@@ -189,6 +196,7 @@ export async function exercise(ctx) {
     const out = `${r.stdout}${r.stderr}`.replace(/\s+/g, " ");
     expect(r.status !== 0 && out.includes(text), `${what}: want a refusal naming "${text}", got ${r.status}: ${out.slice(-600)}`);
     expect(!existsSync(join(dirs.config, `.service-install-${name}`)), `${what}: the failed install left its install record behind`);
+    noStageLeft(what);
   };
 
   // 1. Install: files, modes, no start yet needed to judge them.
