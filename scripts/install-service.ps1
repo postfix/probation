@@ -239,6 +239,9 @@ function Assert-PackageHashes {
   $script:StageDir = Join-Path $temp ("probation-stage-" + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Path $script:StageDir | Out-Null
   Invoke-Native icacls @($script:StageDir, '/setowner', '*S-1-5-32-544')
+  # `/inheritance:r` strips only INHERITED ACEs and `/grant:r` replaces only the SIDs it names: an explicit ACE the directory was created with
+  # (service-windows run 46443406698: the elevated user's S-1-5-21-...-500) survives both. `/reset` drops every explicit ACE first.
+  Invoke-Native icacls @($script:StageDir, '/reset')
   Invoke-Native icacls @($script:StageDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
   $script:Staged = Join-Path $script:StageDir (Split-Path -Leaf $Binary)
   Copy-Item -LiteralPath $Binary -Destination $script:Staged
@@ -246,7 +249,7 @@ function Assert-PackageHashes {
   # security-5-4: TEMP may be shared (C:\Temp): until icacls ran, another user could add a file or an ACE here. Only the one copy, owned by
   # the Administrators with no other grant, is accepted, and its hash is what the install must produce.
   if (@(Get-ChildItem -LiteralPath $script:StageDir -Force).Count -ne 1) { Die "$script:StageDir holds more than the copy of ${Binary}: set TMP and TEMP to a directory only administrators can write, then run this again" }
-  if ($violation = Get-DaclViolation $script:StageDir) { Die "the private copy of $Binary is not private ($violation): set TMP and TEMP to a directory only administrators can write, then run this again" }
+  if ($violation = Get-DaclViolation $script:StageDir) { Die "the private copy of $Binary is not private ($violation): set TMP and TEMP to a directory only administrators can write, then run this again`n$(& icacls $script:StageDir $script:Staged | Out-String)" }
   $script:StagedHash = (Get-FileHash -LiteralPath $script:Staged -Algorithm SHA256).Hash
   if ($NoVerify) {
     Write-Warning "verification of $Binary is DISABLED (-NoVerify): its hashes, attestation and signature are NOT checked$(if ($SourceDigest) { "; the pin -SourceDigest $SourceDigest is NOT checked" })"

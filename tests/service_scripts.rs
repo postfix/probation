@@ -2546,11 +2546,115 @@ fn noexec_install_then_upgrade(
 #[test]
 fn a_noexec_tmpdir_does_not_refuse_install_or_upgrade_run_lock() {
     let (dir, pkg, named) = package_and_named_copy(0);
-    let nx = tempfile::Builder::new()
-        .prefix("probation-nx")
-        .tempdir_in("/run/lock")
-        .unwrap();
+    // Declared after `dir`, so it is dropped (and unmounted) before `dir` removes its tree.
+    let nx = NoexecDir::new(&dir, &noexec_candidate());
     noexec_install_then_upgrade(&dir, &pkg, &named, &[], nx.path());
+}
+
+/// The directory whose mount is tried first (a seam: the branch tests point it elsewhere).
+fn noexec_candidate() -> PathBuf {
+    std::env::var_os("PROBATION_TEST_NOEXEC_CANDIDATE")
+        .map_or_else(|| PathBuf::from("/run/lock"), PathBuf::from)
+}
+
+/// A directory on a noexec mount: a directory inside `candidate` when that is noexec (/run/lock on Debian), else a tmpfs this test
+/// mounts itself with `sudo -n mount` (GitHub's ubuntu runners have passwordless sudo but an exec /run/lock) and unmounts on drop.
+/// Neither works: it panics, never skips.
+struct NoexecDir {
+    path: PathBuf,
+    mounted: bool,
+    _own: Option<tempfile::TempDir>,
+}
+
+impl NoexecDir {
+    fn new(dir: &tempfile::TempDir, candidate: &Path) -> NoexecDir {
+        if noexec_mount_needed(candidate) {
+            return NoexecDir::mount(dir);
+        }
+        let own = tempfile::Builder::new()
+            .prefix("probation-nx")
+            .tempdir_in(candidate)
+            .unwrap();
+        NoexecDir {
+            path: own.path().to_path_buf(),
+            mounted: false,
+            _own: Some(own),
+        }
+    }
+
+    fn mount(dir: &tempfile::TempDir) -> NoexecDir {
+        let path = dir.path().join("nx-mount");
+        std::fs::create_dir(&path).unwrap();
+        let id = |flag: &str| {
+            let out = Command::new("id").arg(flag).output().unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let opts = format!(
+            "noexec,nosuid,nodev,size=8m,mode=0700,uid={},gid={}",
+            id("-u"),
+            id("-g")
+        );
+        let out = Command::new("sudo")
+            .args(["-n", "mount", "-t", "tmpfs", "-o", &opts, "tmpfs"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "precondition: the candidate directory is not on a noexec mount and `sudo -n mount` failed: {}",
+            said(&out)
+        );
+        NoexecDir {
+            path,
+            mounted: true,
+            _own: None,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for NoexecDir {
+    fn drop(&mut self) {
+        if self.mounted {
+            let _ = Command::new("sudo")
+                .args(["-n", "umount"])
+                .arg(&self.path)
+                .status();
+        }
+    }
+}
+
+/// True when `candidate` is not a noexec mount (so the test must mount its own).
+fn noexec_mount_needed(candidate: &Path) -> bool {
+    let probe = tempfile::Builder::new()
+        .prefix("probation-nx-probe")
+        .tempdir_in(candidate)
+        .ok()
+        .map(|d| {
+            let f = d.path().join("x");
+            std::fs::write(&f, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            !is_noexec(&[], &f)
+        });
+    probe.unwrap_or(true)
+}
+
+/// Branch selection: an ordinary directory (or one that cannot be written) is not noexec, so the test mounts its own tmpfs.
+#[cfg(target_os = "linux")]
+#[test]
+fn noexec_mount_is_needed_only_where_the_candidate_is_not_noexec() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        noexec_mount_needed(dir.path()),
+        "an exec directory needs a mount"
+    );
+    assert!(
+        noexec_mount_needed(&dir.path().join("missing")),
+        "an unwritable candidate needs a mount"
+    );
 }
 
 /// The same inside an unprivileged user namespace (ubuntu-24.04 needs sysctl kernel.apparmor_restrict_unprivileged_userns=0, as the

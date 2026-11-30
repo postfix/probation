@@ -135,6 +135,16 @@ assert.ok(verify.includes("Get-DaclViolation $script:StageDir") && verify.includ
 assert.ok(ps1.slice(ps1.indexOf("function Install-BinaryFiles")).includes("-ne $script:StagedHash"), "the installed target must hold the staged bytes (security-5-4)");
 // code-review-5-3: the runtime harness (service-windows) checks that no stage directory is left after any action.
 assert.ok(readFileSync(join(here, "service-lifecycle.mjs"), "utf8").includes('startsWith("probation-stage-")'), "the lifecycle harness checks for a left-over stage directory (code-review-5-3)");
+// security-5-4 (service-windows run 46443406698): an ACE for the elevated user (S-1-5-21-...-500) survived `/inheritance:r /grant:r` on the stage
+// (`/inheritance:r` strips only INHERITED ACEs and `/grant:r` replaces only the named SIDs), so the stage's own DACL is reset to inherited-only
+// first; a refusal prints the stage's icacls listing. Only a Windows run checks the behaviour; this pins the order.
+{
+  const at = verify.indexOf("New-Item -ItemType Directory -Path $script:StageDir");
+  const stage = verify.slice(at, verify.indexOf("Get-DaclViolation $script:StageDir"));
+  const reset = stage.indexOf("'/reset'"), strip = stage.indexOf("'/inheritance:r'");
+  assert.ok(at > 0 && reset > 0 && reset < strip && stage.includes("$script:StageDir, '/reset'"), "the stage's explicit ACEs are reset before inheritance is removed and the two grants added (security-5-4)");
+  assert.ok(verify.includes("icacls $script:StageDir $script:Staged | Out-String"), "a refused stage prints its icacls listing (security-5-4)");
+}
 // security-3-5: a -Binary outside the package is verified when pinned and said to be unchecked when not.
 assert.ok(verify.includes("if (-not $shipped -and -not $SourceDigest)") && !verify.includes("if (-not $shipped) { return }"), "a pinned -Binary outside the package is verified, an unpinned one is said unchecked (security-3-5)");
 assert.ok(verify.includes("elseif ($shipped) { Join-Path $Here 'probation.sigstore.json' }"), "the package's cosign bundle is the fallback only for the shipped binary (security-3-5)");
