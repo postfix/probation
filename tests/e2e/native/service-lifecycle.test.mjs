@@ -120,9 +120,14 @@ assert.ok(ps1.includes('$releaseIdentity = "^https://github\\.com/" + [regex]::E
 assert.ok(verify.includes('; the pin -SourceDigest $SourceDigest is NOT checked'), "-NoVerify names an ignored -SourceDigest (security-4-3)");
 assert.ok(!verify.includes("of probation.exe") && verify.includes('Say "Verified the attestation of $Binary ($pinned)"') && verify.includes('Say "Verified the cosign signature of $Binary"'), "the ps1 verify messages name the binary that was checked (code-review-4-3)");
 // security-4-5: one private copy is hashed, verified, checked and installed.
-assert.ok(verify.includes('Copy-Item -LiteralPath $Binary -Destination $script:Staged') && verify.includes("& gh attestation verify $script:Staged") && verify.includes("$script:Staged 2>$null"), "gh and cosign verify the staged copy (security-4-5)");
+assert.ok(verify.includes("[IO.File]::Open($script:Staged, [IO.FileMode]::CreateNew") && !verify.includes('Copy-Item -LiteralPath $Binary') && verify.includes("& gh attestation verify $script:Staged") && verify.includes("$script:Staged 2>$null"), "gh and cosign verify the staged copy (security-4-5)");
 assert.ok(ps1.includes('$source = $script:Staged') && !ps1.includes('$source = if ($file -eq $Binary)') && upgradeBlock().includes("Test-Config $script:Staged") && !upgradeBlock().includes("Test-Config $Binary"), "the install and the upgrade's check read the staged copy (security-4-5)");
-assert.ok(ps1.includes("Remove-Item -LiteralPath $script:StageDir -Recurse -Force"), "the staged copy is removed at the end (security-4-5)");
+{
+  const fin = ps1.slice(ps1.lastIndexOf("} finally {")).replace(/#.*$/gm, "");
+  assert.ok(fin.includes("[IO.Directory]::Delete($script:StageDir, $false)") && fin.includes("Test-Reparse $script:StageDir") && !fin.includes("-Recurse"), "the staged copy is removed at the end, never recursively and never through a link (security-4-5, security-6-7)");
+  const iTemp = verify.indexOf("Join-Path $env:SystemRoot 'Temp'");
+  assert.ok(iTemp > 0 && iTemp < verify.indexOf("GetTempPath()") && verify.indexOf("$script:StageDir = $stage") > verify.indexOf("New-Item -ItemType Directory -Path $stage"), "the stage is made under SystemRoot\\Temp before TEMP, and StageDir is set only after New-Item (security-6-7)");
+}
 // security-5-1: the finally reads the stage variables, so they are set before the try even when the action never stages (uninstall).
 assert.ok(ps1.indexOf("$script:StageDir = $null") > 0 && ps1.indexOf("$script:StageDir = $null") < ps1.indexOf("\ntry {"), "the stage variables are set before the try whose finally reads them (security-5-1)");
 // security-5-2: only the verified, staged binary is installed; no directory listing feeds the copy.
@@ -131,7 +136,7 @@ assert.ok(ps1.indexOf("$script:StageDir = $null") > 0 && ps1.indexOf("$script:St
   assert.ok(!files.includes("Get-PackageFiles") && files.includes("$source = $script:Staged") && files.split("Copy-Item -LiteralPath $source").length === 2, "Install-BinaryFiles installs only the staged binary (security-5-2)");
 }
 // security-5-4: the stage must hold exactly the one private copy, its hash is recorded, and the installed target must match it.
-assert.ok(verify.includes("Get-DaclViolation $script:StageDir") && verify.includes("$script:StagedHash = (Get-FileHash -LiteralPath $script:Staged") && verify.includes("Join-Path $env:SystemRoot 'Temp'"), "the stage is checked for strangers and hashed, and a missing TEMP falls back to the system Temp (security-5-4)");
+assert.ok(verify.includes("Assert-PrivateStage $script:StageDir") && verify.includes("$script:StagedHash = (Get-FileHash -LiteralPath $script:Staged") && verify.includes("Join-Path $env:SystemRoot 'Temp'"), "the stage is checked for strangers and hashed, and a missing TEMP falls back to the system Temp (security-5-4)");
 assert.ok(ps1.slice(ps1.indexOf("function Install-BinaryFiles")).includes("-ne $script:StagedHash"), "the installed target must hold the staged bytes (security-5-4)");
 // code-review-5-3: the runtime harness (service-windows) checks that no stage directory is left after any action.
 assert.ok(readFileSync(join(here, "service-lifecycle.mjs"), "utf8").includes('startsWith("probation-stage-")'), "the lifecycle harness checks for a left-over stage directory (code-review-5-3)");
@@ -139,11 +144,18 @@ assert.ok(readFileSync(join(here, "service-lifecycle.mjs"), "utf8").includes('st
 // (`/inheritance:r` strips only INHERITED ACEs and `/grant:r` replaces only the named SIDs), so the stage's own DACL is reset to inherited-only
 // first; a refusal prints the stage's icacls listing. Only a Windows run checks the behaviour; this pins the order.
 {
-  const at = verify.indexOf("New-Item -ItemType Directory -Path $script:StageDir");
-  const stage = verify.slice(at, verify.indexOf("Get-DaclViolation $script:StageDir"));
-  const reset = stage.indexOf("'/reset'"), strip = stage.indexOf("'/inheritance:r'");
-  assert.ok(at > 0 && reset > 0 && reset < strip && stage.includes("$script:StageDir, '/reset'"), "the stage's explicit ACEs are reset before inheritance is removed and the two grants added (security-5-4)");
-  assert.ok(verify.includes("icacls $script:StageDir $script:Staged | Out-String"), "a refused stage prints its icacls listing (security-5-4)");
+  const at = verify.indexOf("New-Item -ItemType Directory -Path $stage");
+  assert.ok(at > 0 && verify.slice(at).includes("Set-PrivateAcl $script:StageDir"), "the stage is made private through Set-PrivateAcl (security-5-4, security-6-10)");
+  const helper = ps1.slice(ps1.indexOf("function Set-PrivateAcl"), ps1.indexOf("function Assert-PrivateStage"));
+  const reset = helper.indexOf("'/reset'"), strip = helper.indexOf("'/inheritance:r'");
+  assert.ok(helper.indexOf("'/setowner'") > 0 && helper.indexOf("'/setowner'") < reset && reset < strip, "Set-PrivateAcl sets the owner, resets every explicit ACE, then removes inheritance and adds the two grants (security-5-4, security-6-10)");
+  const npd = ps1.slice(ps1.indexOf("function New-ProtectedDirectory"), ps1.indexOf("function Add-Record"));
+  assert.ok(npd.split("Set-PrivateAcl $Path").length === 3 && !npd.includes("'/inheritance:r'"), "both branches of New-ProtectedDirectory use Set-PrivateAcl, never a bare /inheritance:r (security-6-10)");
+  const priv = ps1.slice(ps1.indexOf("function Assert-PrivateStage"), ps1.indexOf("function New-ProtectedDirectory"));
+  assert.ok(priv.includes("Get-DaclViolation $Dir @('S-1-5-18', 'S-1-5-32-544')") && priv.includes("icacls $Dir (Join-Path $Dir (Split-Path -Leaf $Binary)) | Out-String"), "the stage allows SYSTEM and the Administrators only and a refusal prints its icacls listing (security-5-4, security-6-8)");
+  const inst = ps1.slice(ps1.indexOf("function Install-BinaryFiles"), ps1.indexOf("function Set-PreshutdownTimeout"));
+  const iNew = inst.indexOf('(Get-FileHash -LiteralPath "$target.new"');
+  assert.ok(iNew > 0 && iNew < inst.indexOf("Move-Item") && inst.slice(iNew, inst.indexOf("Move-Item")).includes('Remove-Item -LiteralPath "$target.new"') && !inst.includes("foreach"), "the staged bytes are hashed beside the target before the rename and removed on a mismatch (security-6-9)");
 }
 // security-3-5: a -Binary outside the package is verified when pinned and said to be unchecked when not.
 assert.ok(verify.includes("if (-not $shipped -and -not $SourceDigest)") && !verify.includes("if (-not $shipped) { return }"), "a pinned -Binary outside the package is verified, an unpinned one is said unchecked (security-3-5)");
