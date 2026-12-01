@@ -142,22 +142,53 @@ try {
     reset();
     const bin = join(scratch, "probation.exe");
     const victim = join(scratch, "victim"); mkdirSync(victim); writeFileSync(join(victim, "sentinel.txt"), "keep");
-    const full = ["install", "-ConfigDir", join(scratch, "none"), "-Binary", bin, "-NoVerify"];
+    const binDir = join(scratch, "bin");
+    const full = ["install", "-ConfigDir", join(scratch, "none"), "-BinDir", binDir, "-Binary", bin, "-NoVerify"];
     // a directory this run did not create is never removed, and a link planted inside it is not followed (Windows PowerShell 5.1's -Recurse would).
-    // Planted in EVERY root the script could stage in, on every platform, so a script that stages elsewhere is red for this reason (code-review-7-1);
-    // the cleanup runs whatever fails, so a persistent host does not stop the next run at mkdirSync (code-review-7-5).
-    const roots = [join(sysroot, "Temp"), scratch];
-    const planted = (root) => join(root, "probation-stage-smoketest");
+    // Planted in EVERY root and under EVERY name the script could stage under, on every platform, so a script that stages elsewhere is red for
+    // this reason (code-review-7-1): <SystemRoot>\Temp and the bin directory (probation-stage-<guid>, which the driver makes "smoketest"), plus
+    // <BinDir>\s, the short name the bin-directory fallback tries first (code-review-9-5). A <BinDir>\s that holds two files is not a leftover to
+    // remove, so the fallback takes the guid name. Whichever stage name is tried, CreateDirectoryW / New-Item says it already exists.
+    // Inside the bin directory the real Get-DaclViolation (win32) refuses a link or a file owned by another account before any stage is made, so
+    // there the planted entries are plain and owned by the Administrators; off Windows the verdict is a stub and a link is planted as well.
+    // The cleanup runs whatever fails, so a persistent host does not stop the next run at mkdirSync (code-review-7-5).
+    const cleanRoot = join(scratch, "sysroot-finally");
+    const own = (path) => { if (!posix) assert.equal(spawnSync("icacls", [path, "/setowner", "*S-1-5-32-544"]).status, 0, `finally: ${path} is owned by the Administrators`); };
+    const binStage = join(binDir, "probation-stage-smoketest"), binShort = join(binDir, "s");
+    const planted = [join(sysroot, "Temp", "probation-stage-smoketest"), join(scratch, "probation-stage-smoketest"), join(cleanRoot, "Temp", "probation-stage-smoketest"), binStage, binShort];
     try {
-      for (const root of roots) { mkdirSync(planted(root)); symlinkSync(victim, join(planted(root), "j"), process.platform === "win32" ? "junction" : undefined); }
-      runDriver("finally", null, { ok: false, phrase: "probation-stage-smoketest", fullArgs: full });
-      assert.ok(existsSync(join(victim, "sentinel.txt")), "the target of a planted link survives the finally (security-6-7)");
-      for (const root of roots) assert.ok(existsSync(planted(root)), `a stage directory this run did not create is left alone: ${root} (security-6-7)`);
-    } finally {
-      for (const root of roots) {   // remove the link itself (cmd rmdir never follows a junction), then the directory
-        if (posix) rmSync(join(planted(root), "j"), { force: true }); else spawnSync("cmd", ["/c", "rmdir", join(planted(root), "j")]);
-        rmSync(planted(root), { recursive: true, force: true });
+      // the bin directory exists and is private before the run, as an earlier install leaves it: the run then reaches the planted names
+      runDriver("finally-prep", "New-ProtectedDirectory $BinDir; 'CASE-OK'", { ok: true, phrase: "CASE-OK" });
+      mkdirSync(join(cleanRoot, "Temp"), { recursive: true });
+      for (const dir of planted) {
+        mkdirSync(dir);
+        if (dir === binShort) for (const f of ["a", "b"]) { writeFileSync(join(dir, f), "keep"); own(join(dir, f)); }
+        else if (dir !== binStage || posix) symlinkSync(victim, join(dir, "j"), process.platform === "win32" ? "junction" : undefined);
+        if (dir.startsWith(binDir)) own(dir);
       }
+      const survives = (why) => {
+        assert.ok(existsSync(join(victim, "sentinel.txt")), `${why}: the target of a planted link survives the finally (security-6-7)`);
+        for (const dir of planted) assert.ok(existsSync(dir), `${why}: a stage directory this run did not create is left alone: ${dir} (security-6-7)`);
+        assert.ok(existsSync(join(binShort, "a")) && existsSync(join(binShort, "b")), `${why}: a <BinDir>\\s that holds two files is kept, not taken for a leftover (code-review-9-5)`);
+      };
+      // (a) the system Temp as the host has it: it is the stage root where it passes, the bin directory where it does not (win32: C:\Windows\Temp on a hosted runner)
+      reset();
+      runDriver("finally", null, { ok: false, phrase: "already exists", fullArgs: full });
+      survives("finally");
+      // (b) the bin-directory fallback, forced: the Temp is loosened on win32, the verdict stubbed elsewhere
+      reset();
+      const loose = join(cleanRoot, "Temp");
+      if (!posix) for (const argv of [["/setowner", "*S-1-5-32-544"], ["/grant", "*S-1-5-32-545:(OI)(CI)(DC)"]]) assert.equal(spawnSync("icacls", [loose, ...argv]).status, 0, "finally-bindir: the Temp is loosened");
+      const stubs = posix ? `function Get-StageParentRisk { 'forced' }\nfunction Assert-Trusted {}\nfunction Get-DaclViolation { $null }\n${NPD}` : "";
+      const out = runDriver("finally-bindir", null, { ok: false, phrase: "already exists", fullArgs: full, stubs, sysroot: cleanRoot });
+      assert.ok(out.includes("cannot hold the private copy"), `finally-bindir: the run took the bin-directory fallback (${out})`);
+      survives("finally-bindir");
+    } finally {
+      for (const dir of planted) {   // remove the link itself (cmd rmdir never follows a junction), then the directory
+        if (posix) rmSync(join(dir, "j"), { force: true }); else if (existsSync(join(dir, "j"))) spawnSync("cmd", ["/c", "rmdir", join(dir, "j")]);
+        rmSync(dir, { recursive: true, force: true });
+      }
+      rmSync(binDir, { recursive: true, force: true }); rmSync(cleanRoot, { recursive: true, force: true });
     }
     if (posix) {
       // the stage this run makes is under SystemRoot\Temp, not TEMP, and the finally removes it (no Get-Acl off Windows: the run ends at the DACL check)
