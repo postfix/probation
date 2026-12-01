@@ -859,6 +859,11 @@ for line in re.findall(r"uses:\s*(\S+)", release_text_):
     need(line.startswith("./.github/workflows/") or re.search(r"@[0-9a-f]{40}$", line) is not None, f"release.yml: action not pinned to a commit SHA: {line} (security-6-2)")
 for u in uses_values(release_wf):
     need(u.startswith("./.github/workflows/") or re.search(r"@[0-9a-f]{40}$", u) is not None, f"release.yml: action not pinned to a commit SHA: {u} (security-6-2)")
+# security-8-4: the local-workflow exemption is for job-level calls only; a step's `uses: ./.github/workflows/...` loads a local action nothing here checks.
+for job in ((release_wf or {}).get("jobs") or {}).values():
+    for step in (job.get("steps") or []) if isinstance(job, dict) else []:
+        if isinstance(step, dict) and "uses" in step:
+            need(re.search(r"@[0-9a-f]{40}$", str(step["uses"])) is not None, f"release.yml: step action not pinned to a commit SHA: {step['uses']} (security-8-4)")
 for forbidden in ["continue-on-error", "client_cert", "TWINE_CERT", "TWINE_CLIENT_CERT", "--cert", "NPM_TOKEN", "PYPI_TOKEN", "TWINE_PASSWORD",
                   "NODE_TLS_REJECT_UNAUTHORIZED", "NATIVE_PINS_FILE", "curl ", "wget ", "Invoke-WebRequest", "releases/latest", "E2E_TUNNEL", "NATIVE_RENDEZVOUS", "secrets.", "vars.", "NATIVE_E2E", "secrets:"]:
     need(forbidden not in text, f"workflow must not contain {forbidden}")

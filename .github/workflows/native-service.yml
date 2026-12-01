@@ -225,9 +225,11 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/record"
           sw_vers | tee "$RUNNER_TEMP/record/sw_vers.txt"
+          ls -lde /private/tmp /private / | tee "$RUNNER_TEMP/record/tmp-acl.txt"
           man launchd.plist | col -b > "$RUNNER_TEMP/record/launchd.plist.5.txt"
           man launchctl | col -b > "$RUNNER_TEMP/record/launchctl.1.txt"
           grep -n "SuccessfulExit\|ExitTimeOut\|ThrottleInterval\|Umask" "$RUNNER_TEMP/record/launchd.plist.5.txt"
+      # TMPDIR is dropped as plain sudo drops it: the installer then stages in /tmp (/private/tmp), not in the runner's /var/folders (code-review-8-3).
       - name: Native lifecycle from the package (LaunchDaemon)
         env:
           E2E_SERVICE_SCOPE: system
@@ -238,7 +240,7 @@ jobs:
           E2E_SERVICE_SOURCE_DIGEST: ${{ github.sha }}
         run: |
           pkg=$(echo "$RUNNER_TEMP"/pkg/probation-*)
-          sudo -E env "PATH=$PATH" "E2E_SERVICE_PACKAGE=$pkg" node tests/e2e/native/service-lifecycle-run.mjs
+          sudo -E env -u TMPDIR "PATH=$PATH" "E2E_SERVICE_PACKAGE=$pkg" node tests/e2e/native/service-lifecycle-run.mjs
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:

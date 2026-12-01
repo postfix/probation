@@ -139,6 +139,32 @@ function Get-DaclViolation([string]$Path, [string[]]$Allowed) {
   return $null
 }
 
+# security-8-1: a directory this script creates is private from its first instant. CreateDirectoryW gets the final descriptor (owner the
+# Administrators; SYSTEM and the Administrators only, protected), so no inherited grant ever applies to it and no handle opened before
+# icacls ran can keep one. It fails when the path exists (the .NET overloads would return silently).
+function New-PrivateDirectory([string]$Path) {
+  if (-not ('ProbationDir' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class ProbationDir {
+  [StructLayout(LayoutKind.Sequential)] struct SecurityAttributes { public int Length; public IntPtr Descriptor; public bool Inherit; }
+  [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out IntPtr sd, IntPtr size);
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateDirectoryW(string path, ref SecurityAttributes sa);
+  [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr p);
+  public static void Create(string path) {
+    IntPtr sd;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", 1, out sd, IntPtr.Zero)) throw new System.ComponentModel.Win32Exception();
+    try {
+      SecurityAttributes sa = new SecurityAttributes(); sa.Length = Marshal.SizeOf(sa); sa.Descriptor = sd;
+      if (!CreateDirectoryW(path, ref sa)) throw new System.ComponentModel.Win32Exception();
+    } finally { LocalFree(sd); }
+  }
+}
+'@
+  }
+  [ProbationDir]::Create($Path)
+}
+
 # Owner the Administrators, then EVERY explicit ACE dropped (`/inheritance:r` strips only inherited ones and `/grant:r` replaces only the
 # SIDs it names: service-windows run 46443406698), then SYSTEM and the Administrators only (security-6-10). Then the directory is looked at
 # again: a file another account created before the DACL was final (under the old DACL, or the parent's that /reset briefly restores)
@@ -158,11 +184,12 @@ function Assert-PrivateStage([string]$Dir) {
 
 # security-7-1, security-7-3: a stage parent is trusted only when no account but SYSTEM, the Administrators and TrustedInstaller can
 # rename the stage or any directory above it (a rename needs DELETE on the entry or delete-child on its parent, whatever the entry's own
-# ACL says) or list the parent itself (so nobody can find the stage's name before Set-PrivateAcl ran), and none of them is a link.
-# $null when that holds, else the nearest offending directory and why.
+# ACL says) or list the parent itself (the stage is private from creation, so its name gives nothing; the list rule keeps it out of view),
+# and none of them is a link. Inherit-only entries are skipped on purpose: they reach only new children, and the stage is created with its
+# final descriptor (security-8-1). $null when that holds, else the nearest offending directory and why.
 function Get-StageParentRisk([string]$Parent) {
   $rename = [int][Security.AccessControl.FileSystemRights]'Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership' -bor 0x10000000   # and GENERIC_ALL
-  $mask = $rename -bor [int][Security.AccessControl.FileSystemRights]::ListDirectory
+  $mask = $rename -bor [int][Security.AccessControl.FileSystemRights]::ListDirectory -bor 0x80000000   # and GENERIC_READ (security-8-2)
   for ($dir = Get-Item -LiteralPath $Parent -Force; $dir; $dir = $dir.Parent) {
     if (($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return "$($dir.FullName) is a link" }
     $acl = Get-Acl -LiteralPath $dir.FullName
@@ -193,9 +220,9 @@ function New-ProtectedDirectory([string]$Path) {
   $parent = Split-Path -Parent $Path
   if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-ProtectedDirectory $parent }
   Assert-Trusted $parent
-  New-Item -ItemType Directory -Path $Path | Out-Null
+  New-PrivateDirectory $Path
   $Created.Add($Path)
-  Set-PrivateAcl $Path
+  if ($violation = Get-DaclViolation $Path) { Die "$Path changed while it was being protected ($violation): remove what another account made in it, then run this again" }
   Assert-Trusted $Path
 }
 
@@ -274,7 +301,7 @@ function Assert-PackageHashes {
   # check and the install all read that copy. $Binary still names it in messages and decides $shipped and the bundle.
   # security-6-7, security-7-1, security-7-3: the stage is made in the system Temp only when Get-StageParentRisk finds that nobody else
   # can list it or rename anything in it or above it; otherwise under the bin directory, the install target, which whoever could reach
-  # the copy there can already write (as install-service.sh falls back to its bin directory). StageDir is set only once New-Item made it,
+  # the copy there can already write (as install-service.sh falls back to its bin directory). StageDir is set only once New-PrivateDirectory made it,
   # so the finally never removes a directory this run did not create; directories made only for the stage are removed by the finally.
   $temp = Join-Path $env:SystemRoot 'Temp'
   $risk = if (Test-Path -LiteralPath $temp -PathType Container) { Get-StageParentRisk $temp } else { "$temp is missing" }
@@ -286,19 +313,24 @@ function Assert-PackageHashes {
     $temp = $BinDir
   }
   $stage = Join-Path $temp ("probation-stage-" + [guid]::NewGuid().ToString('N'))
-  New-Item -ItemType Directory -Path $stage | Out-Null
+  # security-8-1: private from creation (New-PrivateDirectory); an inherit-only grant on the parent never reaches it. StageDir is set only
+  # once this run made it, so the finally never removes a directory this run did not create.
+  New-PrivateDirectory $stage
   $script:StageDir = $stage
-  # `/inheritance:r` strips only INHERITED ACEs and `/grant:r` replaces only the SIDs it names: an explicit ACE the directory was created with
-  # (service-windows run 46443406698: the elevated user's S-1-5-21-...-500) survives both. Set-PrivateAcl `/reset`s it first.
-  Set-PrivateAcl $script:StageDir
+  if ($violation = Get-DaclViolation $stage @('S-1-5-18', 'S-1-5-32-544')) { Die "$stage changed while it was being protected ($violation): refusing" }
   $script:Staged = Join-Path $script:StageDir (Split-Path -Leaf $Binary)
   # CreateNew: a file another account created here before icacls ran is refused, never reused (a handle it holds keeps write access).
   $in = [IO.File]::OpenRead($Binary)
   try { $out = [IO.File]::Open($script:Staged, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None) } catch { $in.Dispose(); Die "cannot create $script:Staged ($($_.Exception.Message)): another account may have written into the private directory before it was protected; refusing" }
   try { $in.CopyTo($out) } finally { $out.Dispose(); $in.Dispose() }
+  # security-8-3: held open until the finally (others may read, nobody may write or delete it). While a file below them is open, NTFS refuses
+  # to rename the stage or any directory above it, so the copy gh, cosign, Test-Config and the install read cannot be swapped by renaming a
+  # parent another account controls (a bin directory under C:\, say), wherever the stage is. A swap before this line is refused by
+  # Assert-PrivateStage (owner and grants of what is there).
+  $script:StagePin = [IO.File]::Open($script:Staged, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
   Set-FileOwner $script:Staged
-  # security-5-4: until Set-PrivateAcl ran, an account with create rights in the parent (Users, in the system Temp) could add an entry here. Only the one copy, owned by
-  # the Administrators with no other grant, is accepted, and its hash is what the install must produce.
+  # security-5-4, security-8-1: the stage is private from creation; only the one copy, owned by the Administrators with no other grant, is
+  # accepted, and its hash is what the install must produce.
   Assert-PrivateStage $script:StageDir
   $script:StagedHash = (Get-FileHash -LiteralPath $script:Staged -Algorithm SHA256).Hash
   if ($NoVerify) {
@@ -519,7 +551,7 @@ function Invoke-InstallRollback {
 
 # Set before the try: the finally reads them, and an action that never stages (uninstall, a refusal before staging) must not fail on an
 # unset variable under Set-StrictMode (security-5-1).
-$script:StageDir = $null; $script:Staged = $null; $script:StagedHash = $null; $script:StageMadeDirs = @()
+$script:StageDir = $null; $script:StagePin = $null; $script:Staged = $null; $script:StagedHash = $null; $script:StageMadeDirs = @()
 try {
 switch ($Action) {
   'install' {
@@ -604,6 +636,7 @@ switch ($Action) {
   }
 }
 } finally {
+  if ($script:StagePin) { $script:StagePin.Dispose(); $script:StagePin = $null }
   # Only what this run made: the one copy, then the directory, which must then be empty. Never recursive: Windows PowerShell 5.1's
   # Remove-Item -Recurse follows a junction planted inside and deletes its target's contents (security-6-7).
   if ($script:StageDir -and (Test-Path -LiteralPath $script:StageDir) -and -not (Test-Reparse $script:StageDir)) {

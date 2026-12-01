@@ -257,9 +257,12 @@ ensure_account() {
   if id -u "$SERVICE_USER" >/dev/null 2>&1; then return 0; fi
   say "Creating the '$SERVICE_USER' service account"
   if [ "$PLATFORM" = macos ]; then
-    local id=299 taken # the 200-400 range is for daemon accounts; take the first free one
+    local id=299 taken users groups # the 200-400 range is for daemon accounts; take the first free one
     # Listed once and matched without a pipe: `… | grep -qx` under pipefail reports a taken id as free when grep's early exit SIGPIPEs awk.
-    taken="$(dscl . -list /Users UniqueID | awk '{print $2}'; dscl . -list /Groups PrimaryGroupID | awk '{print $2}')" || die "cannot list the user and group ids with dscl"
+    # Two assignments: a substitution of two pipelines reports only the last one's status, so a failed /Users listing would pass (code-review-8-4).
+    users="$(dscl . -list /Users UniqueID | awk '{print $2}')" || die "cannot list the user ids with dscl"
+    groups="$(dscl . -list /Groups PrimaryGroupID | awk '{print $2}')" || die "cannot list the group ids with dscl"
+    taken="$users"$'\n'"$groups"
     while grep -qx "$id" <<<"$taken"; do id=$((id - 1)); done
     dscl . -create "/Groups/$SERVICE_USER"
     dscl . -create "/Groups/$SERVICE_USER" PrimaryGroupID "$id"

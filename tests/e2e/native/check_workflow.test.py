@@ -624,6 +624,7 @@ round6_mutations = {
     "release.yml: e2e job env E2E_FIREWALL_IMAGE with a non-ghcr value (security-6-4)": (rel_edit("e2e", "    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    env:\n      E2E_FIREWALL_IMAGE: localhost/other:e2e\n"), "release.yml job e2e must have exactly the keys"),
     "release.yml: a quoted \"uses\" key at @v4 (security-7-4)": (good_release.replace("uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262", '"uses": actions/checkout@v4', 1), "release.yml: action not pinned to a commit SHA: actions/checkout@v4"),
     "release.yml: `uses :` with a space at @v4 (security-7-4)": (good_release.replace("uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "uses : actions/checkout@v4", 1), "release.yml: action not pinned to a commit SHA: actions/checkout@v4"),
+    "release.yml: a test step with a local workflow uses (security-8-4)": (rel_edit("test", "uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "uses: ./.github/workflows/x"), "release.yml: step action not pinned to a commit SHA: ./.github/workflows/x"),
 }
 for name, (release_text, wanted) in round6_mutations.items():
     assert release_text != good_release, f"{name}: mutation changed nothing"

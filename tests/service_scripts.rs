@@ -3085,3 +3085,48 @@ ensure_account"#,
         "recorded: {recorded}"
     );
 }
+
+/// code-review-8-4: `$(dscl /Users | awk; dscl /Groups | awk) || die` saw only the /Groups status, so a failed /Users listing left every user
+/// id out of the taken list and the account could get a UID that is already in use.
+#[test]
+fn a_failed_macos_user_listing_refuses_the_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = dir.path().join("recorded");
+    let dscl = dir.path().join("dscl");
+    std::fs::write(
+        &dscl,
+        format!(
+            r#"#!/bin/sh
+case "$*" in
+  ". -list /Users UniqueID") echo "dscl: cannot list" >&2; exit 1 ;;
+  ". -list /Groups PrimaryGroupID") echo "_g 1" ;;
+  *) echo "$*" >> {} ;;
+esac
+"#,
+            rec.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&dscl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = format!(
+        r#"set -euo pipefail
+say() {{ :; }}; die() {{ echo "$*" >&2; exit 1; }}; id() {{ return 1; }}
+PLATFORM=macos SCOPE=system STAGING=0 SERVICE_USER=_probation
+PATH="{}:$PATH"
+eval "$(sed -n '/^ensure_account() {{/,/^}}/p' {SCRIPT})"
+ensure_account"#,
+        dir.path().display()
+    );
+    let out = Command::new("bash").args(["-c", &script]).output().unwrap();
+    assert!(!out.status.success(), "{}", said(&out));
+    assert!(
+        said(&out).contains("cannot list the user ids"),
+        "{}",
+        said(&out)
+    );
+    assert!(
+        !rec.exists(),
+        "an account was created: {}",
+        std::fs::read_to_string(&rec).unwrap_or_default()
+    );
+}
