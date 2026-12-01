@@ -8,7 +8,12 @@ name: Native package clients
 # run's throwaway service key, through a pinned, checksum-verified cloudflared. By default that is a quick
 # tunnel (no account, no secret). When the repository secret CLOUDFLARE_TUNNEL_TOKEN and the variable
 # NATIVE_TUNNEL_HOSTNAME are both set (D33), it is the user's named tunnel instead, which routes that hostname
-# to http://localhost:8787 (the proxy's fixed port); one of the two alone fails the job. Only the real-server
+# to http://localhost:8787 (the proxy's fixed port); one of the two alone fails the job. In named mode the routes
+# come from the user's Cloudflare dashboard, not from this repository: the tunnel's only route there must be
+# <NATIVE_TUNNEL_HOSTNAME> to http://localhost:8787, plus the catch-all 404. cloudflared on the runner serves every
+# route the account lists, so any extra hostname, path or service would expose another loopback listener of the
+# real stack on the runner, and "exposes only the policy snapshot" would no longer hold. The job does not check
+# the routes (security-10-5). Only the real-server
 # job holds the secret, and release.yml passes it to this workflow by name. Runs of the named tunnel share one
 # concurrency group (a second connector on the tunnel would take half its traffic) and queue, never cancel. The jobs meet through run artifacts
 # (tests/e2e/native/rendezvous.mjs), every wait bounded: `native-handshake-<attempt>` from the server job,

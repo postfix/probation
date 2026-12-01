@@ -19,9 +19,13 @@ import { SNAPSHOT_PATH, startSnapshotProxy } from "../native/snapshot-proxy.mjs"
 //   NATIVE_REMOTE_EXPECT       job labels that must have reached the server (default linux-x64,darwin-arm64,win32-x64)
 //   NATIVE_REMOTE_DEADLINE_S   hard deadline for the whole wait (default 3600)
 //   CLOUDFLARE_TUNNEL_TOKEN    with NATIVE_TUNNEL_HOSTNAME (both or neither): run a named tunnel (D33) to https://<hostname> instead of a
-//                              quick tunnel; the user's tunnel routes that hostname to http://localhost:8787 (NAMED_TUNNEL_PORT)
+//                              quick tunnel; the user's tunnel routes that hostname to http://localhost:8787 (NAMED_TUNNEL_PORT).
+//                              The tunnel's only route in the Cloudflare dashboard must be <NATIVE_TUNNEL_HOSTNAME> to
+//                              http://localhost:8787, plus the catch-all 404: cloudflared serves every route the account lists, so
+//                              any extra route would expose another loopback listener of the real stack on the runner. This
+//                              scenario does not check the routes (security-10-5).
 //   E2E_TUNNEL=stub            test seam: no tunnel, the proxy's own http address is the "tunnel" (local checks only)
-export const meta = { id: "E2E-publishing-native-remote", title: "real policy server behind a quick tunnel for the native jobs", suites: [], stack: "own" };
+export const meta = { id: "E2E-publishing-native-remote", title: "real policy server behind a Cloudflare tunnel (quick, or the named tunnel of D33) for the native jobs", suites: [], stack: "own" };
 
 const NPM_PORT = 43111;
 
@@ -38,6 +42,13 @@ export function namedTunnel(env = process.env) {
     throw new Error(`the named tunnel needs both or neither: ${token ? "CLOUDFLARE_TUNNEL_TOKEN (secret) is set but NATIVE_TUNNEL_HOSTNAME (variable) is not" : "NATIVE_TUNNEL_HOSTNAME (variable) is set but CLOUDFLARE_TUNNEL_TOKEN (secret) is not"}`);
   }
   return { token, hostname };
+}
+
+/// namedTunnel, read once: the token then leaves this process's environment, so no child but cloudflared (TUNNEL_TOKEN) gets it (security-10-6).
+export function takeNamedTunnel(env = process.env) {
+  const named = namedTunnel(env);
+  delete env.CLOUDFLARE_TUNNEL_TOKEN;
+  return named;
 }
 
 // One cloudflared launch. Rejects with an error that carries the last output (`tail`) and the exit code (`code`).
@@ -77,9 +88,8 @@ const RETRY_WAITS_MS = [20_000, 40_000, 80_000, 160_000, 300_000, 300_000, 300_0
 const isRateLimit = (error) => error.code === 1 && /quick tunnel provisioning failed with status 429/.test(error.tail ?? "");
 
 // `sleep` and `log` are test seams: the retry waits and the retry log lines.
-export async function openTunnel(proxyPort, dir, { sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log = () => {} } = {}) {
+export async function openTunnel(proxyPort, dir, { sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log = () => {}, named = namedTunnel() } = {}) {
   if (process.env.E2E_TUNNEL === "stub") return { url: `http://127.0.0.1:${proxyPort}`, stop() {} };
-  const named = namedTunnel();
   if (named) return launchTunnel(proxyPort, dir, named); // no 429 retry: that is the quick tunnel's rate limit
   for (let attempt = 1; ; attempt++) {
     try {
@@ -107,7 +117,7 @@ export default async function nativeRemote(h) {
   const result = (ok, message) => writeFileSync(join(dir, "result.json"), `${JSON.stringify({ ok, message })}\n`);
   let proxy, tunnel;
   try {
-    const named = namedTunnel(); // a half-configured named tunnel fails here, before the stack is built
+    const named = takeNamedTunnel(); // a half-configured named tunnel fails here, before the stack is built
     const catalog = await setupRealCatalog(h, { npmPort: NPM_PORT, keyName: "native-remote-service" });
     proxy = await startSnapshotProxy({
       key: catalog.key, labels, ...(named && { port: NAMED_TUNNEL_PORT }),
@@ -116,7 +126,7 @@ export default async function nativeRemote(h) {
         return { status: answer.status, contentType: answer.headers["content-type"], body: answer.bytes };
       },
     });
-    tunnel = await openTunnel(proxy.port, dir, { log: h.log });
+    tunnel = await openTunnel(proxy.port, dir, { log: h.log, named });
     await h.waitFor("the tunnel answers the snapshot probe with the key", async () => (await probe(tunnel.url, catalog.key, "linux-server")) === 200, { timeout: 120_000, every: 3_000 });
     writeFileSync(join(dir, "handshake.json"), `${JSON.stringify({ status: "ready", url: tunnel.url, key: catalog.key, npmId: catalog.npmId, pypiId: catalog.pypiId, npmPort: NPM_PORT, hiddenName: catalog.hiddenName })}\n`, { mode: 0o600 });
     h.log("handshake written; waiting for the native jobs to finish");

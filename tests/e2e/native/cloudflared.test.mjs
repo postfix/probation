@@ -4,8 +4,9 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import http from "node:http";
-import { NAMED_TUNNEL_PORT, openTunnel } from "../scenarios/publishing-native-remote.mjs";
+import { NAMED_TUNNEL_PORT, openTunnel, takeNamedTunnel } from "../scenarios/publishing-native-remote.mjs";
 import { defaultDownload, downloadUrl, installVerified, loadPin, redirectAllowed, sha256Of } from "./cloudflared.mjs";
 
 const scratch = process.env.NATIVE_TEST_SCRATCH;
@@ -173,6 +174,21 @@ const callsOf = (sdir) => Number(readFileSync(join(sdir, "calls"), "utf8"));
   assert.equal(seen.argv.at(-1), "run", "the named tunnel runs by token, with no --url");
   assert.ok(!seen.argv.some((a) => a.includes(token) || a === "--token" || a === "--url"), "the token is never in argv");
   assert.ok(!up.logs.join("\n").includes(token), "nor in the log");
+  // security-10-6: the scenario reads the settings once, and the token then leaves its environment, so no child but cloudflared gets it.
+  const taken = { ...named };
+  assert.deepEqual(takeNamedTunnel(taken), { token, hostname: "e2e.example.com" }, "takeNamedTunnel returns the settings");
+  assert.ok(!("CLOUDFLARE_TUNNEL_TOKEN" in taken), "and removes the token from the environment it read");
+  assert.equal(takeNamedTunnel({}), null, "no tunnel configured: the quick tunnel");
+  assert.throws(() => takeNamedTunnel({ CLOUDFLARE_TUNNEL_TOKEN: token }), /both or neither/);
+  const scenarioText = readFileSync(fileURLToPath(new URL("../scenarios/publishing-native-remote.mjs", import.meta.url)), "utf8");
+  assert.ok(scenarioText.includes("takeNamedTunnel()") && scenarioText.indexOf("takeNamedTunnel()") < scenarioText.indexOf("setupRealCatalog(h"), "the token is taken out of the environment before the stack is built");
+  assert.match(scenarioText, /openTunnel\(proxy\.port, dir, \{ log: h\.log, named \}\)/, "and handed to openTunnel");
+  // openTunnel takes the already-read settings, so the token need not be in process.env.
+  const handed = await tunnelWith(sdir, `${prologue(sdir)}${record} say(2, "INF Registered tunnel connection connIndex=0"); setInterval(() => {}, 1000);`, { named: { token, hostname: "e2e.example.com" } }, {});
+  handed.tunnel?.stop();
+  assert.equal(handed.tunnel?.url, "https://e2e.example.com", `resolved: ${handed.err?.message}`);
+  assert.equal(seenOf().tunnelToken, token, "a handed-over token reaches cloudflared in TUNNEL_TOKEN with none in the environment");
+  assert.equal(seenOf().legacy, null);
   // A failure that echoes the token: the token is redacted from the tail, the rest stays, and a 429 line is not retried here.
   rmSync(join(sdir, "calls"));
   const failed = await tunnelWith(sdir, `${prologue(sdir)}say(2, "ERR bad token ${token} status 429"); say(2, "ERR quick tunnel provisioning failed with status 429"); process.exit(1);`, {}, named);

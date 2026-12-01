@@ -708,6 +708,9 @@ with tempfile.TemporaryDirectory(dir=scratch) as d:
         "tunnel token not given as TUNNEL_TOKEN (D33)": ("--remote-scenario", scenario_text.replace("TUNNEL_TOKEN: named.token", "TUNNEL_TOKEN_UNUSED: 1", 1)),
         "tunnel token left in the child's own name (D33)": ("--remote-scenario", scenario_text.replace("CLOUDFLARE_TUNNEL_TOKEN: _token, ...inherited", "...inherited", 1)),
         "tunnel token not redacted from the tail (D33)": ("--remote-scenario", scenario_text.replace('if (named) tail = tail.split(named.token).join("***");', "", 1)),
+        "tunnel token env deletion dropped (security-10-6)": ("--remote-scenario", scenario_text.replace("delete env.CLOUDFLARE_TUNNEL_TOKEN;", "", 1)),
+        "tunnel token taken after the stack is built (security-10-6)": ("--remote-scenario", scenario_text.replace("const named = takeNamedTunnel();", "const named = namedTunnel();", 1)),
+        "tunnel settings not handed to openTunnel (security-10-6)": ("--remote-scenario", scenario_text.replace("{ log: h.log, named })", "{ log: h.log })", 1)),
         "named tunnel port constant dropped (D33)": ("--remote-scenario", scenario_text.replace("const NAMED_TUNNEL_PORT", "const OTHER_PORT", 1)),
     }
     originals = {"--rendezvous": rendezvous_text, "--cloudflared-js": cloudflared_text, "--remote-scenario": scenario_text}
@@ -718,6 +721,7 @@ with tempfile.TemporaryDirectory(dir=scratch) as d:
         if code == 0:
             failed.append(f"code: {name}")
             print(f"BYPASS: {name}")
+        if "security-10-6" in name: extra_checks.append(name)  # counted into the pinned total
     # SEC3: the hashed requirements must pin exactly the PIN_* versions, every line with a hash.
     good_requirements = (here / "ci-requirements.txt").read_text(encoding="utf-8")
     bad_requirements = {

@@ -262,6 +262,10 @@ need("env: { ...inherited, TUNNEL_TOKEN: named.token }" in scenario and "CLOUDFL
 need("--token" not in scenario and "named.token" not in scenario.replace("TUNNEL_TOKEN: named.token", "").replace("named.token).join", ""), "publishing-native-remote.mjs must not put the tunnel token in argv or anywhere but TUNNEL_TOKEN and the tail redaction")
 need('tail.split(named.token).join("***")' in scenario, "publishing-native-remote.mjs must redact the tunnel token from the output tail")
 need("const NAMED_TUNNEL_PORT" in scenario.replace("export ", ""), "publishing-native-remote.mjs must keep the named tunnel's fixed port")
+# security-10-6: the token is read once and leaves the harness environment before the stack is built (no docker compose or other child inherits it),
+# then goes to openTunnel as an argument.
+need("delete env.CLOUDFLARE_TUNNEL_TOKEN;" in scenario and "takeNamedTunnel()" in scenario and scenario.index("takeNamedTunnel()") < scenario.index("setupRealCatalog(h"), "publishing-native-remote.mjs must delete CLOUDFLARE_TUNNEL_TOKEN from the environment (takeNamedTunnel) before it builds the stack")
+need("{ log: h.log, named })" in scenario and "named = namedTunnel() } = {}" in scenario, "publishing-native-remote.mjs must hand the already-read tunnel settings to openTunnel")
 fetcher = option("--cloudflared-js", root / "tests/e2e/native/cloudflared.mjs").read_text(encoding="utf-8")
 need("expected: pin.sha256" in fetcher and "downloadUrl(pin)" in fetcher, "cloudflared.mjs must download the pinned version and verify the pinned checksum")
 
