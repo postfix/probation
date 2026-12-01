@@ -6,7 +6,7 @@
   "check_workflow.test.py": 426,
   "client-host.test.mjs": 28,
   "clients.test.mjs": 513,
-  "cloudflared.test.mjs": 35,
+  "cloudflared.test.mjs": 49,
   "conan-fake.test.mjs": 36,
   "crlf.test.py": 9,
   "dockerfile.test.mjs": 48,

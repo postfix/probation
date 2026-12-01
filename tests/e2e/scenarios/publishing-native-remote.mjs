@@ -22,15 +22,15 @@ export const meta = { id: "E2E-publishing-native-remote", title: "real policy se
 
 const NPM_PORT = 43111;
 
-export function openTunnel(proxyPort, dir) {
-  if (process.env.E2E_TUNNEL === "stub") return Promise.resolve({ url: `http://127.0.0.1:${proxyPort}`, stop() {} });
+// One cloudflared launch. Rejects with an error that carries the last output (`tail`) and the exit code (`code`).
+function launchTunnel(proxyPort, dir) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.env.CLOUDFLARED, ["tunnel", "--no-autoupdate", "--protocol", "http2", "--url", `http://127.0.0.1:${proxyPort}`], { stdio: ["ignore", "pipe", "pipe"] });
     writeFileSync(join(dir, "cloudflared.pid"), `${child.pid}\n`);
     // The last ~40 lines (at most 8 KiB) of combined output, so a failure says why cloudflared stopped.
     let tail = "";
-    const withTail = (message) => `${message}\n--- cloudflared output (last lines) ---\n${tail}`;
-    const timer = setTimeout(() => { child.kill(); reject(new Error(withTail("cloudflared printed no tunnel address in 90 s"))); }, 90_000);
+    const fail = (message, code) => reject(Object.assign(new Error(`${message}\n--- cloudflared output (last lines) ---\n${tail}`), { tail, code }));
+    const timer = setTimeout(() => { child.kill(); fail("cloudflared printed no tunnel address in 90 s"); }, 90_000);
     const seen = (chunk) => {
       tail = `${tail}${chunk}`.split("\n").slice(-41).join("\n").slice(-8192);
       const found = chunk.toString().match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/);
@@ -39,8 +39,27 @@ export function openTunnel(proxyPort, dir) {
     child.stdout.on("data", seen);
     child.stderr.on("data", seen);
     // "close", not "exit": by then the pipes are drained, so the last output is in the tail.
-    child.on("close", (code) => { clearTimeout(timer); reject(new Error(withTail(`cloudflared exited ${code} before the tunnel was up`))); });
+    child.on("close", (code) => { clearTimeout(timer); fail(`cloudflared exited ${code} before the tunnel was up`, code); });
   });
+}
+
+// Quick-tunnel provisioning is rate limited (HTTP 429 from the Tunnelstore); that, and only that, is retried.
+const RETRY_WAITS_MS = [20_000, 40_000, 80_000];
+const isRateLimit = (error) => error.code === 1 && /quick tunnel provisioning failed with status 429/.test(error.tail ?? "");
+
+// `sleep` and `log` are test seams: the retry waits and the retry log lines.
+export async function openTunnel(proxyPort, dir, { sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log = () => {} } = {}) {
+  if (process.env.E2E_TUNNEL === "stub") return { url: `http://127.0.0.1:${proxyPort}`, stop() {} };
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await launchTunnel(proxyPort, dir);
+    } catch (error) {
+      if (!isRateLimit(error)) throw error;
+      if (attempt > RETRY_WAITS_MS.length) { error.message += `\n(gave up after ${attempt} attempts)`; throw error; }
+      log(`quick tunnel rate limited (429); retry ${attempt} of ${RETRY_WAITS_MS.length} in ${RETRY_WAITS_MS[attempt - 1] / 1000} s`);
+      await sleep(RETRY_WAITS_MS[attempt - 1]);
+    }
+  }
 }
 
 const probe = (url, key, label) => new Promise((resolve) => {
@@ -65,7 +84,7 @@ export default async function nativeRemote(h) {
         return { status: answer.status, contentType: answer.headers["content-type"], body: answer.bytes };
       },
     });
-    tunnel = await openTunnel(proxy.port, dir);
+    tunnel = await openTunnel(proxy.port, dir, { log: h.log });
     await h.waitFor("the tunnel answers the snapshot probe with the key", async () => (await probe(tunnel.url, catalog.key, "linux-server")) === 200, { timeout: 120_000, every: 3_000 });
     writeFileSync(join(dir, "handshake.json"), `${JSON.stringify({ status: "ready", url: tunnel.url, key: catalog.key, npmId: catalog.npmId, pypiId: catalog.pypiId, npmPort: NPM_PORT, hiddenName: catalog.hiddenName })}\n`, { mode: 0o600 });
     h.log("handshake written; waiting for the native jobs to finish");

@@ -64,20 +64,70 @@ rmSync(dir, { recursive: true, force: true });
   for (const s of sockets) s.destroy();
   await new Promise((r) => server.close(r));
 }
+// openTunnel with a portable stub: CLOUDFLARED is node itself and NODE_OPTIONS=--require <stub.cjs> makes node run the stub
+// (print, keep state, exit) before it treats `tunnel` as a script, so the same code runs on Linux, macOS and Windows.
+const tunnelWith = async (sdir, stubSource, extra = {}) => {
+  const stub = join(sdir, "stub.cjs");
+  writeFileSync(stub, stubSource);
+  const saved = { CLOUDFLARED: process.env.CLOUDFLARED, NODE_OPTIONS: process.env.NODE_OPTIONS };
+  process.env.CLOUDFLARED = process.execPath;
+  process.env.NODE_OPTIONS = `--require ${JSON.stringify(stub)}`;
+  const delays = []; const logs = [];
+  try {
+    const out = await openTunnel(1, sdir, { sleep: async (ms) => { delays.push(ms); }, log: (m) => logs.push(m), ...extra }).then((tunnel) => ({ tunnel }), (err) => ({ err }));
+    return { ...out, delays, logs };
+  } finally {
+    for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  }
+};
+// Stub prologue: `calls` counts the launches in a file; say() writes synchronously (a piped stdout is async on Windows).
+const prologue = (sdir) => `const fs = require("fs"); const st = ${JSON.stringify(join(sdir, "calls"))};
+const calls = (fs.existsSync(st) ? Number(fs.readFileSync(st, "utf8")) : 0) + 1; fs.writeFileSync(st, String(calls));
+const say = (fd, t) => fs.writeSync(fd, t + "\\n");\n`;
+const RATE = `say(2, "2026-12-01T00:00:00Z ERR quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed"); process.exit(1);`;
+const callsOf = (sdir) => Number(readFileSync(join(sdir, "calls"), "utf8"));
+
 // A cloudflared that dies before the tunnel is up: the rejection carries the tail of what it printed (bounded), after the old message.
-if (process.platform !== "win32") {
+{
   const sdir = mkdtempSync(join(scratch, "cf-tail-"));
-  const stub = join(sdir, "cloudflared");
-  writeFileSync(stub, `#!/bin/sh\ni=1\nwhile [ $i -le 100 ]; do echo "filler line $i"; i=$((i+1)); done\necho "ERR failed to dial edge: boom-recognisable" >&2\nexit 1\n`, { mode: 0o755 });
-  const previous = process.env.CLOUDFLARED;
-  process.env.CLOUDFLARED = stub;
-  const err = await openTunnel(1, sdir).catch((e) => e);
-  if (previous === undefined) delete process.env.CLOUDFLARED; else process.env.CLOUDFLARED = previous;
+  const { err } = await tunnelWith(sdir, `${prologue(sdir)}for (let i = 1; i <= 100; i++) say(1, "filler line " + i); say(2, "ERR failed to dial edge: boom-recognisable"); process.exit(1);`);
   assert.match(err.message, /^cloudflared exited 1 before the tunnel was up/, "the old message stays the prefix");
   assert.match(err.message, /boom-recognisable/, "the last output line reaches the error");
   assert.match(err.message, /filler line 100/, "the lines before it too");
-  assert.doesNotMatch(err.message, /filler line 1\n/, "only the last ~40 lines are kept");
+  assert.doesNotMatch(err.message, /filler line 1\r?\n/, "only the last ~40 lines are kept");
   assert.ok(err.message.length < 9000, "the tail is bounded");
+  rmSync(sdir, { recursive: true, force: true });
+}
+// A 429 from quick-tunnel provisioning is retried with a growing wait; any other failure is not.
+{
+  const sdir = mkdtempSync(join(scratch, "cf-retry-"));
+  const ok = `say(1, "INF +-----+ https://rate-ok-1.trycloudflare.com"); setInterval(() => {}, 1000);`;
+  // 429 on the first 2 calls, then a tunnel: resolved after 2 retries, waits 20 s and 40 s, each retry logged with its attempt number.
+  const won = await tunnelWith(sdir, `${prologue(sdir)}if (calls <= 2) { ${RATE} } ${ok}`);
+  won.tunnel?.stop();
+  assert.equal(won.tunnel?.url, "https://rate-ok-1.trycloudflare.com", `resolved: ${won.err?.message}`);
+  assert.equal(callsOf(sdir), 3, "two failures and one success");
+  assert.deepEqual(won.delays, [20_000, 40_000], "bounded growing backoff");
+  assert.match(won.logs.join("\n"), /retry 1\b.*\n.*retry 2\b/s, "each retry is logged with its attempt number");
+  // 429 on every call: gives up after 3 retries (4 launches) and says how many attempts were made, keeping the old prefix and the tail.
+  rmSync(join(sdir, "calls"));
+  const lost = await tunnelWith(sdir, `${prologue(sdir)}${RATE}`);
+  assert.equal(callsOf(sdir), 4, "the first launch plus 3 retries");
+  assert.deepEqual(lost.delays, [20_000, 40_000, 80_000]);
+  assert.match(lost.err.message, /^cloudflared exited 1 before the tunnel was up/, "old prefix");
+  assert.match(lost.err.message, /status 429/, "the tail");
+  assert.match(lost.err.message, /4 attempts/, "the attempt count");
+  // Any other output fails at once, with no wait.
+  rmSync(join(sdir, "calls"));
+  const other = await tunnelWith(sdir, `${prologue(sdir)}say(2, "ERR failed to dial edge: boom"); process.exit(1);`);
+  assert.equal(callsOf(sdir), 1, "no retry for another failure");
+  assert.deepEqual(other.delays, []);
+  assert.match(other.err.message, /^cloudflared exited 1 before the tunnel was up/);
+  // A 429 line with another exit code is not the rate limit either.
+  rmSync(join(sdir, "calls"));
+  const code2 = await tunnelWith(sdir, `${prologue(sdir)}say(2, "status 429: [10000] Tunnelstore request failed"); process.exit(2);`);
+  assert.equal(callsOf(sdir), 1, "exit code 2 is not retried");
+  assert.match(code2.err.message, /exited 2/);
   rmSync(sdir, { recursive: true, force: true });
 }
 console.log("cloudflared.test: ok");
