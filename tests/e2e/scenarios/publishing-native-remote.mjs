@@ -49,19 +49,24 @@ function launchTunnel(proxyPort, dir, named) {
       ? spawn(process.env.CLOUDFLARED, ["tunnel", "--no-autoupdate", "--protocol", "http2", "run"], { stdio: ["ignore", "pipe", "pipe"], env: { ...inherited, TUNNEL_TOKEN: named.token } })
       : spawn(process.env.CLOUDFLARED, ["tunnel", "--no-autoupdate", "--protocol", "http2", "--url", `http://127.0.0.1:${proxyPort}`], { stdio: ["ignore", "pipe", "pipe"] });
     writeFileSync(join(dir, "cloudflared.pid"), `${child.pid}\n`);
-    // The last ~40 lines (at most 8 KiB) of combined output, so a failure says why cloudflared stopped.
-    let tail = "";
-    const fail = (message, code) => reject(Object.assign(new Error(`${message}\n--- cloudflared output (last lines) ---\n${tail}`), { tail, code }));
+    // The last ~40 lines (at most 8 KiB) of each stream, stdout's then stderr's, so a failure says why cloudflared stopped. The
+    // streams are kept apart because the two pipes' chunks arrive in either order (on Windows a stderr line came in before the
+    // stdout lines printed ahead of it), and in one combined tail the later stream's lines would push the other's last lines out.
+    const tails = { stdout: "", stderr: "" };
+    const fail = (message, code) => {
+      const tail = `${tails.stdout}${tails.stderr}`;
+      reject(Object.assign(new Error(`${message}\n--- cloudflared output (last lines) ---\n${tail}`), { tail, code }));
+    };
     const timer = setTimeout(() => { child.kill(); fail("cloudflared printed no tunnel address in 90 s"); }, 90_000);
-    const seen = (chunk) => {
-      tail = `${tail}${chunk}`;
+    const seen = (stream) => (chunk) => {
+      let tail = `${tails[stream]}${chunk}`;
       if (named) tail = tail.split(named.token).join("***"); // the tail is the only place cloudflared's output can reach a log
-      tail = tail.split("\n").slice(-41).join("\n").slice(-8192);
+      tails[stream] = tail.split("\n").slice(-41).join("\n").slice(-8192);
       const found = named ? /Registered tunnel connection/.test(chunk.toString()) && { 0: `https://${named.hostname}` } : chunk.toString().match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/);
       if (found) { clearTimeout(timer); resolve({ url: found[0], stop: () => child.kill() }); }
     };
-    child.stdout.on("data", seen);
-    child.stderr.on("data", seen);
+    child.stdout.on("data", seen("stdout"));
+    child.stderr.on("data", seen("stderr"));
     // "close", not "exit": by then the pipes are drained, so the last output is in the tail.
     child.on("close", (code) => { clearTimeout(timer); fail(`cloudflared exited ${code} before the tunnel was up`, code); });
   });

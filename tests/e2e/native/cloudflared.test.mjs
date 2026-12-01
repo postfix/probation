@@ -101,6 +101,17 @@ const callsOf = (sdir) => Number(readFileSync(join(sdir, "calls"), "utf8"));
   assert.ok(err.message.length < 9000, "the tail is bounded");
   rmSync(sdir, { recursive: true, force: true });
 }
+// stdout and stderr are two pipes whose chunks arrive in either order: on Windows the stderr line above came in before the stdout lines
+// printed ahead of it, and those then pushed it out of a combined tail (Native package clients 46722846520, win32 job 142912671801).
+// Printing it first makes that order the usual one here too; stdout's lines arriving later must not push stderr's last line out.
+{
+  const sdir = mkdtempSync(join(scratch, "cf-order-"));
+  const { err } = await tunnelWith(sdir, `${prologue(sdir)}say(2, "ERR failed to dial edge: boom-first"); for (let i = 1; i <= 100; i++) say(1, "filler line " + i); process.exit(1);`);
+  assert.match(err.message, /boom-first/, "the stderr line survives the stdout lines that arrive after it");
+  assert.match(err.message, /filler line 100/, "and stdout's last line is kept too");
+  assert.doesNotMatch(err.message, /filler line 1\r?\n/, "each stream keeps only its last ~40 lines");
+  rmSync(sdir, { recursive: true, force: true });
+}
 // A 429 from quick-tunnel provisioning is retried with a growing wait; any other failure is not.
 {
   const sdir = mkdtempSync(join(scratch, "cf-retry-"));
