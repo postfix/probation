@@ -49,6 +49,13 @@ try {
   // fake and Assert-Trusted (Get-Acl) is a no-op: that proves control flow, paths and the calls made. The ACL effects themselves are
   // asserted only where icacls is real (the hosted win32 jobs); a win32 run takes the driver's cases below with no fake.
   const posix = process.platform !== "win32";
+  // Assert-Trusted refuses a parent owned by anyone but SYSTEM, the Administrators or TrustedInstaller. On a clean machine C:\ProgramData etc. are;
+  // the runner's scratch directory is owned by runneradmin (S-1-5-21-...-500), so the driver gives it to the Administrators first (hosted run
+  // 46590390036). The installer's own check is not weakened.
+  if (!posix) {
+    const own = spawnSync("icacls", [scratch, "/setowner", "*S-1-5-32-544", "/C"], { encoding: "utf8" });
+    assert.equal(own.status, 0, `the scratch directory is handed to the Administrators (${own.stdout}${own.stderr})`);
+  }
   const cut = original.indexOf("# ---- actions");
   assert.ok(cut > 0, "the script still has its `# ---- actions` marker");
   const sysroot = posix ? join(scratch, "sysroot") : process.env.SystemRoot;
@@ -92,10 +99,11 @@ try {
   {
     reset();
     const existing = join(scratch, "pre"); mkdirSync(existing);
+    if (!posix) assert.equal(spawnSync("icacls", [existing, "/setowner", "*S-1-5-32-544"]).status, 0, "the pre-created directory is owned by the Administrators, as a trusted one is");
     const fresh = join(scratch, "fresh");
     runDriver("protected-dir", `New-ProtectedDirectory '${existing}'; New-ProtectedDirectory '${fresh}'; 'CASE-OK'`, { ok: true, phrase: "CASE-OK" });
     const calls = readLog().split("\n").filter(Boolean);
-    for (const dir of [existing, fresh]) {
+    for (const dir of posix ? [existing, fresh] : []) {   // the calls are recorded only by the fake icacls; on win32 the explicit-ace case below shows the effect
       const mine = calls.filter((c) => c.startsWith(`${dir} `));
       const at = (flag) => mine.findIndex((c) => c.includes(flag));
       assert.ok(at("/setowner") === 0 && at("/reset") === 1 && at("/inheritance:r") === 2, `${dir}: setowner, reset, then inheritance:r (security-6-10): ${mine.join(" | ")}`);
