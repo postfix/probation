@@ -607,6 +607,29 @@ for name, rust_text in rust_mutations.items():
     elif "FAIL " not in out or "Traceback" in out:
         failed.append(name)
         print(f"CRASH (not a clean FAIL): {name}: {out[-300:]}")
+# Round 6, card 7 (security-6-1 to -6-4): each vector must be refused for its own reason, so the message is matched, not just the exit code.
+EXTRA_JOB = "\n  extra:\n    needs: [release, e2e, native, tag-guard]\n    runs-on: ubuntu-latest\n    permissions:\n      packages: write\n    steps:\n      - run: docker build -t ghcr.io/postfix/probation:x . && docker push ghcr.io/postfix/probation:x\n"
+ATTEST_UNPINNED = "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2"
+DL_PINNED = "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0"
+IMAGES_PERMS = "    permissions:\n      contents: read\n      packages: write\n"
+PUBLISH_HEAD = "  publish:\n    needs: [release, e2e, native, tag-guard]\n"
+round6_mutations = {
+    "release.yml: an extra gated job that builds and pushes to ghcr (security-6-1)": (good_release + EXTRA_JOB, "release.yml must have exactly the jobs"),
+    "release.yml: attest-build-provenance at @v2 (security-6-2)": (rel_edit("attest", ATTEST_UNPINNED, "actions/attest-build-provenance@v2"), "release.yml: action not pinned to a commit SHA: actions/attest-build-provenance@v2"),
+    "release.yml: the release job's download at @v4 (security-6-2)": (rel_edit("release", DL_PINNED, "actions/download-artifact@v4"), "release.yml: action not pinned to a commit SHA: actions/download-artifact@v4"),
+    "release.yml: images permissions write-all (security-6-3)": (rel_edit("images", IMAGES_PERMS, "    permissions: write-all\n"), "id-token: write is allowed only on the release and attest jobs"),
+    "release.yml: publish permissions write-all (security-6-3)": (good_release.replace(PUBLISH_HEAD, PUBLISH_HEAD + "    permissions: write-all\n", 1), "id-token: write is allowed only on the release and attest jobs"),
+    "release.yml: images contents: write (security-6-3)": (rel_edit("images", IMAGES_PERMS, "    permissions:\n      contents: write\n      packages: write\n"), "release.yml job images must have permissions exactly"),
+    "release.yml: images with actions: write and id-token: write (security-6-3)": (rel_edit("images", IMAGES_PERMS, IMAGES_PERMS + "      actions: write\n      id-token: write\n"), "id-token: write is allowed only on the release and attest jobs"),
+    "release.yml: e2e job env E2E_FIREWALL_IMAGE with a non-ghcr value (security-6-4)": (rel_edit("e2e", "    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    env:\n      E2E_FIREWALL_IMAGE: localhost/other:e2e\n"), "release.yml job e2e must have exactly the keys"),
+}
+for name, (release_text, wanted) in round6_mutations.items():
+    assert release_text != good_release, f"{name}: mutation changed nothing"
+    extra_checks.append(name)
+    code, out = check(good, release_text)
+    if code == 0 or wanted not in out:
+        failed.append(name)
+        print(f"BYPASS or wrong refusal (want {wanted!r}): {name}: exit {code}: {out[-400:]}")
 for name, release_text in release_mutations.items():
     assert release_text != good_release, f"{name}: mutation changed nothing"
     code, out = check(good, release_text)

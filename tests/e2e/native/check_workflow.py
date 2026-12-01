@@ -351,6 +351,14 @@ token_holders = {name: job for name, job in (service.get("jobs") or {}).items() 
 attesters_compile_nothing = bool(token_holders) and all(steps_only(job) for job in token_holders.values())
 CONDITIONAL = re.compile(r"(^|[;&|({]|\bthen|\bdo|\belse)\s*(if|elif|while|until)\b", re.M)
 BACKGROUND = re.compile(r"(?<![&>|<])&(?![&>])")
+# security-6-1, security-6-3: release.yml is exactly these jobs, each with exactly these permissions (None: inherits the top-level contents: read).
+RELEASE_JOB_PERMS = {"tag-guard": None, "test": None, "build-images": {"contents": "read"}, "e2e": None, "native": {"contents": "read", "actions": "read"},
+                     "native-service": ATTEST_PERMS, "codeql": {"contents": "read", "security-events": "write"}, "build": None, "build-windows": None,
+                     "release": {"contents": "write", "id-token": "write"}, "attest": ATTEST_PERMS, "publish-release": {"contents": "write"}, "publish": None,
+                     "images": {"contents": "read", "packages": "write"}}
+need(set(release) == set(RELEASE_JOB_PERMS), f"release.yml must have exactly the jobs {sorted(RELEASE_JOB_PERMS)}, found {sorted(release)}: a new job could build and push what e2e never tested (security-6-1)")
+for job_name, perms_ in RELEASE_JOB_PERMS.items():
+    need(same((release.get(job_name) or {}).get("permissions"), perms_), f"release.yml job {job_name} must have permissions exactly {perms_!r} (security-6-3)")
 for job_name, job in release.items():
     need("continue-on-error" not in job, f"release.yml job {job_name} must not continue-on-error")
     need("if" not in job, f"release.yml job {job_name} must have no `if` (found {job.get('if')!r}): `always()` or `!cancelled()` would run it past a failed gate")
@@ -643,7 +651,7 @@ need("docker save" not in json.dumps(e2e_job_) and not any((st.get("with") or {}
 # id-token: write exists only on the jobs that sign or attest (RC1-5).
 for job_name, job in release.items():
     perms = job.get("permissions") or {}
-    if isinstance(perms, dict) and perms.get("id-token") == "write":
+    if token_holder(job) or (isinstance(perms, dict) and perms.get("id-token") == "write"):
         need(job_name in ("release", "attest") or (job_name == "native-service" and perms == ATTEST_PERMS and attesters_compile_nothing), f"release.yml: id-token: write is allowed only on the release and attest jobs (and on native-service with exactly {ATTEST_PERMS} while every holder in native-service.yml compiles nothing), found on {job_name}")
 service_jobs = service.get("jobs") or {}
 # security-1-1: a holder of id-token or attestations compiles nothing: it is one of the attest jobs, and those are exactly a download of the
@@ -832,6 +840,9 @@ for problem in wrapper_findings(wrapper):
 # Whole-file rules (comments and strings included).
 for line in re.findall(r"uses:\s*(\S+)", text):
     need(re.search(r"@[0-9a-f]{40}$", line) is not None, f"action not pinned to a commit SHA: {line}")
+# security-6-2: release.yml's actions are SHA-pinned in every job (the two local workflow calls are exempt).
+for line in re.findall(r"uses:\s*(\S+)", release_text_):
+    need(line.startswith("./.github/workflows/") or re.search(r"@[0-9a-f]{40}$", line) is not None, f"release.yml: action not pinned to a commit SHA: {line} (security-6-2)")
 for forbidden in ["continue-on-error", "client_cert", "TWINE_CERT", "TWINE_CLIENT_CERT", "--cert", "NPM_TOKEN", "PYPI_TOKEN", "TWINE_PASSWORD",
                   "NODE_TLS_REJECT_UNAUTHORIZED", "NATIVE_PINS_FILE", "curl ", "wget ", "Invoke-WebRequest", "releases/latest", "E2E_TUNNEL", "NATIVE_RENDEZVOUS", "secrets.", "vars.", "NATIVE_E2E", "secrets:"]:
     need(forbidden not in text, f"workflow must not contain {forbidden}")

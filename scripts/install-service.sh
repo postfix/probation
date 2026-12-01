@@ -517,18 +517,36 @@ default_binary() {
   else BINARY="$(command -v probation || true)"; fi
 }
 
+# TMPDIR (default /tmp), resolved ONCE (a symlink is followed now and never again), is trusted with the copy only when it and every
+# directory above it are owned by root or by this user and nobody else can rename entries in them (sticky, or no group/other write; on
+# macOS also no ACL entry that allows anything, which the mode bits do not show): whoever can rename any of them can swap the copy
+# (security-6-6). Prints the resolved directory; fails otherwise.
+private_tmpdir() {
+  local dir walk
+  dir="$(CDPATH='' cd -P -- "${TMPDIR:-/tmp}" 2>/dev/null && pwd)" || return 1
+  walk="$dir"
+  while :; do
+    [ -n "$(find "$walk" -maxdepth 0 \( -user 0 -o -user "$UID_NOW" \) \( -perm -1000 -o \( ! -perm -0020 ! -perm -0002 \) \) -print 2>/dev/null)" ] || return 1
+    [ "$PLATFORM" != macos ] || ! ls -lde "$walk" 2>/dev/null | grep -q ' allow ' || return 1
+    [ "$walk" = / ] && break
+    walk="$(dirname "$walk")"
+  done
+  printf '%s\n' "$dir"
+}
+
 # security-4-5: the binary is read ONCE, into a copy in a new 0700 directory; gh, cosign, the upgrade's check-config probe and the install
 # all read that copy, so the bytes that are verified are the bytes that are installed. The named path still decides whether it is the
 # shipped binary, which cosign bundle is beside it, and what the messages say. Any executable path is copied, a FIFO included, so it is
-# read once (security-5-3). The directory is made under TMPDIR (default /tmp) only when that parent is owned by root or by this user and
-# nobody else can rename entries in it (sticky, or no group/other write); otherwise (missing, shared, not writable) under the bin directory,
+# read once (security-5-3). A named file that is not executable is refused here, before gh or cosign read it (security-6-5). The directory
+# is made under TMPDIR (default /tmp) only when it, resolved once, and every directory above it are owned by root or by this user and
+# nobody else can rename entries in them (security-6-6); otherwise (missing, shared, not writable) under the bin directory,
 # the install target, which whoever could reach the copy can already write (code-review-5-4, security-5-5).
 stage_binary() {
   BINARY_NAMED="$BINARY" STAGE_DIR=""
-  [ -e "$BINARY" ] && [ -x "$BINARY" ] || return 0 # install_binary and do_upgrade refuse it with their own message
-  local parent="${TMPDIR:-/tmp}"
-  if [ -d "$parent" ] && [ -n "$(find -H "$parent" -maxdepth 0 \( -user 0 -o -user "$UID_NOW" \) \( -perm -1000 -o \( ! -perm -0020 ! -perm -0002 \) \) -print 2>/dev/null)" ]; then
-    STAGE_DIR="$(mktemp -d "$parent/probation-stage.XXXXXX" 2>/dev/null)" || STAGE_DIR=""
+  [ -e "$BINARY" ] && [ -x "$BINARY" ] || die "no executable probation binary at '$BINARY_NAMED' (--binary)" # nothing unstaged is ever verified or installed (security-6-5)
+  local parent="${TMPDIR:-/tmp}" private
+  if private="$(private_tmpdir)"; then
+    STAGE_DIR="$(mktemp -d "$private/probation-stage.XXXXXX" 2>/dev/null)" || STAGE_DIR=""
   fi
   if [ -z "$STAGE_DIR" ]; then
     say "TMPDIR ($parent) is missing, shared with other users or not writable: the copy of $BINARY_NAMED is made under $BIN_DIR"

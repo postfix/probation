@@ -174,7 +174,9 @@ export async function exercise(ctx) {
   // Only Windows stages in a temp directory the harness can name (the PowerShell child inherits TEMP); install-service.sh is covered by tests/service_scripts.rs.
   const noStageLeft = (what) => {
     if (platform !== "win32") return;
-    const left = readdirSync(process.env.TEMP ?? tmpdir()).filter((entry) => entry.startsWith("probation-stage-"));
+    // the stage is made under %SystemRoot%\Temp (TEMP only when that is missing): both are read (security-6-7)
+    const roots = [process.env.TEMP ?? tmpdir(), join(process.env.SystemRoot ?? "C:\\Windows", "Temp")];
+    const left = roots.flatMap((root) => (existsSync(root) ? readdirSync(root) : [])).filter((entry) => entry.startsWith("probation-stage-"));
     expect(left.length === 0, `${what}: the installer left its private copy behind: ${left.join(", ")}`);
   };
   const must = (argv, what) => { const r = run(argv); expect(r.status === 0, `${what}: ${argv.join(" ")} -> ${r.status}: ${r.stdout}${r.stderr}`); noStageLeft(what); return r; };

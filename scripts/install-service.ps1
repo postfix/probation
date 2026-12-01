@@ -118,9 +118,9 @@ function Get-ServiceSid([string]$ServiceName) {
 # is SYSTEM, the Administrators or TrustedInstaller, or, strictly below the data or log directory, the service's own account (what the
 # service writes there is owned by its virtual account; it can only read the config and program directories, so a file it owns there
 # did not come from this installer); else the first offending item and SID, for the refusal message.
-function Get-DaclViolation([string]$Path) {
+function Get-DaclViolation([string]$Path, [string[]]$Allowed) {
   $serviceSid = Get-ServiceSid $Name
-  $allowed = @('S-1-5-18', 'S-1-5-32-544', 'S-1-3-0', $serviceSid)
+  if (-not $Allowed) { $Allowed = @('S-1-5-18', 'S-1-5-32-544', 'S-1-3-0', $serviceSid) }
   $serviceRoots = @(@($DataDir, $LogDir) | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') + '\' })
   # The directory AND everything under it: a file inside that a user can read or replace makes the directory not private. A link
   # anywhere below is refused outright.
@@ -133,10 +133,24 @@ function Get-DaclViolation([string]$Path) {
     foreach ($rule in (Get-Acl -LiteralPath $item.FullName).Access) {
       if ($rule.AccessControlType -ne 'Allow') { continue }
       $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
-      if ($sid -notin $allowed) { return "$($item.FullName) grants access to $sid" }
+      if ($sid -notin $Allowed) { return "$($item.FullName) grants access to $sid" }
     }
   }
   return $null
+}
+
+# Owner the Administrators, then EVERY explicit ACE dropped (`/inheritance:r` strips only inherited ones and `/grant:r` replaces only the
+# SIDs it names: service-windows run 46443406698), then SYSTEM and the Administrators only (security-6-10).
+function Set-PrivateAcl([string]$Path) {
+  Invoke-Native icacls @($Path, '/setowner', '*S-1-5-32-544')
+  Invoke-Native icacls @($Path, '/reset')
+  Invoke-Native icacls @($Path, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
+}
+
+# The private copy: exactly one file, owned by the Administrators, and no grant but SYSTEM and the Administrators (security-5-4, security-6-8).
+function Assert-PrivateStage([string]$Dir) {
+  if (@(Get-ChildItem -LiteralPath $Dir -Force).Count -ne 1) { Die "$Dir holds more than the copy of ${Binary}: set TMP and TEMP to a directory only administrators can write, then run this again" }
+  if ($violation = Get-DaclViolation $Dir @('S-1-5-18', 'S-1-5-32-544')) { Die "the private copy of $Binary is not private ($violation): set TMP and TEMP to a directory only administrators can write, then run this again`n$(& icacls $Dir (Join-Path $Dir (Split-Path -Leaf $Binary)) | Out-String)" }
 }
 
 function New-ProtectedDirectory([string]$Path) {
@@ -145,8 +159,7 @@ function New-ProtectedDirectory([string]$Path) {
     $children = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue)
     if ($children.Count -eq 0) {
       # An empty directory is ours to take over completely: its DACL is replaced, not trusted.
-      Invoke-Native icacls @($Path, '/setowner', '*S-1-5-32-544')
-      Invoke-Native icacls @($Path, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
+      Set-PrivateAcl $Path
     } elseif ($violation = Get-DaclViolation $Path) {
       Die "$Path already holds files and its ACL grants access beyond SYSTEM, Administrators and the service account ($violation): it is not this installer's. Move it away or fix its ACL, then run this again"
     }
@@ -157,8 +170,7 @@ function New-ProtectedDirectory([string]$Path) {
   Assert-Trusted $parent
   New-Item -ItemType Directory -Path $Path | Out-Null
   $Created.Add($Path)
-  Invoke-Native icacls @($Path, '/setowner', '*S-1-5-32-544')
-  Invoke-Native icacls @($Path, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
+  Set-PrivateAcl $Path
   Assert-Trusted $Path
 }
 
@@ -235,21 +247,26 @@ function Assert-PackageHashes {
   if ($dlls.Count -gt 0) { Die "the package holds a library ($(Split-Path -Leaf $dlls[0])); the release ships none (OpenSSL is linked in): refusing" }
   # security-4-5: the binary is read ONCE, into a directory only SYSTEM and Administrators can open; the hashes, gh, cosign, the upgrade's
   # check and the install all read that copy. $Binary still names it in messages and decides $shipped and the bundle.
-  $temp = [IO.Path]::GetTempPath(); if (-not (Test-Path -LiteralPath $temp)) { $temp = Join-Path $env:SystemRoot 'Temp' }   # a missing TMP/TEMP installed before staging existed
-  $script:StageDir = Join-Path $temp ("probation-stage-" + [guid]::NewGuid().ToString('N'))
-  New-Item -ItemType Directory -Path $script:StageDir | Out-Null
-  Invoke-Native icacls @($script:StageDir, '/setowner', '*S-1-5-32-544')
+  # security-6-7: the stage is made in the system Temp, where other accounts may create entries but cannot rename or delete ours (no
+  # DELETE_CHILD); TEMP only when the system Temp is missing. StageDir is set only once New-Item made it, so the finally never removes a
+  # directory this run did not create.
+  $temp = Join-Path $env:SystemRoot 'Temp'
+  if (-not (Test-Path -LiteralPath $temp -PathType Container)) { $temp = [IO.Path]::GetTempPath(); Say "$(Join-Path $env:SystemRoot 'Temp') is missing: the private copy of $Binary is made under $temp" }
+  $stage = Join-Path $temp ("probation-stage-" + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $stage | Out-Null
+  $script:StageDir = $stage
   # `/inheritance:r` strips only INHERITED ACEs and `/grant:r` replaces only the SIDs it names: an explicit ACE the directory was created with
-  # (service-windows run 46443406698: the elevated user's S-1-5-21-...-500) survives both. `/reset` drops every explicit ACE first.
-  Invoke-Native icacls @($script:StageDir, '/reset')
-  Invoke-Native icacls @($script:StageDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
+  # (service-windows run 46443406698: the elevated user's S-1-5-21-...-500) survives both. Set-PrivateAcl `/reset`s it first.
+  Set-PrivateAcl $script:StageDir
   $script:Staged = Join-Path $script:StageDir (Split-Path -Leaf $Binary)
-  Copy-Item -LiteralPath $Binary -Destination $script:Staged
+  # CreateNew: a file another account created here before icacls ran is refused, never reused (a handle it holds keeps write access).
+  $in = [IO.File]::OpenRead($Binary)
+  try { $out = [IO.File]::Open($script:Staged, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None) } catch { $in.Dispose(); Die "$script:Staged already exists: another account wrote into the private directory before it was protected; refusing" }
+  try { $in.CopyTo($out) } finally { $out.Dispose(); $in.Dispose() }
   Set-FileOwner $script:Staged
   # security-5-4: TEMP may be shared (C:\Temp): until icacls ran, another user could add a file or an ACE here. Only the one copy, owned by
   # the Administrators with no other grant, is accepted, and its hash is what the install must produce.
-  if (@(Get-ChildItem -LiteralPath $script:StageDir -Force).Count -ne 1) { Die "$script:StageDir holds more than the copy of ${Binary}: set TMP and TEMP to a directory only administrators can write, then run this again" }
-  if ($violation = Get-DaclViolation $script:StageDir) { Die "the private copy of $Binary is not private ($violation): set TMP and TEMP to a directory only administrators can write, then run this again`n$(& icacls $script:StageDir $script:Staged | Out-String)" }
+  Assert-PrivateStage $script:StageDir
   $script:StagedHash = (Get-FileHash -LiteralPath $script:Staged -Algorithm SHA256).Hash
   if ($NoVerify) {
     Write-Warning "verification of $Binary is DISABLED (-NoVerify): its hashes, attestation and signature are NOT checked$(if ($SourceDigest) { "; the pin -SourceDigest $SourceDigest is NOT checked" })"
@@ -312,22 +329,23 @@ function Install-BinaryFiles {
   if (-not $Binary -or -not (Test-Path -LiteralPath $Binary)) { Die "no probation binary at '$Binary' (-Binary)" }
   if (-not $script:Verified) { Assert-PackageHashes; $script:Verified = $true }
   New-ProtectedDirectory $BinDir
-  foreach ($file in @($Binary)) {   # only the verified, staged binary is installed; no library can pass verification (security-5-2)
-    $target = Join-Path $BinDir (Split-Path -Leaf $file)
-    if ($Action -eq 'install' -and (Test-Path -LiteralPath $target) -and -not (Test-Recorded "file:$target") `
-        -and ($script:StagedHash -ne (Get-FileHash -LiteralPath $target).Hash)) {
-      Die "$target exists and was not installed by this script; use 'upgrade', or -BinDir/-Name for a second install"
-    }
-    $existed = Test-Path -LiteralPath $target
-    $source = $script:Staged
-    # Beside the target, then renamed over it: a crash leaves one whole file.
-    Copy-Item -LiteralPath $source -Destination "$target.new" -Force
-    Move-Item -LiteralPath "$target.new" -Destination $target -Force
-    if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $script:StagedHash) { Die "$target does not hold the verified bytes of ${Binary}: refusing" }
-    # The renamed copy is owned by the elevated user, replaced target or not.
-    Set-FileOwner $target
-    if (-not $existed) { $Created.Add($target); Add-Record "file:$target" }
+  # Only the verified, staged binary is installed; no library can pass verification (security-5-2).
+  $target = Join-Path $BinDir (Split-Path -Leaf $Binary)
+  if ($Action -eq 'install' -and (Test-Path -LiteralPath $target) -and -not (Test-Recorded "file:$target") `
+      -and ($script:StagedHash -ne (Get-FileHash -LiteralPath $target).Hash)) {
+    Die "$target exists and was not installed by this script; use 'upgrade', or -BinDir/-Name for a second install"
   }
+  $existed = Test-Path -LiteralPath $target
+  $source = $script:Staged
+  # Beside the target, checked, then renamed over it: a crash leaves one whole file, and bytes that are not the verified ones never reach
+  # the target (security-6-9).
+  Copy-Item -LiteralPath $source -Destination "$target.new" -Force
+  if ((Get-FileHash -LiteralPath "$target.new" -Algorithm SHA256).Hash -ne $script:StagedHash) { Remove-Item -LiteralPath "$target.new" -Force; Die "$target.new does not hold the verified bytes of ${Binary}: refusing; $target is unchanged" }
+  Move-Item -LiteralPath "$target.new" -Destination $target -Force
+  if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $script:StagedHash) { Remove-Item -LiteralPath $target -Force; Die "$target does not hold the verified bytes of ${Binary}: refusing" }
+  # The renamed copy is owned by the elevated user, replaced target or not.
+  Set-FileOwner $target
+  if (-not $existed) { $Created.Add($target); Add-Record "file:$target" }
 }
 
 # The documented way to set the pre-shutdown allowance: ChangeServiceConfig2(SERVICE_CONFIG_PRESHUTDOWN_INFO).
@@ -552,5 +570,12 @@ switch ($Action) {
   }
 }
 } finally {
-  if ($script:StageDir) { Remove-Item -LiteralPath $script:StageDir -Recurse -Force -ErrorAction SilentlyContinue }
+  # Only what this run made: the one copy, then the directory, which must then be empty. Never recursive: Windows PowerShell 5.1's
+  # Remove-Item -Recurse follows a junction planted inside and deletes its target's contents (security-6-7).
+  if ($script:StageDir -and (Test-Path -LiteralPath $script:StageDir) -and -not (Test-Reparse $script:StageDir)) {
+    try {
+      if ($script:Staged -and (Test-Path -LiteralPath $script:Staged)) { [IO.File]::Delete($script:Staged) }
+      [IO.Directory]::Delete($script:StageDir, $false)
+    } catch { Write-Warning "left $($script:StageDir) in place: $($_.Exception.Message)" }
+  }
 }

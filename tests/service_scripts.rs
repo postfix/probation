@@ -2357,6 +2357,7 @@ fn a_shared_tmpdir_is_not_used_for_the_copy() {
 #[test]
 fn a_private_tmpdir_holds_the_copy_and_is_empty_afterwards() {
     let (dir, pkg, copy) = package_and_named_copy(0);
+    private_root(&dir);
     let private = dir.path().join("private");
     make_dir(&private, 0o700);
     let out = staged_install(&dir, &pkg, &copy, &private);
@@ -2369,6 +2370,7 @@ fn a_private_tmpdir_holds_the_copy_and_is_empty_afterwards() {
     assert!(entries(&private).is_empty(), "removed after an install");
     // a relative TMPDIR keeps working
     let (dir, pkg, copy) = package_and_named_copy(0);
+    private_root(&dir);
     make_dir(&dir.path().join("rel"), 0o700);
     let out = staged_install(&dir, &pkg, &copy, Path::new("rel"));
     assert!(out.status.success(), "{}", said(&out));
@@ -2380,11 +2382,232 @@ fn a_private_tmpdir_holds_the_copy_and_is_empty_afterwards() {
     assert!(entries(&dir.path().join("rel")).is_empty());
     // a refused install (gh exits 1) removes it too
     let (dir, pkg, copy) = package_and_named_copy(1);
+    private_root(&dir);
     let private = dir.path().join("private");
     make_dir(&private, 0o700);
     let out = staged_install(&dir, &pkg, &copy, &private);
     assert!(!out.status.success(), "{}", said(&out));
     assert!(entries(&private).is_empty(), "removed after a refusal");
+}
+
+/// The sh installer trusts a TMPDIR only when it and every directory above it are owned by root or this user and not renamable by others.
+/// A test that expects the copy in TMPDIR checks its own temp directory's chain first, so it never passes vacuously: run cargo with TMPDIR
+/// on a private chain.
+fn assert_private_chain(dir: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let me = String::from_utf8(Command::new("id").arg("-u").output().unwrap().stdout)
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    for d in dir.canonicalize().unwrap().ancestors() {
+        let m = std::fs::metadata(d).unwrap();
+        let mode = m.mode();
+        assert!(
+            (m.uid() == 0 || m.uid() == me) && (mode & 0o1000 != 0 || mode & 0o022 == 0),
+            "{} is group/other writable without the sticky bit or owned by another user, so the installer would not trust a TMPDIR below it: set TMPDIR to a private directory chain (for example a 0700 directory in your home) and run cargo test again",
+            d.display()
+        );
+    }
+}
+
+/// Gives the test's own temp directory an explicit mode (the umask must not decide it) and checks the chain above it.
+fn private_root(dir: &tempfile::TempDir) {
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_private_chain(dir.path());
+}
+
+/// security-6-6: a TMPDIR below a directory others can rename entries in (0777, not sticky) is not trusted, although the TMPDIR itself is 0700.
+#[test]
+fn a_tmpdir_below_a_shared_directory_is_not_used_for_the_copy() {
+    let (dir, pkg, copy) = package_and_named_copy(0);
+    let shared = dir.path().join("shared");
+    make_dir(&shared, 0o777);
+    let private = shared.join("private");
+    make_dir(&private, 0o700);
+    let out = staged_install(&dir, &pkg, &copy, &private);
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .contains("is missing, shared with other users or not writable"),
+        "{}",
+        said(&out)
+    );
+    let bin = dir.path().join("root/usr/local/bin");
+    assert!(
+        gh_args(&dir).contains(&format!("{}/.probation-stage.", bin.display())),
+        "gh read: {}",
+        gh_args(&dir)
+    );
+    assert!(
+        entries(&private).is_empty(),
+        "nothing was put in the TMPDIR"
+    );
+}
+
+/// security-6-6: a TMPDIR that is a symlink is resolved once; the copy is made in the directory it named at that time.
+#[test]
+fn a_tmpdir_symlink_is_resolved_once() {
+    let (dir, pkg, copy) = package_and_named_copy(0);
+    private_root(&dir);
+    let real = dir.path().canonicalize().unwrap().join("private");
+    make_dir(&real, 0o700);
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let out = staged_install(&dir, &pkg, &copy, &link);
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(
+        gh_args(&dir).contains(&format!("{}/probation-stage.", real.display())),
+        "gh read: {}",
+        gh_args(&dir)
+    );
+}
+
+/// code-review-6-1 (sticky clause): a sticky 1777 TMPDIR of this user (sudo's /tmp is one) holds the copy.
+#[test]
+fn a_sticky_tmpdir_of_this_user_holds_the_copy() {
+    let (dir, pkg, copy) = package_and_named_copy(0);
+    private_root(&dir);
+    let sticky = dir.path().join("sticky");
+    make_dir(&sticky, 0o1777);
+    let out = staged_install(&dir, &pkg, &copy, &sticky);
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(
+        gh_args(&dir).contains(&format!("{}/probation-stage.", sticky.display())),
+        "gh read: {}",
+        gh_args(&dir)
+    );
+    assert!(entries(&sticky).is_empty(), "removed after an install");
+}
+
+/// code-review-6-1 (owner clause): a sticky directory of another user is not trusted. Inside `unshare -r` the root-owned /run/lock shows
+/// the overflow uid, which is neither root nor this user (run with --include-ignored; GitHub's ubuntu runners block the namespace).
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs an unprivileged user namespace"]
+fn a_sticky_tmpdir_of_another_user_is_not_used_userns() {
+    let (dir, pkg, copy) = package_and_named_copy(0);
+    let lock = Path::new("/run/lock");
+    let owner = Command::new("unshare")
+        .args(["-r", "stat", "-c", "%u", "/run/lock"])
+        .output()
+        .unwrap();
+    assert!(
+        owner.status.success() && String::from_utf8_lossy(&owner.stdout).trim() != "0",
+        "precondition: /run/lock is not owned by another uid inside the namespace: {}",
+        said(&owner)
+    );
+    let out = Command::new("unshare")
+        .args(["-r", "bash"])
+        .arg(pkg.join("install-service.sh"))
+        .args(["install", "--dev-package", "--root"])
+        .arg(dir.path().join("root"))
+        .args(["--binary", &copy, "--source-digest", SHA40])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                dir.path().join("bin").display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .env("HOME", dir.path().join("home"))
+        .env("TMPDIR", lock)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", said(&out));
+    let bin = dir.path().join("root/usr/local/bin");
+    assert!(
+        gh_args(&dir).contains(&format!("{}/.probation-stage.", bin.display())),
+        "gh read: {}",
+        gh_args(&dir)
+    );
+    assert!(
+        !entries(lock)
+            .iter()
+            .any(|e| e.starts_with("probation-stage.")),
+        "nothing was put in /run/lock"
+    );
+}
+
+/// security-6-5: a named binary that is not executable when it would be staged is refused before gh or cosign read it. Otherwise
+/// they verify the live file and the install reads it again, so an executable swapped in after verification is installed unverified.
+#[test]
+fn a_named_binary_that_is_not_executable_at_staging_is_refused_before_verification_in_install_and_upgrade()
+ {
+    let (dir, pkg, copy) = package_and_named_copy(0);
+    let stage = dir.path().join("stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // gh renames an executable swap over the named file after it answers, when SWAP is set
+    std::fs::write(
+        dir.path().join("bin/gh"),
+        "#!/bin/sh\necho \"$@\" >> \"$0.args\"\n[ -z \"$SWAP\" ] || { printf '#!/bin/sh\\nexit 0\\n' > \"$SWAP.t\"; chmod 755 \"$SWAP.t\"; mv -f \"$SWAP.t\" \"$SWAP\"; }\nexit 0\n",
+    )
+    .unwrap();
+    let run = |action: &str, swap: bool| {
+        let mut cmd = Command::new("bash");
+        cmd.arg(pkg.join("install-service.sh"))
+            .args([action, "--dev-package", "--root"])
+            .arg(dir.path().join("root"))
+            .args(["--binary", &copy, "--source-digest", SHA40])
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    dir.path().join("bin").display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .env("HOME", dir.path().join("home"))
+            .env("TMPDIR", &stage)
+            .env("SWAP", if swap { copy.as_str() } else { "" });
+        cmd.output().unwrap()
+    };
+    let installed = dir.path().join("root/usr/local/bin/probation");
+    let genuine = std::fs::read(BINARY).unwrap();
+    let mode = |m| std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(m)).unwrap();
+
+    mode(0o644);
+    let out = run("install", true);
+    assert!(!out.status.success(), "install: {}", said(&out));
+    assert!(!installed.exists(), "install: nothing is installed");
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains(&format!("no executable probation binary at '{copy}'")),
+        "install: {}",
+        said(&out)
+    );
+    assert!(
+        !said(&out).contains("Verified"),
+        "install: nothing is called verified: {}",
+        said(&out)
+    );
+    assert!(
+        !dir.path().join("bin/gh.args").exists(),
+        "install: gh never read the file: {}",
+        said(&out)
+    );
+
+    // upgrade: a genuine install first, then the same 0644 file and the same swap
+    std::fs::write(&copy, &genuine).unwrap();
+    mode(0o755);
+    let out = run("install", false);
+    assert!(out.status.success(), "genuine install: {}", said(&out));
+    mode(0o644);
+    let out = run("upgrade", true);
+    assert!(!out.status.success(), "upgrade: {}", said(&out));
+    assert_eq!(
+        std::fs::read(&installed).unwrap(),
+        genuine,
+        "upgrade: the installed binary is unchanged"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains(&format!("no executable probation binary at '{copy}'")),
+        "upgrade: {}",
+        said(&out)
+    );
 }
 
 /// security-5-3: an executable FIFO is read once into the copy; gh and the install read the copy, not the FIFO.
@@ -2546,12 +2769,13 @@ fn noexec_install_then_upgrade(
 #[test]
 fn a_noexec_tmpdir_does_not_refuse_install_or_upgrade_run_lock() {
     let (dir, pkg, named) = package_and_named_copy(0);
+    private_root(&dir);
     // Declared after `dir`, so it is dropped (and unmounted) before `dir` removes its tree.
     let nx = NoexecDir::new(&dir, &noexec_candidate());
     noexec_install_then_upgrade(&dir, &pkg, &named, &[], nx.path());
 }
 
-/// The directory whose mount is tried first (a seam: the branch tests point it elsewhere).
+/// The directory tried first. Set PROBATION_TEST_NOEXEC_CANDIDATE to an exec directory to force the sudo -n mount branch on a host whose /run/lock is already noexec.
 fn noexec_candidate() -> PathBuf {
     std::env::var_os("PROBATION_TEST_NOEXEC_CANDIDATE")
         .map_or_else(|| PathBuf::from("/run/lock"), PathBuf::from)
@@ -2664,16 +2888,39 @@ fn noexec_mount_is_needed_only_where_the_candidate_is_not_noexec() {
 #[ignore = "needs an unprivileged user namespace"]
 fn a_noexec_tmpdir_does_not_refuse_install_or_upgrade_userns() {
     let (dir, pkg, named) = package_and_named_copy(0);
+    private_root(&dir);
     let nx = dir.path().join("nx");
-    std::fs::create_dir_all(&nx).unwrap();
+    make_dir(&nx, 0o700);
+    // The new root's mount point is a sibling of `dir`; it is empty again when the namespace ends.
+    let root = dir.path().with_extension("newroot");
+    make_dir(&root, 0o700);
+    // Inside the namespace every directory above TMPDIR must be owned by namespace root, or the installer's chain rule falls back to the
+    // bin directory (the host's `/` and `/home` show the overflow uid there). So the install runs in a new root: a tmpfs, with the
+    // host's system directories bound read-only, `dir` bound at its own path and `nx` a noexec mount inside it. TMPDIR keeps its path.
+    let script = r#"set -e; umask 022; m="$1"; d="$2"; r="$3"; shift 3
+mount --make-rprivate /
+mount --bind "$m" "$m" && mount -o remount,bind,noexec "$m"
+mount -t tmpfs -o mode=755 tmpfs "$r"
+mkdir -p "$r$d" "$r/proc" "$r/dev"
+mount --rbind "$d" "$r$d"
+mount --rbind /dev "$r/dev"
+for p in usr bin lib lib64 etc; do
+  if [ -L "/$p" ]; then ln -s "$(readlink "/$p")" "$r/$p"
+  elif [ -d "/$p" ]; then mkdir "$r/$p"; mount --rbind "/$p" "$r/$p"; mount -o remount,bind,ro "$r/$p"
+  fi
+done
+exec "$(command -v chroot || echo /usr/sbin/chroot)" "$r" "$@""#;
     let wrap = [
         "unshare",
         "-rm",
         "sh",
         "-c",
-        r#"m="$1"; shift; mount --bind "$m" "$m" && mount -o remount,bind,noexec "$m" && exec "$@""#,
+        script,
         "sh",
         nx.to_str().unwrap(),
+        dir.path().to_str().unwrap(),
+        root.to_str().unwrap(),
     ];
     noexec_install_then_upgrade(&dir, &pkg, &named, &wrap, &nx);
+    std::fs::remove_dir(&root).unwrap();
 }
