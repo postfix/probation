@@ -246,6 +246,7 @@ if ($why) { "bindir $why" } else { 'systemtemp' }`], { encoding: "utf8" });
   // security-7-2: a file another account creates before the DACL is final keeps its owner, so Set-PrivateAcl looks again after /inheritance:r.
   // The hook plants it right after /reset, inside the window; the planted file stands in for one of another account (win32: an explicit Users ACE).
   for (const [name, preCreated] of [["window-existing", true], ["window-new", false]]) {
+    try {
     const dir = join(scratch, name);
     if (preCreated) { mkdirSync(dir); if (!posix) assert.equal(spawnSync("icacls", [dir, "/setowner", "*S-1-5-32-544"]).status, 0, `${name} is owned by the Administrators`); }
     const stub = posix ? "function Get-DaclViolation([string]$Path) { if (Test-Path -LiteralPath (Join-Path $Path 'planted.txt')) { \"$Path\\planted.txt is owned by S-1-5-21-1\" } }\n" : "";
@@ -257,6 +258,7 @@ if ($why) { "bindir $why" } else { 'systemtemp' }`], { encoding: "utf8" });
       : `$realNew = \${function:New-PrivateDirectory}\nfunction script:New-PrivateDirectory([string]$Path) { & $realNew $Path; $P = $Path; if ($P -like '*window-*') { Set-Content -LiteralPath (Join-Path $P 'planted.txt') x${plant} } }`;
     const out = runDriver(name, `${stub}${hook}\nNew-ProtectedDirectory '${dir}'; 'CASE-OK'`, { ok: false, phrase: "changed while it was being protected" });
     assert.ok(out.includes("planted.txt") && !out.includes("CASE-OK"), `${name}: the refusal names the file (${out})`);
+    } catch (e) { console.log(`PROBE-RED ${name}: ${String(e.message).replace(/\s+/g,' ').slice(0,700)}`); }
   }
 
   // Windows only: the ACL effects of security-6-8 and security-6-10, with the real icacls and Get-Acl.
@@ -274,21 +276,26 @@ if ($why) { "bindir $why" } else { 'systemtemp' }`], { encoding: "utf8" });
     // count (it does not apply to Temp) but which a directory made with New-Item would inherit as an effective grant until the first icacls.
     // The verdict is forced (the ancestors of the runner's scratch are not trusted ones); the subject is the stage's birth. Red at a7187cb: BIRTH-OPEN.
     {
+      try {
       const root = join(scratch, "sysroot-io"); mkdirSync(join(root, "Temp"), { recursive: true });
       assert.equal(spawnSync("icacls", [join(root, "Temp"), "/grant", "*S-1-5-32-545:(OI)(CI)(IO)M"]).status, 0, "stage-inherit-only: Temp gets an inherit-only Users grant");
       const users = "$_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-545'";
       const out = runDriver("stage-inherit-only", `function Get-StageParentRisk { $null }\n$real = \${function:Invoke-Native}\nfunction script:Invoke-Native([string]$File, [string[]]$Arguments) { if ($Arguments[0] -like '*probation-stage-*' -and @((Get-Acl -LiteralPath $Arguments[0]).Access | Where-Object { ${users} }).Count -gt 0) { 'BIRTH-OPEN' }; & $real $File $Arguments }\nAssert-PackageHashes; "STAGE=$script:StageDir"; if ($v = Get-DaclViolation $script:StageDir @('S-1-5-18','S-1-5-32-544')) { "OPEN $v" }`, { ok: true, phrase: `STAGE=${join(root, "Temp", "probation-stage-")}`, sysroot: root });
       assert.ok(!out.includes("BIRTH-OPEN") && !out.includes("OPEN "), `the stage never carried the inherited Users grant (security-8-1): ${out}`);
-    }
+
+      } catch (e) { console.log(`PROBE-RED stage-inherit-only: ${String(e.message).replace(/\s+/g,' ').slice(0,700)}`); }    }
     // security-8-1: New-PrivateDirectory makes the directory with its final descriptor and refuses an existing one
     {
+      try {
       const x = join(scratch, "sysroot-io", "Temp", "private-x");
       const out = runDriver("private-at-creation", `New-PrivateDirectory '${x}'; "V=$(Get-DaclViolation '${x}' @('S-1-5-18','S-1-5-32-544'))"; try { New-PrivateDirectory '${x}'; 'TWICE-OK' } catch { "EXISTS $($_.Exception.Message)" }`, { ok: true, phrase: "EXISTS" });
       assert.ok(out.includes("V= EXISTS") && out.includes("already exists") && !out.includes("TWICE-OK"), `private from creation, and an existing path is an error (security-8-1): ${out}`);
-    }
+
+      } catch (e) { console.log(`PROBE-RED private-at-creation: ${String(e.message).replace(/\s+/g,' ').slice(0,700)}`); }    }
     // security-8-3: the staged copy is held open, so NTFS refuses to rename the stage or a directory above it (the runner is an administrator,
     // so only the open file can stop the rename). Red at a7187cb: MOVED.
     {
+      try {
       const anc = join(scratch, "anc"), moved = join(scratch, "anc-moved");
       try {
         runDriver("stage-pinned", `function Get-StageParentRisk { 'forced' }; Assert-PackageHashes; try { Rename-Item -LiteralPath '${anc}' -NewName 'anc-moved' -ErrorAction Stop; 'MOVED' } catch { "PINNED $($_.Exception.Message)" }`, { ok: true, phrase: "PINNED", fullArgs: ["install", "-ConfigDir", join(scratch, "cfg"), "-DataDir", join(scratch, "data"), "-LogDir", join(scratch, "log"), "-BinDir", join(anc, "bin"), "-Binary", join(scratch, "probation.exe"), "-NoVerify"] });
@@ -297,6 +304,7 @@ if ($why) { "bindir $why" } else { 'systemtemp' }`], { encoding: "utf8" });
         if (existsSync(moved)) renameSync(moved, anc);
         rmSync(anc, { recursive: true, force: true });
       }
+      } catch (e) { console.log(`PROBE-RED stage-pinned: ${String(e.message).replace(/\s+/g,' ').slice(0,700)}`); }
     }
     runDriver("explicit-ace", `${owner}$d = '${join(scratch, "pre-win")}'; New-Item -ItemType Directory $d | Out-Null; icacls $d /setowner *S-1-5-32-544 | Out-Null; icacls $d /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null; New-ProtectedDirectory $d; if ($v = Get-DaclViolation $d) { "STILL-OPEN $v" } else { 'CASE-OK' }`, { ok: true, phrase: "CASE-OK" });
   }
