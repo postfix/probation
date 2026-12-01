@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import http from "node:http";
+import { openTunnel } from "../scenarios/publishing-native-remote.mjs";
 import { defaultDownload, downloadUrl, installVerified, loadPin, redirectAllowed, sha256Of } from "./cloudflared.mjs";
 
 const scratch = process.env.NATIVE_TEST_SCRATCH;
@@ -62,5 +63,21 @@ rmSync(dir, { recursive: true, force: true });
   assert.deepEqual(uncaught, [], "nothing escaped as an uncaught exception");
   for (const s of sockets) s.destroy();
   await new Promise((r) => server.close(r));
+}
+// A cloudflared that dies before the tunnel is up: the rejection carries the tail of what it printed (bounded), after the old message.
+if (process.platform !== "win32") {
+  const sdir = mkdtempSync(join(scratch, "cf-tail-"));
+  const stub = join(sdir, "cloudflared");
+  writeFileSync(stub, `#!/bin/sh\ni=1\nwhile [ $i -le 100 ]; do echo "filler line $i"; i=$((i+1)); done\necho "ERR failed to dial edge: boom-recognisable" >&2\nexit 1\n`, { mode: 0o755 });
+  const previous = process.env.CLOUDFLARED;
+  process.env.CLOUDFLARED = stub;
+  const err = await openTunnel(1, sdir).catch((e) => e);
+  if (previous === undefined) delete process.env.CLOUDFLARED; else process.env.CLOUDFLARED = previous;
+  assert.match(err.message, /^cloudflared exited 1 before the tunnel was up/, "the old message stays the prefix");
+  assert.match(err.message, /boom-recognisable/, "the last output line reaches the error");
+  assert.match(err.message, /filler line 100/, "the lines before it too");
+  assert.doesNotMatch(err.message, /filler line 1\n/, "only the last ~40 lines are kept");
+  assert.ok(err.message.length < 9000, "the tail is bounded");
+  rmSync(sdir, { recursive: true, force: true });
 }
 console.log("cloudflared.test: ok");

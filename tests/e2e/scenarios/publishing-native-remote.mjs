@@ -22,19 +22,24 @@ export const meta = { id: "E2E-publishing-native-remote", title: "real policy se
 
 const NPM_PORT = 43111;
 
-function openTunnel(proxyPort, dir) {
+export function openTunnel(proxyPort, dir) {
   if (process.env.E2E_TUNNEL === "stub") return Promise.resolve({ url: `http://127.0.0.1:${proxyPort}`, stop() {} });
   return new Promise((resolve, reject) => {
     const child = spawn(process.env.CLOUDFLARED, ["tunnel", "--no-autoupdate", "--protocol", "http2", "--url", `http://127.0.0.1:${proxyPort}`], { stdio: ["ignore", "pipe", "pipe"] });
     writeFileSync(join(dir, "cloudflared.pid"), `${child.pid}\n`);
-    const timer = setTimeout(() => { child.kill(); reject(new Error("cloudflared printed no tunnel address in 90 s")); }, 90_000);
+    // The last ~40 lines (at most 8 KiB) of combined output, so a failure says why cloudflared stopped.
+    let tail = "";
+    const withTail = (message) => `${message}\n--- cloudflared output (last lines) ---\n${tail}`;
+    const timer = setTimeout(() => { child.kill(); reject(new Error(withTail("cloudflared printed no tunnel address in 90 s"))); }, 90_000);
     const seen = (chunk) => {
+      tail = `${tail}${chunk}`.split("\n").slice(-41).join("\n").slice(-8192);
       const found = chunk.toString().match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/);
       if (found) { clearTimeout(timer); resolve({ url: found[0], stop: () => child.kill() }); }
     };
     child.stdout.on("data", seen);
     child.stderr.on("data", seen);
-    child.on("exit", (code) => { clearTimeout(timer); reject(new Error(`cloudflared exited ${code} before the tunnel was up`)); });
+    // "close", not "exit": by then the pipes are drained, so the last output is in the tail.
+    child.on("close", (code) => { clearTimeout(timer); reject(new Error(withTail(`cloudflared exited ${code} before the tunnel was up`))); });
   });
 }
 
