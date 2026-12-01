@@ -197,6 +197,27 @@ mutations = {
     "GH_TOKEN in the build step env": sub('        env:\n          AWS_LC_SYS_USE_SYSTEM: "0"\n', '        env:\n          AWS_LC_SYS_USE_SYSTEM: "0"\n          GH_TOKEN: ${{ github.token }}\n'),
     "GH_TOKEN in the job env": sub('      PYTHONUTF8: "1"\n', '      PYTHONUTF8: "1"\n      GH_TOKEN: ${{ github.token }}\n'),
     "GH_TOKEN in the unit test step": sub('      - name: Run the native harness unit tests\n        shell: bash\n        env:\n', '      - name: Run the native harness unit tests\n        shell: bash\n        env:\n          GH_TOKEN: ${{ github.token }}\n'),
+    # --- D33: the named tunnel (secret only in real-server, token by environment, one queued concurrency group)
+    "tunnel token in a native client job's env": sub("      PYTHONIOENCODING: utf-8\n    steps:", "      PYTHONIOENCODING: utf-8\n      CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}\n    steps:"),
+    "tunnel token in the native handshake wait": sub("          NATIVE_TUNNEL_HOSTNAME: ${{ vars.NATIVE_TUNNEL_HOSTNAME }}\n        run: node tests/e2e/native/rendezvous.mjs client-wait", "          NATIVE_TUNNEL_HOSTNAME: ${{ vars.NATIVE_TUNNEL_HOSTNAME }}\n          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}\n        run: node tests/e2e/native/rendezvous.mjs client-wait"),
+    "tunnel token in the linux-managed job": sub("      - run: node tests/e2e/native/run-ids.test.mjs\n", "      - run: node tests/e2e/native/run-ids.test.mjs\n        env:\n          T: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}\n"),
+    "tunnel token in the real-server job's env": sub("  real-server:\n    runs-on: ubuntu-24.04\n", "  real-server:\n    runs-on: ubuntu-24.04\n    env:\n      CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}\n"),
+    "tunnel token in another real-server step": sub("        env:\n          GH_TOKEN: ${{ github.token }}\n        run: node tests/e2e/native/rendezvous.mjs server-wait-done", "        env:\n          GH_TOKEN: ${{ github.token }}\n          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}\n        run: node tests/e2e/native/rendezvous.mjs server-wait-done"),
+    "tunnel token in argv of the stack start": sub("--only E2E-publishing-native-remote >", "--only E2E-publishing-native-remote --token \"$CLOUDFLARE_TUNNEL_TOKEN\" >"),
+    "tunnel token interpolated into a run script": sub('run: if [ -n "$CLOUDFLARE_TUNNEL_TOKEN" ]; then echo "::add-mask::$CLOUDFLARE_TUNNEL_TOKEN"; fi', 'run: echo "::add-mask::${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}"'),
+    "tunnel token mask step removed": sub("      - name: Mask the tunnel token\n        shell: bash\n        env:\n          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}\n        run: if [ -n \"$CLOUDFLARE_TUNNEL_TOKEN\" ]; then echo \"::add-mask::$CLOUDFLARE_TUNNEL_TOKEN\"; fi\n", ""),
+    "secrets: inherit as a native-clients job": sub("jobs:\n  native-clients:\n", "jobs:\n  inheriting:\n    uses: ./.github/workflows/other.yml\n    secrets: inherit\n  native-clients:\n"),
+    "a variable other than the hostname": sub("      PYTHONIOENCODING: utf-8\n    steps:", "      PYTHONIOENCODING: utf-8\n      OTHER: ${{ vars.OTHER }}\n    steps:"),
+    "native handshake wait without the hostname variable": sub("          GH_TOKEN: ${{ github.token }}\n          NATIVE_TUNNEL_HOSTNAME: ${{ vars.NATIVE_TUNNEL_HOSTNAME }}\n        run: node tests/e2e/native/rendezvous.mjs client-wait", "          GH_TOKEN: ${{ github.token }}\n        run: node tests/e2e/native/rendezvous.mjs client-wait"),
+    "no concurrency group": sub(good[good.index("# One run at a time on the named tunnel"):good.index("jobs:\n  native-clients:")], ""),
+    "concurrency cancels the run in progress": sub("  cancel-in-progress: false\n", "  cancel-in-progress: true\n"),
+    "concurrency replaces the pending run (no queue: max)": sub("  queue: max\n", ""),
+    "concurrency group per run only": sub("group: ${{ vars.NATIVE_TUNNEL_HOSTNAME != '' && 'native-real-server-tunnel' || format('native-quick-tunnel-{0}', github.run_id) }}", "group: native-${{ github.run_id }}"),
+    "concurrency group renamed": sub("'native-real-server-tunnel'", "'native-other'"),
+    "concurrency only on the real-server job": sub(good[good.index("# One run at a time on the named tunnel"):good.index("jobs:\n  native-clients:")], "").replace("  real-server:\n    runs-on: ubuntu-24.04\n", "  real-server:\n    runs-on: ubuntu-24.04\n    concurrency: native-real-server-tunnel\n"),
+    "workflow_call without the secret declared": sub("    secrets:\n      CLOUDFLARE_TUNNEL_TOKEN:\n        required: false\n", ""),
+    "workflow_call declares another secret": sub("      CLOUDFLARE_TUNNEL_TOKEN:\n        required: false\n", "      CLOUDFLARE_TUNNEL_TOKEN:\n        required: false\n      OTHER:\n        required: false\n"),
+    "workflow_call requires the secret": sub("        required: false\n", "        required: true\n"),
     "renamed scenario ID (C1)": sub("--only E2E-publishing-native-linux", "--only E2E-publishing-native-linx"),
 }
 
@@ -311,6 +332,10 @@ release_mutations = {
     "publish job no longer needs native (C6)": good_release.replace("needs: [release, e2e, native, tag-guard]", "needs: [release, e2e, tag-guard]", 1),
     "job-level if on the native job (C6)": good_release.replace("  native:\n    needs: test\n", "  native:\n    needs: test\n    if: false\n", 1),
     "native job passes secrets (C6)": good_release.replace("    uses: ./.github/workflows/native-clients.yml\n", "    uses: ./.github/workflows/native-clients.yml\n    secrets: inherit\n", 1),
+    "native job passes secrets: inherit (D33)": good_release.replace("    secrets:\n      CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}\n", "    secrets: inherit\n", 1),
+    "native job passes another secret too (D33)": good_release.replace("      CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}\n", "      CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}\n      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}\n", 1),
+    "native job passes the token under another name (D33)": good_release.replace("      CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}\n", "      CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.OTHER_TOKEN }}\n", 1),
+    "native job does not pass the token (D33)": good_release.replace("    secrets:\n      CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}\n", "", 1),
     "native job removed (C6)": good_release.replace(good_release[good_release.index("  native:\n"):good_release.index("  codeql:")], "", 1),
     "the transport hot-path bench removed from the release test job (slice 27)": good_release.replace("      - run: cargo bench --locked --bench transport_hot_paths -- --assert\n", "", 1),
     "the transport hot-path bench without --assert (slice 27)": good_release.replace("cargo bench --locked --bench transport_hot_paths -- --assert", "cargo bench --locked --bench transport_hot_paths", 1),
@@ -671,16 +696,23 @@ with tempfile.TemporaryDirectory(dir=scratch) as d:
         print(f"BYPASS: native-clients.yml is not tied to rust-toolchain.toml's channel: {out[-300:]}")
     rendezvous_text = (here / "rendezvous.mjs").read_text(encoding="utf-8")
     cloudflared_text = (here / "cloudflared.mjs").read_text(encoding="utf-8")
+    scenario_text = (root / "tests/e2e/scenarios/publishing-native-remote.mjs").read_text(encoding="utf-8")
     code_mutations = {
         "masks printed after the key is written": ("--rendezvous", rendezvous_text.replace("console.log(maskLines(handshake).join(\"\\n\"));\n", "", 1).replace("writeFileSync(keyFile, `${derived}\\n`, { mode: 0o600 });", "writeFileSync(keyFile, `${derived}\\n`, { mode: 0o600 });\n    console.log(maskLines(handshake).join(\"\\n\"));", 1)),
         "client-wait gives the probation the throwaway key": ("--rendezvous", rendezvous_text.replace("writeFileSync(keyFile, `${derived}\\n`", "writeFileSync(keyFile, `${handshake.key}\\n`", 1)),
-        "handshake not validated": ("--rendezvous", rendezvous_text.replace("const handshake = parseHandshake(readFileSync(join(out, \"handshake.json\"), \"utf8\"));", "const handshake = JSON.parse(readFileSync(join(out, \"handshake.json\"), \"utf8\"));", 1)),
+        "handshake not validated": ("--rendezvous", rendezvous_text.replace("const handshake = parseHandshake(readFileSync(join(out, \"handshake.json\"), \"utf8\"), { hostname: process.env.NATIVE_TUNNEL_HOSTNAME });", "const handshake = JSON.parse(readFileSync(join(out, \"handshake.json\"), \"utf8\"));", 1)),
         "server does not print masks": ("--rendezvous", rendezvous_text.replace("console.log(maskLines(handshake).join(\"\\n\"));\n      console.log(\"handshake ready\");", "console.log(\"handshake ready\");", 1)),
         "checksum not enforced": ("--cloudflared-js", cloudflared_text.replace("expected: pin.sha256", "expected: ''")),
         "download not from the pinned URL": ("--cloudflared-js", cloudflared_text.replace("downloadUrl(pin)", "pin.source")),
+        "tunnel token passed as --token (D33)": ("--remote-scenario", scenario_text.replace('"http2", "run"]', '"http2", "run", "--token", named.token]', 1)),
+        "tunnel token not given as TUNNEL_TOKEN (D33)": ("--remote-scenario", scenario_text.replace("TUNNEL_TOKEN: named.token", "TUNNEL_TOKEN_UNUSED: 1", 1)),
+        "tunnel token left in the child's own name (D33)": ("--remote-scenario", scenario_text.replace("CLOUDFLARE_TUNNEL_TOKEN: _token, ...inherited", "...inherited", 1)),
+        "tunnel token not redacted from the tail (D33)": ("--remote-scenario", scenario_text.replace('if (named) tail = tail.split(named.token).join("***");', "", 1)),
+        "named tunnel port constant dropped (D33)": ("--remote-scenario", scenario_text.replace("const NAMED_TUNNEL_PORT", "const OTHER_PORT", 1)),
     }
+    originals = {"--rendezvous": rendezvous_text, "--cloudflared-js": cloudflared_text, "--remote-scenario": scenario_text}
     for name, (option_name, text) in code_mutations.items():
-        assert text != (rendezvous_text if option_name == "--rendezvous" else cloudflared_text), name
+        assert text != originals[option_name], name
         (d / "mutated.mjs").write_text(text, encoding="utf-8")
         code, out = run_checker(option_name, str(d / "mutated.mjs"))
         if code == 0:

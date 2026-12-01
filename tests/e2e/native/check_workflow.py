@@ -90,6 +90,11 @@ mkdir -p "$NATIVE_TEST_SCRATCH"
 "$CHECK_PYTHON" tests/e2e/native/run_tests.py'''
 UPLOAD_SHA = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
 CHECK_ENV = {"CHECK_PYTHON": "${{ steps.checker_python.outputs.python-path }}"}
+# D33: the named tunnel. The token is a repository secret that only the real-server job's two steps below read, into the environment; the hostname is a
+# repository variable (not secret) that those steps and the native jobs' handshake wait read. Both, or neither (the scenario refuses one alone).
+TOKEN_SECRET = "${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}"
+HOST_VAR = "${{ vars.NATIVE_TUNNEL_HOSTNAME }}"
+CONCURRENCY_GROUP = "${{ vars.NATIVE_TUNNEL_HOSTNAME != '' && 'native-real-server-tunnel' || format('native-quick-tunnel-{0}', github.run_id) }}"
 NATIVE_STEPS = [
     CHECKOUT,
     {"name": "Install the pinned Rust toolchain", "shell": "bash", "run": "rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt\ncargo --version\n"},
@@ -106,7 +111,7 @@ NATIVE_STEPS = [
     {"name": "Provide OpenSSL's libcrypto for the OCSP code", "shell": "bash", "run": "node tests/e2e/native/openssl-setup.mjs apply"},
     {"name": "Build the native service", "env": {"AWS_LC_SYS_USE_SYSTEM": "0"}, "run": "cargo build --locked --bin probation"},
     {"name": "Allow the low loopback port", "shell": "bash", "run": 'if [ "$RUNNER_OS" = Linux ]; then sudo sysctl -w net.ipv4.ip_unprivileged_port_start=0; fi\n'},
-    {"name": "Wait for the real server's handshake", "shell": "bash", "env": {"GH_TOKEN": "${{ github.token }}"},
+    {"name": "Wait for the real server's handshake", "shell": "bash", "env": {"GH_TOKEN": "${{ github.token }}", "NATIVE_TUNNEL_HOSTNAME": HOST_VAR},
      "run": 'node tests/e2e/native/rendezvous.mjs client-wait --repo "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --label "$NATIVE_PLATFORM" --out "$RUNNER_TEMP/handshake" --timeout-min 50'},
     {"name": "Probe the tunnel as this job", "shell": "bash", "run": 'node tests/e2e/native/rendezvous.mjs client-probe --label "$NATIVE_PLATFORM"'},
     {"name": "Native npm and Python publishing", "run": "node tests/e2e/native/publishing.mjs"},
@@ -120,9 +125,11 @@ REAL_SERVER_STEPS = [
     CHECKOUT,
     {"run": "npm ci --prefix tests/e2e --no-audit --no-fund"},
     {"name": "Fetch cloudflared (pinned, checksum-verified)", "run": 'node tests/e2e/native/cloudflared.mjs fetch "$RUNNER_TEMP/cloudflared"'},
-    {"name": "Start the real stack and its tunnel", "shell": "bash",
+    {"name": "Mask the tunnel token", "shell": "bash", "env": {"CLOUDFLARE_TUNNEL_TOKEN": TOKEN_SECRET},
+     "run": 'if [ -n "$CLOUDFLARE_TUNNEL_TOKEN" ]; then echo "::add-mask::$CLOUDFLARE_TUNNEL_TOKEN"; fi'},
+    {"name": "Start the real stack and its tunnel", "shell": "bash", "env": {"CLOUDFLARE_TUNNEL_TOKEN": TOKEN_SECRET, "NATIVE_TUNNEL_HOSTNAME": HOST_VAR},
      "run": 'mkdir -p "$RUNNER_TEMP/remote"\nexport E2E_REMOTE_DIR="$RUNNER_TEMP/remote"\nnohup node tests/e2e/harness/run.mjs --only E2E-publishing-native-remote > "$E2E_REMOTE_DIR/harness.log" 2>&1 &\necho $! > "$E2E_REMOTE_DIR/harness.pid"\n'},
-    {"name": "Wait for the tunnel and mask it", "run": f'{RV} server-wait-ready --dir "$RUNNER_TEMP/remote" --timeout-min 45'},
+    {"name": "Wait for the tunnel and mask it", "env": {"NATIVE_TUNNEL_HOSTNAME": HOST_VAR}, "run": f'{RV} server-wait-ready --dir "$RUNNER_TEMP/remote" --timeout-min 45'},
     {"name": "Make sure a handshake exists", "if": "always()", "run": f'{RV} server-ensure-handshake --dir "$RUNNER_TEMP/remote"'},
     {"name": "Publish the handshake", "if": "always()", "uses": UPLOAD_SHA,
      "with": {"name": "native-handshake-${{ github.run_attempt }}", "path": "${{ runner.temp }}/remote/handshake.json", "retention-days": 1, "if-no-files-found": "error"}},
@@ -179,12 +186,23 @@ def same_steps(actual, expected, label):
 
 
 # Top level.
-need(set(wf) == {"name", True, "permissions", "jobs"}, f"unexpected top-level keys {sorted(map(str, wf))}")
+need(set(wf) == {"name", True, "permissions", "concurrency", "jobs"}, f"unexpected top-level keys {sorted(map(str, wf))}")
 need(wf.get("permissions") == {"contents": "read", "actions": "read"}, "top-level permissions must be exactly contents: read and actions: read (the handshake is read from this run's artifacts)")
 on = wf.get(True, {})
 BASE_TRIGGERS = {"workflow_call", "workflow_dispatch", "schedule"}
 need(set(on) == BASE_TRIGGERS, f"unexpected triggers {sorted(on)} (no push trigger of any form)")
-need(on.get("workflow_call") in ({}, None), "workflow_call must declare no secrets or inputs")
+need(same(on.get("workflow_call"), {"secrets": {"CLOUDFLARE_TUNNEL_TOKEN": {"required": False}}}), f"workflow_call must declare exactly the optional secret CLOUDFLARE_TUNNEL_TOKEN and no inputs: {on.get('workflow_call')!r}")
+# D33: two connectors on one named tunnel split its traffic, so the runs that use it queue (never cancel one another, never replace the pending one);
+# a run with no tunnel configured has a group of its own, so it neither waits nor is waited for. A group at the run level also holds the native
+# jobs of a queued run back until its turn, so their handshake wait does not run while they are queued.
+need(same(wf.get("concurrency"), {"group": CONCURRENCY_GROUP, "cancel-in-progress": False, "queue": "max"}), f"the workflow needs exactly the run-level concurrency group of the named tunnel, queued with cancel-in-progress: false: {wf.get('concurrency')!r}")
+# The secret: one `secrets:` key (workflow_call) and two reads (the real-server job's mask and start steps, whose text is pinned above); nothing
+# else may mention `secrets` (a job env, `secrets: inherit`, toJSON(secrets), an interpolation into a run script). The variable is read only
+# as NATIVE_TUNNEL_HOSTNAME, in the pinned places.
+need(len(re.findall(r"\bsecrets\b", text)) == 3 and text.count("secrets.CLOUDFLARE_TUNNEL_TOKEN") == 2, f"native-clients.yml may mention `secrets` only in workflow_call and the real-server job's two steps (found {len(re.findall(chr(92) + 'bsecrets' + chr(92) + 'b', text))})")
+need(sorted(re.findall(r"\bvars\b\S*", text)) == ["vars.NATIVE_TUNNEL_HOSTNAME"] * 4 + [], "native-clients.yml may read only vars.NATIVE_TUNNEL_HOSTNAME, in the concurrency group and three steps")
+need(not re.search(r"\$\{\{[^}]*\bsecrets\b[^}]*\}\}", "\n".join(str(st.get("run", "")) for j in (wf.get("jobs") or {}).values() for st in (j.get("steps") or []))), "a secret must reach a step through env:, never interpolated into a run script (it would be in argv)")
+need("--token" not in text, "the tunnel token must not be passed as a --token argument")
 need(on.get("workflow_dispatch") in ({}, None), "workflow_dispatch must declare no inputs")
 need(on.get("schedule") == [{"cron": "23 4 * * *"}], "unexpected schedule")
 jobs = wf.get("jobs", {})
@@ -213,6 +231,8 @@ need(set(linux) == {"runs-on", "timeout-minutes", "steps"}, f"linux-managed has 
 need(linux.get("runs-on") == "ubuntu-24.04", "linux-managed must run on ubuntu-24.04")
 need(linux.get("timeout-minutes") == 120, "unexpected timeout")
 same_steps(linux.get("steps"), LINUX_STEPS, "linux-managed")
+for name in ("native-clients", "linux-managed"):
+    need("secrets" not in json.dumps(jobs.get(name, {})), f"job {name} must not read a secret (the tunnel token belongs to real-server only)")
 
 # The real-server job: a hard timeout that covers its bounded waits (45 + 55 + 10 minutes: the ready wait covers stack-up, about 14 minutes, plus the quick-tunnel retries, 25 minutes of waits and 8 launches), nothing conditional
 # but the always() steps, no `needs` (a job cannot need one that is still running: the jobs rendezvous
@@ -237,14 +257,21 @@ need(client_wait.index("maskLines(handshake)") < client_wait.index("writeFileSyn
 need("maskLines(handshake)" in rendezvous[rendezvous.index('command === "server-wait-ready"'):rendezvous.index('command === "server-ensure-handshake"')], "rendezvous.mjs server-wait-ready must print the masks")
 need("parseHandshake(" in client_wait, "rendezvous.mjs client-wait must validate the handshake before using it")
 need("jobKey(handshake.key, label)" in client_wait and "writeFileSync(keyFile, `${derived}" in client_wait, "rendezvous.mjs client-wait must give the probation the job's derived key, not the throwaway key")
+scenario = option("--remote-scenario", root / "tests/e2e/scenarios/publishing-native-remote.mjs").read_text(encoding="utf-8")
+need("env: { ...inherited, TUNNEL_TOKEN: named.token }" in scenario and "CLOUDFLARE_TUNNEL_TOKEN: _token, ...inherited" in scenario, "publishing-native-remote.mjs must give cloudflared the tunnel token only as TUNNEL_TOKEN in its environment")
+need("--token" not in scenario and "named.token" not in scenario.replace("TUNNEL_TOKEN: named.token", "").replace("named.token).join", ""), "publishing-native-remote.mjs must not put the tunnel token in argv or anywhere but TUNNEL_TOKEN and the tail redaction")
+need('tail.split(named.token).join("***")' in scenario, "publishing-native-remote.mjs must redact the tunnel token from the output tail")
+need("const NAMED_TUNNEL_PORT" in scenario.replace("export ", ""), "publishing-native-remote.mjs must keep the named tunnel's fixed port")
 fetcher = option("--cloudflared-js", root / "tests/e2e/native/cloudflared.mjs").read_text(encoding="utf-8")
 need("expected: pin.sha256" in fetcher and "downloadUrl(pin)" in fetcher, "cloudflared.mjs must download the pinned version and verify the pinned checksum")
 
 # release.yml: the gate. `native` calls this workflow with nothing conditional, and both
 # `release` and `publish` wait for it.
 release = release_wf["jobs"]
-need(release.get("native") == {"needs": "test", "permissions": {"contents": "read", "actions": "read"}, "uses": "./.github/workflows/native-clients.yml"},
-     f"release.yml's native job must be exactly a call of native-clients.yml after test (no if, secrets or with): {release.get('native')}")
+NATIVE_CALL_SECRETS = {"CLOUDFLARE_TUNNEL_TOKEN": TOKEN_SECRET}
+need(release_path.read_text(encoding="utf-8").count("secrets.CLOUDFLARE_TUNNEL_TOKEN") == 1, "release.yml may read secrets.CLOUDFLARE_TUNNEL_TOKEN once, in the native call")
+need(release.get("native") == {"needs": "test", "permissions": {"contents": "read", "actions": "read"}, "uses": "./.github/workflows/native-clients.yml", "secrets": NATIVE_CALL_SECRETS},
+     f"release.yml's native job must be exactly a call of native-clients.yml after test that passes only CLOUDFLARE_TUNNEL_TOKEN by name (no if, with, secrets: inherit or other secret): {release.get('native')}")
 for gated in ("release", "publish"):
     needs = release.get(gated, {}).get("needs")
     needs = [needs] if isinstance(needs, str) else (needs or [])
@@ -379,7 +406,9 @@ for job_name, job in release.items():
     # security-events: write only uploads code-scanning results (codeql); everything else that writes publishes.
     # Allowlist: nothing above `read` outside a job that needs native and e2e (the codeql upload is the one exception).
     writes = isinstance(perms, str) and perms != "read-all" or isinstance(perms, dict) and any(str(v) != "read" for k, v in perms.items() if k != "security-events")
-    job_text = json.dumps(job)
+    # The native call's one allowed secret (D33) is the named-tunnel token, handed to a workflow whose real-server job alone reads it; it
+    # publishes nothing, so it does not make the call a publishing job.
+    job_text = json.dumps({k: v for k, v in job.items() if not (job_name == "native" and k == "secrets" and v == NATIVE_CALL_SECRETS)})
     sensitive = writes or "environment" in job or "secrets" in job_text or bool(PUBLISHING.search(job_text))
     # native-service only lets its called workflow's attest jobs (which compile nothing, see above) attest the throwaway CI package its
     # lifecycle jobs install (nothing is published or released from it): exactly those permissions, no environment, no secrets.
@@ -866,7 +895,7 @@ for job in ((release_wf or {}).get("jobs") or {}).values():
         if isinstance(step, dict) and "uses" in step:
             need(re.search(r"@[0-9a-f]{40}$", str(step["uses"])) is not None, f"release.yml: step action not pinned to a commit SHA: {step['uses']} (security-8-4)")
 for forbidden in ["continue-on-error", "client_cert", "TWINE_CERT", "TWINE_CLIENT_CERT", "--cert", "NPM_TOKEN", "PYPI_TOKEN", "TWINE_PASSWORD",
-                  "NODE_TLS_REJECT_UNAUTHORIZED", "NATIVE_PINS_FILE", "curl ", "wget ", "Invoke-WebRequest", "releases/latest", "E2E_TUNNEL", "NATIVE_RENDEZVOUS", "secrets.", "vars.", "NATIVE_E2E", "secrets:"]:
+                  "NODE_TLS_REJECT_UNAUTHORIZED", "NATIVE_PINS_FILE", "curl ", "wget ", "Invoke-WebRequest", "releases/latest", "E2E_TUNNEL", "NATIVE_RENDEZVOUS", "NATIVE_E2E"]:
     need(forbidden not in text, f"workflow must not contain {forbidden}")
 
 # ---- cluster.yml (slice 26): a workflow of its own, held to the same rules as the pinned ones ----

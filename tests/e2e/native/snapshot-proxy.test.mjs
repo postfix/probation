@@ -88,7 +88,6 @@ stuckReq.on("error", () => {});
 await new Promise((resolve) => setTimeout(resolve, 300));
 assert.equal(await Promise.race([stuck.close().then(() => "closed"), new Promise((resolve) => setTimeout(() => resolve("hung"), 4000))]), "closed", "close() ends a request in flight");
 await proxy.close(); await failing.close();
-console.log("snapshot-proxy.test: ok");
 
 // Per-job keys: the probation of a job sends jobKey(key, label), which the proxy attributes (`via`) and never forwards.
 {
@@ -114,3 +113,15 @@ console.log("snapshot-proxy.test: ok");
   assert.ok(!JSON.stringify(jp.log).includes(jobKey(key, "darwin-arm64")), "the log never holds a key");
   await jp.close();
 }
+
+// A named tunnel routes to a fixed loopback port (D33): the proxy listens where it is told, and still answers on it.
+{
+  const probe = await startSnapshotProxy({ key, forward: async () => ({ status: 200, body: Buffer.from("{}") }) });
+  const fixed = probe.port;
+  await probe.close();
+  const pinned = await startSnapshotProxy({ key, port: fixed, forward: async () => ({ status: 200, body: Buffer.from("{}") }) });
+  assert.equal(pinned.port, fixed, "the requested port is the one it listens on");
+  assert.equal(pinned.address, "127.0.0.1", "and only on loopback");
+  await pinned.close();
+}
+console.log("snapshot-proxy.test: ok");

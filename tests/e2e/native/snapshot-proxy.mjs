@@ -15,7 +15,7 @@ const sameKey = (given, key) => {
   return a.length === b.length && timingSafeEqual(a, b);
 };
 
-export async function startSnapshotProxy({ key, labels = [], forward, host = "127.0.0.1", maxLog = 10_000 }) {
+export async function startSnapshotProxy({ key, labels = [], forward, host = "127.0.0.1", port = 0, maxLog = 10_000 }) {
   const log = [];
   const derived = labels.map((label) => [label, jobKey(key, label)]);
   let dropped = 0; // the tunnel is public: unauthenticated requests are logged only up to maxLog, then counted
@@ -45,7 +45,7 @@ export async function startSnapshotProxy({ key, labels = [], forward, host = "12
       answer(502, "bad gateway\n");
     }
   });
-  await new Promise((resolve) => server.listen(0, host, resolve));
+  await new Promise((resolve) => server.listen(port, host, resolve));
   return {
     port: server.address().port,
     address: server.address().address,

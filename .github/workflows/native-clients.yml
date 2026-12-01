@@ -5,8 +5,12 @@ name: Native package clients
 # built `probation`, loopback Node fake registries and a runner-generated test CA, against the REAL
 # Linux policy server: the real-server job runs the real stack (policy server, portal, catalog with
 # both registries and their private-egress approvals) and exposes only the policy snapshot, with the
-# run's throwaway service key, through a cloudflared quick tunnel (a pinned, checksum-verified
-# release; no account, no named tunnel, no repository secret). The jobs meet through run artifacts
+# run's throwaway service key, through a pinned, checksum-verified cloudflared. By default that is a quick
+# tunnel (no account, no secret). When the repository secret CLOUDFLARE_TUNNEL_TOKEN and the variable
+# NATIVE_TUNNEL_HOSTNAME are both set (D33), it is the user's named tunnel instead, which routes that hostname
+# to http://localhost:8787 (the proxy's fixed port); one of the two alone fails the job. Only the real-server
+# job holds the secret, and release.yml passes it to this workflow by name. Runs of the named tunnel share one
+# concurrency group (a second connector on the tunnel would take half its traffic) and queue, never cancel. The jobs meet through run artifacts
 # (tests/e2e/native/rendezvous.mjs), every wait bounded: `native-handshake-<attempt>` from the server job,
 # `native-done-<platform>-<attempt>` from each native job. The server job then checks that every native job
 # really reached it, and tears the tunnel down (always). The handshake artifact holds the tunnel URL
@@ -17,6 +21,9 @@ name: Native package clients
 
 on:
   workflow_call:
+    secrets:
+      CLOUDFLARE_TUNNEL_TOKEN:
+        required: false
   workflow_dispatch:
   schedule:
     - cron: "23 4 * * *"
@@ -24,6 +31,12 @@ on:
 permissions:
   contents: read
   actions: read
+
+# One run at a time on the named tunnel, queued (up to 100) instead of replaced; quick-tunnel runs each get a group of their own.
+concurrency:
+  group: ${{ vars.NATIVE_TUNNEL_HOSTNAME != '' && 'native-real-server-tunnel' || format('native-quick-tunnel-{0}', github.run_id) }}
+  cancel-in-progress: false
+  queue: max
 
 jobs:
   native-clients:
@@ -125,6 +138,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          NATIVE_TUNNEL_HOSTNAME: ${{ vars.NATIVE_TUNNEL_HOSTNAME }}
         run: node tests/e2e/native/rendezvous.mjs client-wait --repo "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --label "$NATIVE_PLATFORM" --out "$RUNNER_TEMP/handshake" --timeout-min 50
       - name: Probe the tunnel as this job
         shell: bash
@@ -186,14 +200,24 @@ jobs:
       - run: npm ci --prefix tests/e2e --no-audit --no-fund
       - name: Fetch cloudflared (pinned, checksum-verified)
         run: node tests/e2e/native/cloudflared.mjs fetch "$RUNNER_TEMP/cloudflared"
+      - name: Mask the tunnel token
+        shell: bash
+        env:
+          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+        run: if [ -n "$CLOUDFLARE_TUNNEL_TOKEN" ]; then echo "::add-mask::$CLOUDFLARE_TUNNEL_TOKEN"; fi
       - name: Start the real stack and its tunnel
         shell: bash
+        env:
+          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+          NATIVE_TUNNEL_HOSTNAME: ${{ vars.NATIVE_TUNNEL_HOSTNAME }}
         run: |
           mkdir -p "$RUNNER_TEMP/remote"
           export E2E_REMOTE_DIR="$RUNNER_TEMP/remote"
           nohup node tests/e2e/harness/run.mjs --only E2E-publishing-native-remote > "$E2E_REMOTE_DIR/harness.log" 2>&1 &
           echo $! > "$E2E_REMOTE_DIR/harness.pid"
       - name: Wait for the tunnel and mask it
+        env:
+          NATIVE_TUNNEL_HOSTNAME: ${{ vars.NATIVE_TUNNEL_HOSTNAME }}
         run: node tests/e2e/native/rendezvous.mjs server-wait-ready --dir "$RUNNER_TEMP/remote" --timeout-min 45
       - name: Make sure a handshake exists
         if: always()

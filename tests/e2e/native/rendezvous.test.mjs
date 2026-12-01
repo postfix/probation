@@ -1,7 +1,7 @@
 // The handshake between the real-server job and the native jobs, with a fake clock and a fake artifact API.
 // node tests/e2e/native/rendezvous.test.mjs
 import assert from "node:assert/strict";
-import { jobKey, handshakeArtifact, doneArtifact, envLines, maskLines, parseHandshake, pollUntil, waitForArtifact, waitForAll, failedHandshake, signalablePid } from "./rendezvous.mjs";
+import { jobKey, handshakeArtifact, doneArtifact, envLines, maskLines, parseHandshake, tunnelHostname, pollUntil, waitForArtifact, waitForAll, failedHandshake, signalablePid } from "./rendezvous.mjs";
 
 const key = "prb_" + "e".repeat(32);
 const ready = { status: "ready", url: "https://quiet-river-1234.trycloudflare.com", key, npmId: 4, pypiId: 5, npmPort: 43111, hiddenName: "token-private-ab12cd34" };
@@ -66,6 +66,29 @@ bad({ hiddenName: "../x" }, "a hidden name");
 bad({ status: "ok" }, "an unknown status");
 assert.throws(() => parseHandshake("not json"), /handshake/);
 assert.throws(() => parseHandshake(JSON.stringify(failedHandshake("tunnel did not come up"))), /server job failed: tunnel did not come up/);
+
+// A named tunnel (D33): with NATIVE_TUNNEL_HOSTNAME set, exactly that https origin is the only URL accepted; without it, only a quick tunnel is.
+{
+  const hostname = "e2e.example.com";
+  const named = { ...ready, url: `https://${hostname}` };
+  assert.deepEqual(parseHandshake(JSON.stringify(named), { hostname }), named);
+  const refused = (patch, options, why) => assert.throws(() => parseHandshake(JSON.stringify({ ...named, ...patch }), options), /handshake/, why);
+  refused({}, undefined, "a named origin with no hostname configured");
+  refused({}, { hostname: "other.example.com" }, "another configured hostname");
+  refused({ url: `https://${hostname}.evil.example` }, { hostname }, "a suffix trick");
+  refused({ url: `https://evil.example/${hostname}` }, { hostname }, "another host");
+  refused({ url: `http://${hostname}` }, { hostname }, "not https");
+  refused({ url: `https://${hostname}/path` }, { hostname }, "a path");
+  refused({ url: `https://${hostname}:8443` }, { hostname }, "a port");
+  refused({ url: `https://user@${hostname}` }, { hostname }, "credentials");
+  refused({ url: ready.url }, { hostname }, "a quick-tunnel URL when a named tunnel is configured");
+  assert.equal(tunnelHostname(undefined), "");
+  assert.equal(tunnelHostname("  "), "");
+  assert.equal(tunnelHostname(` ${hostname}\n`), hostname);
+  for (const badName of ["Example.com", "e2e", "https://e2e.example.com", "e2e.example.com/x", "e2e.example.com:443", "-e2e.example.com", "e2e..example.com", "e2e_x.example.com"]) {
+    assert.throws(() => tunnelHostname(badName), /NATIVE_TUNNEL_HOSTNAME/, badName);
+  }
+}
 
 // Masks come first and cover the URL, its host and the key; the env lines carry no key.
 const masks = maskLines(ready);

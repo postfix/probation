@@ -79,13 +79,25 @@ export async function waitForAll({ list, names, timeoutMs, intervalMs, now = rea
 export const failedHandshake = (reason) => ({ status: "failed", reason: String(reason) });
 
 /// The handshake is strict because a native job sends its throwaway key to the URL in it.
-export function parseHandshake(text) {
+/// A named tunnel's hostname (the NATIVE_TUNNEL_HOSTNAME repository variable): "" when unset, else a bare lowercase DNS name.
+export function tunnelHostname(value) {
+  const name = (value ?? "").trim();
+  if (name && !/^(?=.{4,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/.test(name)) {
+    throw new Error(`NATIVE_TUNNEL_HOSTNAME must be a bare lowercase hostname such as e2e.example.com, got ${JSON.stringify(name)}`);
+  }
+  return name;
+}
+
+/// With a named tunnel configured the URL must be exactly https://<hostname>; without one, only a quick-tunnel origin is accepted.
+export function parseHandshake(text, { hostname = "" } = {}) {
   let h;
   try { h = JSON.parse(text); } catch { throw new Error("handshake is not JSON"); }
   if (h?.status === "failed") throw new Error(`handshake: the real server job failed: ${h.reason ?? "no reason given"}`);
   const bad = (what) => { throw new Error(`handshake: ${what}`); };
   if (h?.status !== "ready") bad(`unknown status ${JSON.stringify(h?.status)}`);
-  if (typeof h.url !== "string" || !/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(h.url)) bad("the URL is not a bare https quick-tunnel origin");
+  const named = tunnelHostname(hostname);
+  const allowed = named ? h.url === `https://${named}` : typeof h.url === "string" && /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(h.url);
+  if (!allowed) bad(named ? "the URL is not the configured named-tunnel origin" : "the URL is not a bare https quick-tunnel origin");
   if (typeof h.key !== "string" || !/^prb_[A-Za-z0-9]{32}$/.test(h.key)) bad("the service key is malformed");
   for (const field of ["npmId", "pypiId"]) if (!Number.isSafeInteger(h[field]) || h[field] < 1 || h[field] > 2 ** 31) bad(`${field} is not a registry id`);
   if (!Number.isInteger(h.npmPort) || h.npmPort < 1024 || h.npmPort > 65535) bad("npmPort is not a high port");
@@ -119,7 +131,7 @@ async function main(command) {
     await waitForArtifact({ list: artifactsOf(repo, run), name: handshakeArtifact(attempt()), timeoutMs: minutes("timeout-min", 50), intervalMs: 15_000 });
     mkdirSync(out, { recursive: true });
     gh(["run", "download", run, "--repo", repo, "--name", handshakeArtifact(attempt()), "--dir", out]);
-    const handshake = parseHandshake(readFileSync(join(out, "handshake.json"), "utf8"));
+    const handshake = parseHandshake(readFileSync(join(out, "handshake.json"), "utf8"), { hostname: process.env.NATIVE_TUNNEL_HOSTNAME });
     const derived = jobKey(handshake.key, label);
     console.log(maskLines(handshake).join("\n"));
     console.log(`::add-mask::${derived}`);
@@ -156,7 +168,7 @@ async function main(command) {
         check: async () => existsSync(file) || (existsSync(pidFile) && !alive(Number(readFileSync(pidFile, "utf8"))) ? (() => { throw new Error("the stack process ended before the tunnel was up"); })() : false),
         timeoutMs: minutes("timeout-min", 30), intervalMs: 3_000, what: "the real stack and its tunnel",
       });
-      const handshake = parseHandshake(readFileSync(file, "utf8"));
+      const handshake = parseHandshake(readFileSync(file, "utf8"), { hostname: process.env.NATIVE_TUNNEL_HOSTNAME });
       console.log(maskLines(handshake).join("\n"));
       console.log("handshake ready");
     } catch (error) {

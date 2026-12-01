@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import http from "node:http";
-import { openTunnel } from "../scenarios/publishing-native-remote.mjs";
+import { NAMED_TUNNEL_PORT, openTunnel } from "../scenarios/publishing-native-remote.mjs";
 import { defaultDownload, downloadUrl, installVerified, loadPin, redirectAllowed, sha256Of } from "./cloudflared.mjs";
 
 const scratch = process.env.NATIVE_TEST_SCRATCH;
@@ -66,10 +66,12 @@ rmSync(dir, { recursive: true, force: true });
 }
 // openTunnel with a portable stub: CLOUDFLARED is node itself and NODE_OPTIONS=--require <stub.cjs> makes node run the stub
 // (print, keep state, exit) before it treats `tunnel` as a script, so the same code runs on Linux, macOS and Windows.
-const tunnelWith = async (sdir, stubSource, extra = {}) => {
+const tunnelWith = async (sdir, stubSource, extra = {}, env = {}) => {
   const stub = join(sdir, "stub.cjs");
   writeFileSync(stub, stubSource);
-  const saved = { CLOUDFLARED: process.env.CLOUDFLARED, NODE_OPTIONS: process.env.NODE_OPTIONS };
+  const saved = Object.fromEntries(["CLOUDFLARED", "NODE_OPTIONS", "CLOUDFLARE_TUNNEL_TOKEN", "NATIVE_TUNNEL_HOSTNAME", "TUNNEL_TOKEN"].map((k) => [k, process.env[k]]));
+  for (const k of ["CLOUDFLARE_TUNNEL_TOKEN", "NATIVE_TUNNEL_HOSTNAME", "TUNNEL_TOKEN"]) delete process.env[k];
+  Object.assign(process.env, env);
   process.env.CLOUDFLARED = process.execPath;
   process.env.NODE_OPTIONS = `--require ${JSON.stringify(stub)}`;
   const delays = []; const logs = [];
@@ -84,7 +86,8 @@ const tunnelWith = async (sdir, stubSource, extra = {}) => {
 const prologue = (sdir) => `const fs = require("fs"); const st = ${JSON.stringify(join(sdir, "calls"))};
 const calls = (fs.existsSync(st) ? Number(fs.readFileSync(st, "utf8")) : 0) + 1; fs.writeFileSync(st, String(calls));
 const say = (fd, t) => fs.writeSync(fd, t + "\\n");\n`;
-const RATE = `say(2, "2026-12-01T00:00:00Z ERR quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed"); process.exit(1);`;
+const RATE_LINE = `say(2, "2026-12-01T00:00:00Z ERR quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed");`;
+const RATE = `${RATE_LINE} process.exit(1);`;
 const callsOf = (sdir) => Number(readFileSync(join(sdir, "calls"), "utf8"));
 
 // A cloudflared that dies before the tunnel is up: the rejection carries the tail of what it printed (bounded), after the old message.
@@ -132,9 +135,63 @@ const callsOf = (sdir) => Number(readFileSync(join(sdir, "calls"), "utf8"));
   assert.match(other.err.message, /^cloudflared exited 1 before the tunnel was up/);
   // A 429 line with another exit code is not the rate limit either.
   rmSync(join(sdir, "calls"));
-  const code2 = await tunnelWith(sdir, `${prologue(sdir)}say(2, "status 429: [10000] Tunnelstore request failed"); process.exit(2);`);
+  const code2 = await tunnelWith(sdir, `${prologue(sdir)}${RATE_LINE} process.exit(2);`);
   assert.equal(callsOf(sdir), 1, "exit code 2 is not retried");
   assert.match(code2.err.message, /exited 2/);
+  rmSync(sdir, { recursive: true, force: true });
+}
+// The named tunnel (D33): with CLOUDFLARE_TUNNEL_TOKEN and NATIVE_TUNNEL_HOSTNAME both set, `cloudflared tunnel run` gets the token through
+// TUNNEL_TOKEN only, the handshake URL is https://<hostname>, and a failure's tail never shows the token. The quick tunnel above is untouched.
+{
+  const sdir = mkdtempSync(join(scratch, "cf-named-"));
+  const token = `eyJhIjoiTEVBSy1NRSIsInQiOiJ0b2tlbi1zZWNyZXQi${"x".repeat(24)}`;
+  const named = { CLOUDFLARE_TUNNEL_TOKEN: token, NATIVE_TUNNEL_HOSTNAME: "e2e.example.com" };
+  assert.equal(NAMED_TUNNEL_PORT, 8787, "the port the user's tunnel route points at (docs cite it)");
+  const record = `fs.writeFileSync(${JSON.stringify(join(sdir, "seen.json"))}, JSON.stringify({ argv: process.argv.slice(1).map((a, i) => (i === 0 ? "tunnel" : a)), tunnelToken: process.env.TUNNEL_TOKEN ?? null, legacy: process.env.CLOUDFLARE_TUNNEL_TOKEN ?? null }));`;
+  const seenOf = () => JSON.parse(readFileSync(join(sdir, "seen.json"), "utf8"));
+  // Success: the registered-connection line is the ready signal; no retry wait, one launch.
+  const up = await tunnelWith(sdir, `${prologue(sdir)}${record} say(2, "INF Registered tunnel connection connIndex=0 location=fra01 protocol=http2"); setInterval(() => {}, 1000);`, {}, named);
+  up.tunnel?.stop();
+  assert.equal(up.tunnel?.url, "https://e2e.example.com", `resolved: ${up.err?.message}`);
+  assert.equal(callsOf(sdir), 1);
+  assert.deepEqual(up.delays, []);
+  const seen = seenOf();
+  assert.equal(seen.tunnelToken, token, "the token reaches cloudflared in TUNNEL_TOKEN");
+  assert.equal(seen.legacy, null, "and under no other name");
+  assert.deepEqual(seen.argv.slice(0, 4), ["tunnel", "--no-autoupdate", "--protocol", "http2"]);
+  assert.equal(seen.argv.at(-1), "run", "the named tunnel runs by token, with no --url");
+  assert.ok(!seen.argv.some((a) => a.includes(token) || a === "--token" || a === "--url"), "the token is never in argv");
+  assert.ok(!up.logs.join("\n").includes(token), "nor in the log");
+  // A failure that echoes the token: the token is redacted from the tail, the rest stays, and a 429 line is not retried here.
+  rmSync(join(sdir, "calls"));
+  const failed = await tunnelWith(sdir, `${prologue(sdir)}say(2, "ERR bad token ${token} status 429"); say(2, "ERR quick tunnel provisioning failed with status 429"); process.exit(1);`, {}, named);
+  assert.match(failed.err.message, /^cloudflared exited 1 before the tunnel was up/);
+  assert.ok(!failed.err.message.includes(token), "the token is not in the failure tail");
+  assert.match(failed.err.message, /bad token \*\*\* status 429/, "the redaction leaves the rest of the line");
+  assert.equal(callsOf(sdir), 1, "named mode has no quick-tunnel retry");
+  assert.deepEqual(failed.delays, []);
+  // One of the two alone fails before anything is launched, naming what is missing and never the token.
+  rmSync(join(sdir, "calls"));
+  const onlyToken = await tunnelWith(sdir, `${prologue(sdir)}process.exit(0);`, {}, { CLOUDFLARE_TUNNEL_TOKEN: token });
+  assert.match(onlyToken.err.message, /NATIVE_TUNNEL_HOSTNAME/);
+  assert.match(onlyToken.err.message, /both or neither/);
+  assert.ok(!onlyToken.err.message.includes(token));
+  const onlyHost = await tunnelWith(sdir, `${prologue(sdir)}process.exit(0);`, {}, { NATIVE_TUNNEL_HOSTNAME: "e2e.example.com" });
+  assert.match(onlyHost.err.message, /CLOUDFLARE_TUNNEL_TOKEN/);
+  assert.match(onlyHost.err.message, /both or neither/);
+  const badHost = await tunnelWith(sdir, `${prologue(sdir)}process.exit(0);`, {}, { ...named, NATIVE_TUNNEL_HOSTNAME: "https://e2e.example.com/x" });
+  assert.match(badHost.err.message, /NATIVE_TUNNEL_HOSTNAME must be a bare lowercase hostname/);
+  assert.ok(!badHost.err.message.includes(token));
+  assert.ok(!existsSync(join(sdir, "calls")), "cloudflared was not launched for any of them");
+  // Neither set (or both empty, which is what an unset repository variable and secret expand to): the quick tunnel, as before.
+  for (const empty of [{}, { CLOUDFLARE_TUNNEL_TOKEN: "", NATIVE_TUNNEL_HOSTNAME: "" }]) {
+    const quick = await tunnelWith(sdir, `${prologue(sdir)}${record} say(1, "INF https://quick-1.trycloudflare.com"); setInterval(() => {}, 1000);`, {}, empty);
+    quick.tunnel?.stop();
+    assert.equal(quick.tunnel?.url, "https://quick-1.trycloudflare.com", `resolved: ${quick.err?.message}`);
+    assert.deepEqual(seenOf().argv, ["tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://127.0.0.1:1"], "the quick tunnel's command line is unchanged");
+    assert.equal(seenOf().tunnelToken, null);
+    rmSync(join(sdir, "calls"));
+  }
   rmSync(sdir, { recursive: true, force: true });
 }
 console.log("cloudflared.test: ok");

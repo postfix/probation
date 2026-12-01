@@ -172,6 +172,9 @@ jobs:
       contents: read
       actions: read
     uses: ./.github/workflows/native-clients.yml
+    # The named tunnel's token, passed by name (never `secrets: inherit`); the called workflow hands it to its real-server job only.
+    secrets:
+      CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
 
   # Row 25: the machine-wide native service lifecycle on Linux, macOS and Windows, the native package tools on all three, and the
   # pinned Docker Engine daemon pull. Nothing is released unless every one of them passes (a skipped lane fails it).

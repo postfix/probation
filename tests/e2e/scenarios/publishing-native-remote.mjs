@@ -5,6 +5,7 @@ import https from "node:https";
 import { join } from "node:path";
 import { remoteSnapshotFindings } from "../native/assertions.mjs";
 import { setupRealCatalog } from "../native/portal-setup.mjs";
+import { tunnelHostname } from "../native/rendezvous.mjs";
 import { SNAPSHOT_PATH, startSnapshotProxy } from "../native/snapshot-proxy.mjs";
 
 // The real Linux policy server for the macOS, Windows and Linux native jobs (native-clients.yml). This scenario runs in
@@ -17,23 +18,46 @@ import { SNAPSHOT_PATH, startSnapshotProxy } from "../native/snapshot-proxy.mjs"
 //   CLOUDFLARED                the verified cloudflared binary (cloudflared.mjs)
 //   NATIVE_REMOTE_EXPECT       job labels that must have reached the server (default linux-x64,darwin-arm64,win32-x64)
 //   NATIVE_REMOTE_DEADLINE_S   hard deadline for the whole wait (default 3600)
+//   CLOUDFLARE_TUNNEL_TOKEN    with NATIVE_TUNNEL_HOSTNAME (both or neither): run a named tunnel (D33) to https://<hostname> instead of a
+//                              quick tunnel; the user's tunnel routes that hostname to http://localhost:8787 (NAMED_TUNNEL_PORT)
 //   E2E_TUNNEL=stub            test seam: no tunnel, the proxy's own http address is the "tunnel" (local checks only)
 export const meta = { id: "E2E-publishing-native-remote", title: "real policy server behind a quick tunnel for the native jobs", suites: [], stack: "own" };
 
 const NPM_PORT = 43111;
 
+/// The loopback port the snapshot proxy listens on in named mode; the user's tunnel route (Service URL http://localhost:8787) points here.
+export const NAMED_TUNNEL_PORT = 8787;
+
+/// null for a quick tunnel; {token, hostname} for a named one. Exactly one of the two settings is a configuration error.
+/// Unset and empty are the same (an unset repository secret or variable expands to ""). Messages never carry the token.
+export function namedTunnel(env = process.env) {
+  const token = (env.CLOUDFLARE_TUNNEL_TOKEN ?? "").trim();
+  const hostname = tunnelHostname(env.NATIVE_TUNNEL_HOSTNAME);
+  if (!token && !hostname) return null;
+  if (!token || !hostname) {
+    throw new Error(`the named tunnel needs both or neither: ${token ? "CLOUDFLARE_TUNNEL_TOKEN (secret) is set but NATIVE_TUNNEL_HOSTNAME (variable) is not" : "NATIVE_TUNNEL_HOSTNAME (variable) is set but CLOUDFLARE_TUNNEL_TOKEN (secret) is not"}`);
+  }
+  return { token, hostname };
+}
+
 // One cloudflared launch. Rejects with an error that carries the last output (`tail`) and the exit code (`code`).
-function launchTunnel(proxyPort, dir) {
+function launchTunnel(proxyPort, dir, named) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.env.CLOUDFLARED, ["tunnel", "--no-autoupdate", "--protocol", "http2", "--url", `http://127.0.0.1:${proxyPort}`], { stdio: ["ignore", "pipe", "pipe"] });
+    // A named tunnel gets its token only as TUNNEL_TOKEN (argv shows in process lists) and its routing from the account, so there is no --url.
+    const { CLOUDFLARE_TUNNEL_TOKEN: _token, ...inherited } = process.env;
+    const child = named
+      ? spawn(process.env.CLOUDFLARED, ["tunnel", "--no-autoupdate", "--protocol", "http2", "run"], { stdio: ["ignore", "pipe", "pipe"], env: { ...inherited, TUNNEL_TOKEN: named.token } })
+      : spawn(process.env.CLOUDFLARED, ["tunnel", "--no-autoupdate", "--protocol", "http2", "--url", `http://127.0.0.1:${proxyPort}`], { stdio: ["ignore", "pipe", "pipe"] });
     writeFileSync(join(dir, "cloudflared.pid"), `${child.pid}\n`);
     // The last ~40 lines (at most 8 KiB) of combined output, so a failure says why cloudflared stopped.
     let tail = "";
     const fail = (message, code) => reject(Object.assign(new Error(`${message}\n--- cloudflared output (last lines) ---\n${tail}`), { tail, code }));
     const timer = setTimeout(() => { child.kill(); fail("cloudflared printed no tunnel address in 90 s"); }, 90_000);
     const seen = (chunk) => {
-      tail = `${tail}${chunk}`.split("\n").slice(-41).join("\n").slice(-8192);
-      const found = chunk.toString().match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/);
+      tail = `${tail}${chunk}`;
+      if (named) tail = tail.split(named.token).join("***"); // the tail is the only place cloudflared's output can reach a log
+      tail = tail.split("\n").slice(-41).join("\n").slice(-8192);
+      const found = named ? /Registered tunnel connection/.test(chunk.toString()) && { 0: `https://${named.hostname}` } : chunk.toString().match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/);
       if (found) { clearTimeout(timer); resolve({ url: found[0], stop: () => child.kill() }); }
     };
     child.stdout.on("data", seen);
@@ -50,9 +74,11 @@ const isRateLimit = (error) => error.code === 1 && /quick tunnel provisioning fa
 // `sleep` and `log` are test seams: the retry waits and the retry log lines.
 export async function openTunnel(proxyPort, dir, { sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log = () => {} } = {}) {
   if (process.env.E2E_TUNNEL === "stub") return { url: `http://127.0.0.1:${proxyPort}`, stop() {} };
+  const named = namedTunnel();
+  if (named) return launchTunnel(proxyPort, dir, named); // no 429 retry: that is the quick tunnel's rate limit
   for (let attempt = 1; ; attempt++) {
     try {
-      return await launchTunnel(proxyPort, dir);
+      return await launchTunnel(proxyPort, dir, null);
     } catch (error) {
       if (!isRateLimit(error)) throw error;
       if (attempt > RETRY_WAITS_MS.length) { error.message += `\n(gave up after ${attempt} attempts)`; throw error; }
@@ -76,9 +102,10 @@ export default async function nativeRemote(h) {
   const result = (ok, message) => writeFileSync(join(dir, "result.json"), `${JSON.stringify({ ok, message })}\n`);
   let proxy, tunnel;
   try {
+    const named = namedTunnel(); // a half-configured named tunnel fails here, before the stack is built
     const catalog = await setupRealCatalog(h, { npmPort: NPM_PORT, keyName: "native-remote-service" });
     proxy = await startSnapshotProxy({
-      key: catalog.key, labels,
+      key: catalog.key, labels, ...(named && { port: NAMED_TUNNEL_PORT }),
       forward: async (authorization) => {
         const answer = await h.request("https://sync.e2e.test/api/v1/policy/snapshot", { headers: { authorization } });
         return { status: answer.status, contentType: answer.headers["content-type"], body: answer.bytes };
