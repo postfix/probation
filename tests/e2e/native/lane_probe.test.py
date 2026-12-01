@@ -83,8 +83,10 @@ for out, want in (("Running", 0), ("Pending", 1), ("", 1)):
     assert (r.returncode == 0) == (want == 0), f"pod_phase_is Running on {out!r}: rc={r.returncode}"
 r = helper("wait_until 2 test -e \"$STATE\"", kubectl="exit 0")
 assert r.returncode != 0, "wait_until: a condition that never holds fails after its budget"
-r = helper("(sleep 0.2; touch \"$STATE\") & wait_until 10 test -e \"$STATE\"", kubectl="exit 0")
+# The condition turns true on its own 4th call, so no writer races the polls (a background `sleep 0.2; touch` lost to 6 polls of 0.05 s on macOS).
+r = helper("n=0; cond() { n=$((n + 1)); [ \"$n\" -ge 4 ]; }; wait_until 10 cond; echo \"$n\"", kubectl="exit 0")
 assert r.returncode == 0, f"wait_until: a condition that becomes true is seen: {r.stderr!r}"
+assert r.stdout == "4\n", f"wait_until: it stops at the first poll that holds: {r.stdout!r}"
 # nftables: a table is present or absent as `nft list table` says; the firewall is loaded only when BOTH tables are, gone only when NEITHER is.
 nft = 'case "$*" in *probation_node_ingress*) exit "$INGRESS";; *probation_node_egress*) exit "$EGRESS";; *probation_lane_marker*) exit "$MARKER";; esac; exit 0'
 for egress, ingress, loaded, gone in ((0, 0, True, False), (0, 1, False, False), (1, 0, False, False), (1, 1, False, True)):
