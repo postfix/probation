@@ -8,6 +8,7 @@
 //
 // The logic below takes its clock and the artifact API as parameters, so it is unit-tested with fakes
 // (rendezvous.test.mjs). Only a hosted run can show that the artifact API behaves the same mid-run.
+import { createHmac } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import https from "node:https";
 import { join } from "node:path";
@@ -22,8 +23,16 @@ const attemptOf = (attempt) => {
   return String(attempt);
 };
 export const handshakeArtifact = (attempt) => `native-handshake-${attemptOf(attempt)}`;
-export const doneArtifact = (label, attempt) => {
+const labelOf = (label) => {
   if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(label)) throw new Error(`bad job label ${JSON.stringify(label)}`);
+  return label;
+};
+/// The service key one native job's probation sends: derived from the throwaway key and the job label, so the snapshot
+/// proxy (which knows the throwaway key and the labels) can tell which job a request came from by a secret, not by the
+/// address, which a hosted runner may change per connection. It has the shape the client accepts for a service key.
+export const jobKey = (key, label) => `prb_${createHmac("sha256", key).update(labelOf(label)).digest("hex").slice(0, 32)}`;
+export const doneArtifact = (label, attempt) => {
+  labelOf(label);
   return `native-done-${label}-${attemptOf(attempt)}`;
 };
 /// A pid worth signalling: plain decimal digits only (no sign, exponent, hex, blanks inside), safe integer, above 1:
@@ -87,8 +96,8 @@ export function parseHandshake(text) {
 /// Printed before anything else so the runner hides them in every later log line.
 export const maskLines = (h) => [`::add-mask::${h.url}`, `::add-mask::${new URL(h.url).host}`, `::add-mask::${h.key}`];
 
-export const envLines = (h, keyFile) => [
-  `NATIVE_POLICY_URL=${h.url}`, `NATIVE_SERVICE_KEY_FILE=${keyFile}`, `NATIVE_NPM_REGISTRY_ID=${h.npmId}`, `NATIVE_PYPI_REGISTRY_ID=${h.pypiId}`,
+export const envLines = (h, keyFile, probeKeyFile) => [
+  `NATIVE_POLICY_URL=${h.url}`, `NATIVE_SERVICE_KEY_FILE=${keyFile}`, ...(probeKeyFile ? [`NATIVE_PROBE_KEY_FILE=${probeKeyFile}`] : []), `NATIVE_NPM_REGISTRY_ID=${h.npmId}`, `NATIVE_PYPI_REGISTRY_ID=${h.pypiId}`,
   `NATIVE_NPM_PORT=${h.npmPort}`, `NATIVE_HIDDEN_NAME=${h.hiddenName}`, "NATIVE_POLICY_PUBLIC_TRUST=1",
 ];
 
@@ -106,19 +115,23 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
 
 async function main(command) {
   if (command === "client-wait") {
-    const [repo, run, out] = [flag("repo"), flag("run-id"), flag("out")];
+    const [repo, run, out, label] = [flag("repo"), flag("run-id"), flag("out"), labelOf(flag("label", ""))];
     await waitForArtifact({ list: artifactsOf(repo, run), name: handshakeArtifact(attempt()), timeoutMs: minutes("timeout-min", 50), intervalMs: 15_000 });
     mkdirSync(out, { recursive: true });
     gh(["run", "download", run, "--repo", repo, "--name", handshakeArtifact(attempt()), "--dir", out]);
     const handshake = parseHandshake(readFileSync(join(out, "handshake.json"), "utf8"));
+    const derived = jobKey(handshake.key, label);
     console.log(maskLines(handshake).join("\n"));
-    const keyFile = join(out, "service.key");
-    writeFileSync(keyFile, `${handshake.key}\n`, { mode: 0o600 });
+    console.log(`::add-mask::${derived}`);
+    // service.key is what this job's probation sends (the derived key); the probe keeps the throwaway key itself.
+    const keyFile = join(out, "service.key"), probeKeyFile = join(out, "probe.key");
+    writeFileSync(keyFile, `${derived}\n`, { mode: 0o600 });
+    writeFileSync(probeKeyFile, `${handshake.key}\n`, { mode: 0o600 });
     writeFileSync(join(out, "handshake.json"), "{}\n"); // the copy with the key is not kept
-    if (process.env.GITHUB_ENV) appendFileSync(process.env.GITHUB_ENV, `${envLines(handshake, keyFile).join("\n")}\n`);
+    if (process.env.GITHUB_ENV) appendFileSync(process.env.GITHUB_ENV, `${envLines(handshake, keyFile, probeKeyFile).join("\n")}\n`);
     console.log("handshake received; the real server's tunnel and registries are known");
   } else if (command === "client-probe") {
-    const [url, keyFile, label] = [process.env.NATIVE_POLICY_URL, process.env.NATIVE_SERVICE_KEY_FILE, flag("label")];
+    const [url, keyFile, label] = [process.env.NATIVE_POLICY_URL, process.env.NATIVE_PROBE_KEY_FILE ?? process.env.NATIVE_SERVICE_KEY_FILE, flag("label")];
     const key = readFileSync(keyFile, "utf8").trim();
     // every request is bounded (a tunnel that accepts and never answers must not hang the step past the poll's deadline)
     const requestMs = Number(flag("request-sec", 10)) * 1000;

@@ -1,7 +1,7 @@
 // The handshake between the real-server job and the native jobs, with a fake clock and a fake artifact API.
 // node tests/e2e/native/rendezvous.test.mjs
 import assert from "node:assert/strict";
-import { handshakeArtifact, doneArtifact, envLines, maskLines, parseHandshake, pollUntil, waitForArtifact, waitForAll, failedHandshake, signalablePid } from "./rendezvous.mjs";
+import { jobKey, handshakeArtifact, doneArtifact, envLines, maskLines, parseHandshake, pollUntil, waitForArtifact, waitForAll, failedHandshake, signalablePid } from "./rendezvous.mjs";
 
 const key = "prb_" + "e".repeat(32);
 const ready = { status: "ready", url: "https://quiet-river-1234.trycloudflare.com", key, npmId: 4, pypiId: 5, npmPort: 43111, hiddenName: "token-private-ab12cd34" };
@@ -94,3 +94,12 @@ for (const bad of ["1", "1\n", "0", "-3", "-12345", "+12", "1e3", "0x10", "0b11"
   assert.equal(signalablePid(bad), null, `${JSON.stringify(bad)} is refused`);
 }
 console.log("rendezvous.test: ok");
+
+// The probation of each job gets its own key, derived from the throwaway one and the job label.
+assert.equal(jobKey(key, "win32-x64"), jobKey(key, "win32-x64"), "deterministic");
+assert.match(jobKey(key, "win32-x64"), /^prb_[A-Za-z0-9]{32}$/, "the service key format the client accepts");
+assert.notEqual(jobKey(key, "win32-x64"), jobKey(key, "linux-x64"));
+assert.notEqual(jobKey(key, "win32-x64"), key);
+for (const label of ["../x", "x\n", "-", "a--b", ""]) assert.throws(() => jobKey(key, label), /label/, JSON.stringify(label));
+assert.deepEqual(maskLines(ready), masks, "maskLines without a job key is unchanged");
+assert.ok(envLines(ready, "/k", "/p").includes("NATIVE_PROBE_KEY_FILE=/p"), "the probe's master key file is named");

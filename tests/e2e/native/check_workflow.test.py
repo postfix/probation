@@ -572,8 +572,10 @@ assert r.returncode == 0, f"without the probe the workflow must pass: {r.stdout}
 # Under workflow_call github.run_id is the CALLER's id: every artifact wait and upload of the called workflow must key on it
 # (never a fixed run), so the direct run and the probe's run cannot read each other's handshake or completion records.
 for name, text in {"wait-done on another run": sub('--repo "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --timeout-min 55', '--repo "$GITHUB_REPOSITORY" --run-id 1 --attempt "$GITHUB_RUN_ATTEMPT" --timeout-min 55'),
-                   "client-wait on another run": sub('--run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --out', '--run-id 1 --attempt "$GITHUB_RUN_ATTEMPT" --out'),
-                   "client-wait without the attempt": sub(' --attempt "$GITHUB_RUN_ATTEMPT" --out', ' --out'),
+                   "client-wait on another run": sub('--run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --label', '--run-id 1 --attempt "$GITHUB_RUN_ATTEMPT" --label'),
+                   "client-wait without the label": sub(' --label "$NATIVE_PLATFORM" --out "$RUNNER_TEMP/handshake"', ' --out "$RUNNER_TEMP/handshake"'),
+                   "client-wait with another label": sub('--label "$NATIVE_PLATFORM" --out "$RUNNER_TEMP/handshake"', '--label linux-x64 --out "$RUNNER_TEMP/handshake"'),
+                   "client-wait without the attempt": sub(' --attempt "$GITHUB_RUN_ATTEMPT" --label', ' --label'),
                    "wait-done without the attempt": sub(' --attempt "$GITHUB_RUN_ATTEMPT" --timeout-min 55', ' --timeout-min 55'),
                    "handshake upload without the attempt": sub("name: native-handshake-${{ github.run_attempt }}", "name: native-handshake"),
                    "done upload without the attempt": sub("name: native-done-${{ matrix.platform }}-${{ github.run_attempt }}", "name: native-done-${{ matrix.platform }}"),
@@ -668,7 +670,8 @@ with tempfile.TemporaryDirectory(dir=scratch) as d:
     rendezvous_text = (here / "rendezvous.mjs").read_text(encoding="utf-8")
     cloudflared_text = (here / "cloudflared.mjs").read_text(encoding="utf-8")
     code_mutations = {
-        "masks printed after the key is written": ("--rendezvous", rendezvous_text.replace("console.log(maskLines(handshake).join(\"\\n\"));\n    const keyFile", "const keyFile", 1).replace("writeFileSync(keyFile, `${handshake.key}\\n`, { mode: 0o600 });", "writeFileSync(keyFile, `${handshake.key}\\n`, { mode: 0o600 });\n    console.log(maskLines(handshake).join(\"\\n\"));", 1)),
+        "masks printed after the key is written": ("--rendezvous", rendezvous_text.replace("console.log(maskLines(handshake).join(\"\\n\"));\n", "", 1).replace("writeFileSync(keyFile, `${derived}\\n`, { mode: 0o600 });", "writeFileSync(keyFile, `${derived}\\n`, { mode: 0o600 });\n    console.log(maskLines(handshake).join(\"\\n\"));", 1)),
+        "client-wait gives the probation the throwaway key": ("--rendezvous", rendezvous_text.replace("writeFileSync(keyFile, `${derived}\\n`", "writeFileSync(keyFile, `${handshake.key}\\n`", 1)),
         "handshake not validated": ("--rendezvous", rendezvous_text.replace("const handshake = parseHandshake(readFileSync(join(out, \"handshake.json\"), \"utf8\"));", "const handshake = JSON.parse(readFileSync(join(out, \"handshake.json\"), \"utf8\"));", 1)),
         "server does not print masks": ("--rendezvous", rendezvous_text.replace("console.log(maskLines(handshake).join(\"\\n\"));\n      console.log(\"handshake ready\");", "console.log(\"handshake ready\");", 1)),
         "checksum not enforced": ("--cloudflared-js", cloudflared_text.replace("expected: pin.sha256", "expected: ''")),

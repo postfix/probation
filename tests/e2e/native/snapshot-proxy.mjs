@@ -6,6 +6,7 @@
 // was right and what was answered, so the real-server job can prove who talked to it.
 import { timingSafeEqual } from "node:crypto";
 import http from "node:http";
+import { jobKey } from "./rendezvous.mjs";
 
 export const SNAPSHOT_PATH = "/api/v1/policy/snapshot";
 
@@ -14,22 +15,29 @@ const sameKey = (given, key) => {
   return a.length === b.length && timingSafeEqual(a, b);
 };
 
-export async function startSnapshotProxy({ key, forward, host = "127.0.0.1", maxLog = 10_000 }) {
+export async function startSnapshotProxy({ key, labels = [], forward, host = "127.0.0.1", maxLog = 10_000 }) {
   const log = [];
+  const derived = labels.map((label) => [label, jobKey(key, label)]);
   let dropped = 0; // the tunnel is public: unauthenticated requests are logged only up to maxLog, then counted
   const server = http.createServer(async (req, res) => {
     const entry = {
       at: new Date().toISOString(), method: req.method, path: req.url,
       label: req.headers["x-native-job"] ?? null, cfIp: req.headers["cf-connecting-ip"] ?? null,
-      keyOk: sameKey(req.headers.authorization, key), status: 0,
+      keyOk: false, via: null, status: 0,
     };
+    // The throwaway key proves the caller holds it; a job's derived key also says which job (`via`). Each is compared in
+    // constant time against every candidate, and only the throwaway key ever goes upstream.
+    const auth = req.headers.authorization;
+    const matched = derived.filter(([, derivedKey]) => sameKey(auth, derivedKey));
+    entry.keyOk = sameKey(auth, key) || matched.length > 0;
+    entry.via = matched[0]?.[0] ?? null;
     if (entry.keyOk || log.length < maxLog) log.push(entry); else dropped++;
     const answer = (status, body = "", type = "text/plain") => { entry.status = status; res.writeHead(status, { "content-type": type, "content-length": Buffer.byteLength(body) }); res.end(body); };
     req.resume();
     if (req.method !== "GET" || req.url !== SNAPSHOT_PATH) return answer(404, "not found\n");
     if (!entry.keyOk) return answer(401, "unauthorized\n");
     try {
-      const upstream = await forward(req.headers.authorization);
+      const upstream = await forward(`Bearer ${key}`);
       entry.status = upstream.status;
       res.writeHead(upstream.status, { "content-type": upstream.contentType ?? "application/json", "content-length": upstream.body.length });
       res.end(upstream.body);

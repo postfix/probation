@@ -109,18 +109,33 @@ assert.equal(servedMatchesFakeFindings({ servedBefore: 4, servedAfter: 4, fakeBe
 const SNAP = "/api/v1/policy/snapshot";
 const entry = (label, cfIp, extra = {}) => ({ label, cfIp, keyOk: true, status: 200, path: SNAP, ...extra });
 const labels = ["linux-x64", "darwin-arm64", "win32-x64"];
+const via = (label, cfIp, extra = {}) => entry(null, cfIp, { via: label, ...extra }); // the probation's request, made with the job's derived key
 const goodEntries = [entry("linux-server", "198.51.100.1"),
-  entry("linux-x64", "203.0.113.1"), entry(null, "203.0.113.1"), entry("darwin-arm64", "203.0.113.2"), entry(null, "203.0.113.2"), entry(null, "203.0.113.2"),
-  entry("win32-x64", "203.0.113.3"), entry(null, "203.0.113.3")];
+  entry("linux-x64", "203.0.113.1"), via("linux-x64", "203.0.113.1"), entry("darwin-arm64", "203.0.113.2"), via("darwin-arm64", "203.0.113.2"), via("darwin-arm64", "203.0.113.2"),
+  entry("win32-x64", "203.0.113.3"), via("win32-x64", "203.0.113.3")];
 assert.deepEqual(remoteSnapshotFindings({ entries: goodEntries, labels }), []);
 const without = (predicate) => goodEntries.filter((e) => !predicate(e));
 assert.ok(remoteSnapshotFindings({ entries: without((e) => e.label === "darwin-arm64"), labels }).some((f) => f.includes("darwin-arm64")), "a job that never probed");
-assert.ok(remoteSnapshotFindings({ entries: without((e) => e.label === null && e.cfIp === "203.0.113.3"), labels }).some((f) => f.includes("win32-x64") && /native probation/.test(f)), "a probe without the probation's own request from that address");
+assert.ok(remoteSnapshotFindings({ entries: without((e) => e.via === "win32-x64"), labels }).some((f) => f.includes("win32-x64") && /native probation/.test(f)), "a probe without the probation's own request");
 assert.ok(remoteSnapshotFindings({ entries: [...without((e) => e.label === "linux-x64"), entry("linux-x64", "198.51.100.1")], labels }).some((f) => /own address/.test(f)), "a probe that came from the server job itself");
 assert.ok(remoteSnapshotFindings({ entries: without((e) => e.label === "linux-server"), labels }).some((f) => /own tunnel probe/.test(f)), "no own probe to compare addresses against");
 assert.ok(remoteSnapshotFindings({ entries: goodEntries.map((e) => (e.label === "win32-x64" ? { ...e, keyOk: false } : e)), labels }).some((f) => f.includes("win32-x64")), "a probe with the wrong key does not count");
-assert.ok(remoteSnapshotFindings({ entries: goodEntries.map((e) => (e.label === null && e.cfIp === "203.0.113.1" ? { ...e, status: 502 } : e)), labels }).some((f) => f.includes("linux-x64")), "an unanswered probation request does not count");
+assert.ok(remoteSnapshotFindings({ entries: goodEntries.map((e) => (e.via === "linux-x64" ? { ...e, status: 502 } : e)), labels }).some((f) => f.includes("linux-x64")), "an unanswered probation request does not count");
 assert.ok(remoteSnapshotFindings({ entries: goodEntries.map((e) => (e.cfIp === "203.0.113.2" ? { ...e, cfIp: null } : e)), labels }).some((f) => f.includes("darwin-arm64")), "no tunnel client address, no proof of origin");
+
+// Attribution is by the job's derived key (`via`), not by the tunnel-client address: a runner may leave from another public address per connection.
+assert.deepEqual(remoteSnapshotFindings({ entries: [entry("linux-server", "198.51.100.1"), entry("darwin-arm64", "13.105.117.210"), via("darwin-arm64", "13.105.49.17")], labels: ["darwin-arm64"] }), [], "same job, other address");
+{
+  const one = (...rest) => remoteSnapshotFindings({ entries: [entry("linux-server", "198.51.100.1"), entry("darwin-arm64", "13.105.117.210"), ...rest], labels: ["darwin-arm64"] });
+  assert.equal(one().length, 1, "no via entry");
+  assert.equal(one(via("darwin-arm64", "13.105.49.17", { status: 502 })).length, 1, "a via entry answered 502");
+  assert.equal(one(via("darwin-arm64", "198.51.100.1")).length, 1, "a via entry from the server job's own address");
+  assert.equal(one(via("win32-x64", "13.105.49.17")).length, 1, "a via entry of another label");
+  assert.equal(one(entry(null, "13.105.117.210", { via: null })).length, 1, "a master-key unlabelled entry from the probe's address no longer proves anything");
+  assert.equal(one(via("darwin-arm64", null)).length, 1, "a via entry without an address");
+  assert.equal(one(via("darwin-arm64", "13.105.49.17", { keyOk: false })).length, 1, "a via entry with a refused key");
+  assert.equal(one(via("darwin-arm64", "13.105.49.17", { path: "/other" })).length, 1, "a via entry of another path");
+}
 
 // Survivor controls (adversarial review F6/F8).
 assert.equal(lockfileFindings(lock(`https://evil/?x=${base}p-1.tgz`), base).length, 1, "the base inside a query string is not under the base");
@@ -152,7 +167,7 @@ assert.equal(artifactRowFindings({ logText: text(other, row("GET", 200, 990)), s
 // The entry's path matters to the remote probe.
 {
   const e = (label, cfIp, path = "/api/v1/policy/snapshot") => ({ label, cfIp, path, keyOk: true, status: 200 });
-  const all = [e("linux-server", "1.1.1.1"), e("x", "2.2.2.2"), e(null, "2.2.2.2")];
+  const all = [e("linux-server", "1.1.1.1"), e("x", "2.2.2.2"), { ...e(null, "2.2.2.2"), via: "x" }];
   assert.deepEqual(remoteSnapshotFindings({ entries: all, labels: ["x"] }), []);
   assert.ok(remoteSnapshotFindings({ entries: all.map((x) => (x.label === "x" ? { ...x, path: "/other" } : x)), labels: ["x"] }).length >= 1, "a probe of another path does not count");
   assert.ok(remoteSnapshotFindings({ entries: all.map((x) => (x.label === null ? { ...x, path: "/other" } : x)), labels: ["x"] }).length >= 1, "an own request of another path does not count");

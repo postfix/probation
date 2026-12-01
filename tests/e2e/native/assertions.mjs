@@ -173,10 +173,12 @@ export function envFindings(env, trust = {}) {
 
 /// Requirement 7: for every native job (`labels`) the real server's snapshot proxy saw, through the tunnel and from an address
 /// other than the server job's own (its `serverLabel` probe), a labelled probe with the throwaway key AND the native
-/// probation's own snapshot request (no label) from that same tunnel-client address.
-/// The label is the client-supplied X-Native-Job header: this check guards honest mistakes (a job that never reached the
-/// server, or reached it from the server job's own address), NOT forgery by someone who holds the throwaway key, who can
-/// send any label. The key holder is trusted for the length of the run.
+/// probation's own snapshot request, made with that job's derived key (`via` is the label the proxy derived it for;
+/// only the proxy and the job's client-wait know the derivation, so the attribution is a secret, not an address: a hosted
+/// runner may leave from another public address for each connection).
+/// The label of the probe is the client-supplied X-Native-Job header: this check guards honest mistakes (a job that never
+/// reached the server, or reached it from the server job's own address), NOT forgery by someone who holds the throwaway
+/// key, who can send any label. The key holder is trusted for the length of the run.
 export function remoteSnapshotFindings({ entries, labels, serverLabel = "linux-server" }) {
   const findings = [];
   const served = (e) => e.keyOk && e.status === 200 && e.path === "/api/v1/policy/snapshot";
@@ -186,8 +188,8 @@ export function remoteSnapshotFindings({ entries, labels, serverLabel = "linux-s
     const probe = entries.find((e) => e.label === label && served(e) && e.cfIp);
     if (!probe) { findings.push(`no labelled snapshot probe from ${label} reached the real server through the tunnel`); continue; }
     if (own?.cfIp && probe.cfIp === own.cfIp) findings.push(`the ${label} probe came from the server job's own address ${own.cfIp}`);
-    if (!entries.some((e) => e.label === null && served(e) && e.cfIp === probe.cfIp)) {
-      findings.push(`${label}: the native probation never fetched the snapshot (no unlabelled request from ${probe.cfIp})`);
+    if (!entries.some((e) => e.label === null && e.via === label && served(e) && e.cfIp && e.cfIp !== own?.cfIp)) {
+      findings.push(`${label}: the native probation never fetched the snapshot (no request with its job key from outside the server job)`);
     }
   }
   return findings;

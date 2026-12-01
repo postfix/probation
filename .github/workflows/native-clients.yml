@@ -125,7 +125,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node tests/e2e/native/rendezvous.mjs client-wait --repo "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --out "$RUNNER_TEMP/handshake" --timeout-min 50
+        run: node tests/e2e/native/rendezvous.mjs client-wait --repo "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --label "$NATIVE_PLATFORM" --out "$RUNNER_TEMP/handshake" --timeout-min 50
       - name: Probe the tunnel as this job
         shell: bash
         run: node tests/e2e/native/rendezvous.mjs client-probe --label "$NATIVE_PLATFORM"

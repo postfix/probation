@@ -4,11 +4,12 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import http from "node:http";
 import { startSnapshotProxy } from "./snapshot-proxy.mjs";
+import { jobKey } from "./rendezvous.mjs";
 
 const key = "prb_" + "c".repeat(32);
 const forwarded = [];
 const proxy = await startSnapshotProxy({
-  key,
+  key, labels: ["darwin-arm64", "win32-x64"],
   forward: async (authorization) => { forwarded.push(authorization); return { status: 200, contentType: "application/json", body: Buffer.from('{"version":1}') }; },
 });
 const call = (path, { method = "GET", headers = {} } = {}) => new Promise((resolve, reject) => {
@@ -88,3 +89,28 @@ await new Promise((resolve) => setTimeout(resolve, 300));
 assert.equal(await Promise.race([stuck.close().then(() => "closed"), new Promise((resolve) => setTimeout(() => resolve("hung"), 4000))]), "closed", "close() ends a request in flight");
 await proxy.close(); await failing.close();
 console.log("snapshot-proxy.test: ok");
+
+// Per-job keys: the probation of a job sends jobKey(key, label), which the proxy attributes (`via`) and never forwards.
+{
+  const seen = [];
+  const jp = await startSnapshotProxy({ key, labels: ["darwin-arm64", "win32-x64"], forward: async (authorization) => { seen.push(authorization); return { status: 200, body: Buffer.from("{}") }; } });
+  const go = (path, authorization, extra = {}) => new Promise((resolve, reject) => http.get({ host: "127.0.0.1", port: jp.port, path, headers: { ...(authorization ? { authorization } : {}), ...extra } }, (res) => { res.resume(); resolve(res.statusCode); }).on("error", reject));
+  assert.match(jobKey(key, "darwin-arm64"), /^prb_[A-Za-z0-9]{32}$/);
+  assert.notEqual(jobKey(key, "darwin-arm64"), jobKey(key, "win32-x64"), "each job has its own key");
+  assert.notEqual(jobKey(key, "darwin-arm64"), key);
+  assert.throws(() => jobKey(key, "../x"), /label/);
+  assert.equal(await go(snapshot, `Bearer ${jobKey(key, "darwin-arm64")}`, { "cf-connecting-ip": "13.105.49.17" }), 200);
+  assert.deepEqual(seen, [`Bearer ${key}`], "upstream sees the master key, never the derived one");
+  assert.equal(await go(snapshot, `Bearer ${key}`), 200);
+  assert.equal(await go(snapshot, `Bearer ${jobKey(key, "linux-x64")}`), 401, "a derived key of an unknown label");
+  assert.equal(await go(snapshot, `Bearer ${jobKey("prb_" + "e".repeat(32), "darwin-arm64")}`), 401, "a derived key of another master key");
+  assert.equal(await go(snapshot, `Bearer prb_${"f".repeat(32)}`), 401, "a wrong key");
+  assert.equal(await go("/api/v1/sync/lookup", `Bearer ${jobKey(key, "darwin-arm64")}`), 404, "path rules are unchanged for a derived key");
+  assert.equal(seen.length, 2, "refused requests never reach the real server");
+  const [viaEntry, masterEntry, unknown] = jp.log;
+  assert.deepEqual({ via: viaEntry.via, keyOk: viaEntry.keyOk, status: viaEntry.status, cfIp: viaEntry.cfIp, label: viaEntry.label }, { via: "darwin-arm64", keyOk: true, status: 200, cfIp: "13.105.49.17", label: null });
+  assert.deepEqual({ via: masterEntry.via, keyOk: masterEntry.keyOk }, { via: null, keyOk: true });
+  assert.deepEqual({ via: unknown.via, keyOk: unknown.keyOk }, { via: null, keyOk: false });
+  assert.ok(!JSON.stringify(jp.log).includes(jobKey(key, "darwin-arm64")), "the log never holds a key");
+  await jp.close();
+}

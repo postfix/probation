@@ -109,14 +109,21 @@ const callsOf = (sdir) => Number(readFileSync(join(sdir, "calls"), "utf8"));
   assert.equal(callsOf(sdir), 3, "two failures and one success");
   assert.deepEqual(won.delays, [20_000, 40_000], "bounded growing backoff");
   assert.match(won.logs.join("\n"), /retry 1\b.*\n.*retry 2\b/s, "each retry is logged with its attempt number");
-  // 429 on every call: gives up after 3 retries (4 launches) and says how many attempts were made, keeping the old prefix and the tail.
+  // 429 on the first 4 calls, then a tunnel: the 5th launch succeeds (release 46675383540 gave up after 4 attempts).
+  rmSync(join(sdir, "calls"));
+  const late = await tunnelWith(sdir, `${prologue(sdir)}if (calls <= 4) { ${RATE} } ${ok}`);
+  late.tunnel?.stop();
+  assert.equal(late.tunnel?.url, "https://rate-ok-1.trycloudflare.com", `resolved on the 5th attempt: ${late.err?.message}`);
+  assert.equal(callsOf(sdir), 5, "four failures and one success");
+  assert.deepEqual(late.delays, [20_000, 40_000, 80_000, 160_000]);
+  // 429 on every call: gives up after 7 retries (8 launches) and says how many attempts were made, keeping the old prefix and the tail.
   rmSync(join(sdir, "calls"));
   const lost = await tunnelWith(sdir, `${prologue(sdir)}${RATE}`);
-  assert.equal(callsOf(sdir), 4, "the first launch plus 3 retries");
-  assert.deepEqual(lost.delays, [20_000, 40_000, 80_000]);
+  assert.equal(callsOf(sdir), 8, "the first launch plus 7 retries");
+  assert.deepEqual(lost.delays, [20_000, 40_000, 80_000, 160_000, 300_000, 300_000, 300_000]);
   assert.match(lost.err.message, /^cloudflared exited 1 before the tunnel was up/, "old prefix");
   assert.match(lost.err.message, /status 429/, "the tail");
-  assert.match(lost.err.message, /4 attempts/, "the attempt count");
+  assert.match(lost.err.message, /8 attempts/, "the attempt count");
   // Any other output fails at once, with no wait.
   rmSync(join(sdir, "calls"));
   const other = await tunnelWith(sdir, `${prologue(sdir)}say(2, "ERR failed to dial edge: boom"); process.exit(1);`);

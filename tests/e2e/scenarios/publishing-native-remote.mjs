@@ -44,7 +44,7 @@ function launchTunnel(proxyPort, dir) {
 }
 
 // Quick-tunnel provisioning is rate limited (HTTP 429 from the Tunnelstore); that, and only that, is retried.
-const RETRY_WAITS_MS = [20_000, 40_000, 80_000];
+const RETRY_WAITS_MS = [20_000, 40_000, 80_000, 160_000, 300_000, 300_000, 300_000]; // about 20 min; the native jobs wait up to 50 min
 const isRateLimit = (error) => error.code === 1 && /quick tunnel provisioning failed with status 429/.test(error.tail ?? "");
 
 // `sleep` and `log` are test seams: the retry waits and the retry log lines.
@@ -78,7 +78,7 @@ export default async function nativeRemote(h) {
   try {
     const catalog = await setupRealCatalog(h, { npmPort: NPM_PORT, keyName: "native-remote-service" });
     proxy = await startSnapshotProxy({
-      key: catalog.key,
+      key: catalog.key, labels,
       forward: async (authorization) => {
         const answer = await h.request("https://sync.e2e.test/api/v1/policy/snapshot", { headers: { authorization } });
         return { status: answer.status, contentType: answer.headers["content-type"], body: answer.bytes };
@@ -94,6 +94,8 @@ export default async function nativeRemote(h) {
     const refused = proxy.log.filter((e) => e.status === 404 || e.status === 401).length;
     h.log(`snapshot requests seen: ${proxy.log.length} (${refused} refused); released=${released}`);
     h.expect(released, "the workflow released the scenario before the hard deadline");
+    // On a failure, who the proxy saw (no keys): label, via (the job a derived key belongs to), address and answer.
+    if (findings.length) h.log(`proxy entries: ${JSON.stringify(proxy.log.map(({ label, via, cfIp, status, keyOk }) => ({ label, via, cfIp, status, keyOk })))}`);
     h.expect(findings.length === 0, `every native job reached the real server through the tunnel with the throwaway key: ${findings.join("; ")}`);
     result(true, `${labels.length} native jobs reached the real server; ${proxy.log.length} snapshot requests`);
   } catch (error) {

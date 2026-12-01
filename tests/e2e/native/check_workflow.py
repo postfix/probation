@@ -107,7 +107,7 @@ NATIVE_STEPS = [
     {"name": "Build the native service", "env": {"AWS_LC_SYS_USE_SYSTEM": "0"}, "run": "cargo build --locked --bin probation"},
     {"name": "Allow the low loopback port", "shell": "bash", "run": 'if [ "$RUNNER_OS" = Linux ]; then sudo sysctl -w net.ipv4.ip_unprivileged_port_start=0; fi\n'},
     {"name": "Wait for the real server's handshake", "shell": "bash", "env": {"GH_TOKEN": "${{ github.token }}"},
-     "run": 'node tests/e2e/native/rendezvous.mjs client-wait --repo "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --out "$RUNNER_TEMP/handshake" --timeout-min 50'},
+     "run": 'node tests/e2e/native/rendezvous.mjs client-wait --repo "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --label "$NATIVE_PLATFORM" --out "$RUNNER_TEMP/handshake" --timeout-min 50'},
     {"name": "Probe the tunnel as this job", "shell": "bash", "run": 'node tests/e2e/native/rendezvous.mjs client-probe --label "$NATIVE_PLATFORM"'},
     {"name": "Native npm and Python publishing", "run": "node tests/e2e/native/publishing.mjs"},
     {"name": "Record this job's completion", "if": "always()", "shell": "bash",
@@ -236,6 +236,7 @@ need(client_wait.index("maskLines(handshake)") < client_wait.index("writeFileSyn
      "rendezvous.mjs client-wait must print the masks before it writes the key file or the environment")
 need("maskLines(handshake)" in rendezvous[rendezvous.index('command === "server-wait-ready"'):rendezvous.index('command === "server-ensure-handshake"')], "rendezvous.mjs server-wait-ready must print the masks")
 need("parseHandshake(" in client_wait, "rendezvous.mjs client-wait must validate the handshake before using it")
+need("jobKey(handshake.key, label)" in client_wait and "writeFileSync(keyFile, `${derived}" in client_wait, "rendezvous.mjs client-wait must give the probation the job's derived key, not the throwaway key")
 fetcher = option("--cloudflared-js", root / "tests/e2e/native/cloudflared.mjs").read_text(encoding="utf-8")
 need("expected: pin.sha256" in fetcher and "downloadUrl(pin)" in fetcher, "cloudflared.mjs must download the pinned version and verify the pinned checksum")
 
@@ -793,7 +794,7 @@ for problem in requirement_findings(option("--native-requirements", root / "test
 # tests" step): the wrapper must discover them all, and judge them by behaviour.
 wrapper = option("--run-tests", root / "tests/e2e/native/run_tests.py").read_text(encoding="utf-8")
 # Floors the registry may not go below (F9): raise them with the tests, never lower them or drop an entry.
-MIN_FLOORS = {"assertions.test.mjs": 192, "ca-script.test.mjs": 3, "check_workflow.test.py": 160, "clients.test.mjs": 513, "cloudflared.test.mjs": 30, "crlf.test.py": 9, "dockerfile.test.mjs": 5, "encoding.test.py": 2, "harness-engine.test.mjs": 3, "linux-exec.test.mjs": 3, "lockfile.test.mjs": 11, "openssl-setup.test.mjs": 43, "pf.test.mjs": 35, "rendezvous-cli.test.mjs": 80, "rendezvous.test.mjs": 89, "run-ids.test.mjs": 6, "run_tests.test.py": 11, "scope.test.mjs": 3, "service-lifecycle.test.mjs": 69, "snapshot-proxy.test.mjs": 58, "spawn-args.test.mjs": 38, "stack.test.mjs": 24}
+MIN_FLOORS = {"assertions.test.mjs": 201, "ca-script.test.mjs": 3, "check_workflow.test.py": 160, "clients.test.mjs": 513, "cloudflared.test.mjs": 52, "crlf.test.py": 9, "dockerfile.test.mjs": 5, "encoding.test.py": 2, "harness-engine.test.mjs": 3, "linux-exec.test.mjs": 3, "lockfile.test.mjs": 11, "openssl-setup.test.mjs": 43, "pf.test.mjs": 35, "rendezvous-cli.test.mjs": 99, "rendezvous.test.mjs": 100, "run-ids.test.mjs": 6, "run_tests.test.py": 11, "scope.test.mjs": 3, "service-lifecycle.test.mjs": 69, "snapshot-proxy.test.mjs": 74, "spawn-args.test.mjs": 38, "stack.test.mjs": 24}
 SKIP_ON_LITERAL = '{"win32": {"clients.test.mjs", "rendezvous-cli.test.mjs"}}'
 expected_path = option("--expected", root / "tests/e2e/native/expected-asserts.json")
 registry = json.loads(expected_path.read_text(encoding="utf-8"))

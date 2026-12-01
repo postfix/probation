@@ -8,6 +8,7 @@ import { spawn, spawnSync } from "node:child_process";
 import net from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { jobKey } from "./rendezvous.mjs";
 
 const cli = fileURLToPath(new URL("./rendezvous.mjs", import.meta.url));
 const scratch = process.env.NATIVE_TEST_SCRATCH;
@@ -40,27 +41,31 @@ const run = (args, env) => spawnSync(process.execPath, [cli, ...args], { encodin
 {
   const { root, env } = setup(["other", "native-handshake-2"], ready);
   const out = join(root, "hs");
-  const r = run(["client-wait", "--repo", "o/r", "--run-id", "7", "--attempt", "2", "--out", out, "--timeout-min", "1"], env);
+  const r = run(["client-wait", "--label", "darwin-arm64", "--repo", "o/r", "--run-id", "7", "--attempt", "2", "--out", out, "--timeout-min", "1"], env);
   assert.equal(r.status, 0, r.stderr + r.stdout);
   const lines = r.stdout.split("\n");
   assert.deepEqual(lines.slice(0, 3), [`::add-mask::${ready.url}`, "::add-mask::calm-lake-42.trycloudflare.com", `::add-mask::${key}`], "masks are the first output");
   assert.ok(!lines.slice(3).join("\n").includes(key) && !r.stderr.includes(key), "nothing else prints the key");
-  assert.equal(readFileSync(join(out, "service.key"), "utf8"), `${key}\n`);
+  assert.equal(lines[3], `::add-mask::${jobKey(key, "darwin-arm64")}`, "the derived key is masked too, before anything else");
+  assert.equal(readFileSync(join(out, "service.key"), "utf8"), `${jobKey(key, "darwin-arm64")}\n`, "the probation's key is this job's derived key");
+  assert.equal(readFileSync(join(out, "probe.key"), "utf8"), `${key}\n`, "the probe keeps the throwaway key");
+  assert.equal(statSync(join(out, "probe.key")).mode & 0o777, 0o600);
   const calls = readFileSync(env.GH_LOG, "utf8").split("\n").filter(Boolean);
   assert.deepEqual(calls.filter((c) => c.startsWith("run download")), [`run download 7 --repo o/r --name native-handshake-2 --dir ${out}`], "the download names the attempt's artifact");
   assert.ok(calls.some((c) => c.startsWith("api repos/o/r/actions/runs/7/artifacts")), "the listing is of this repo and run");
   assert.equal(statSync(join(out, "service.key")).mode & 0o777, 0o600);
   assert.equal(readFileSync(join(out, "handshake.json"), "utf8").trim(), "{}", "the downloaded copy with the key is overwritten");
   const github = readFileSync(env.GITHUB_ENV, "utf8");
+  assert.ok(github.includes(`NATIVE_PROBE_KEY_FILE=${join(out, "probe.key")}`) && github.includes(`NATIVE_SERVICE_KEY_FILE=${join(out, "service.key")}`));
   assert.ok(github.includes(`NATIVE_POLICY_URL=${ready.url}`) && github.includes("NATIVE_HIDDEN_NAME=token-private-0a1b2c3d") && github.includes("NATIVE_POLICY_PUBLIC_TRUST=1"));
-  assert.ok(!github.includes(key), "the key never goes into GITHUB_ENV");
+  assert.ok(!github.includes(key) && !github.includes(jobKey(key, "darwin-arm64")), "no key goes into GITHUB_ENV");
   rmSync(root, { recursive: true, force: true });
 }
 // A hostile or failed handshake: no key file, no environment, a non-zero exit.
 for (const [what, handshake, pattern] of [["another host", { ...ready, url: "https://evil.example" }, /handshake/], ["a failed server job", { status: "failed", reason: "tunnel did not come up" }, /server job failed: tunnel did not come up/], ["not JSON", "<html>", /handshake/]]) {
   const { root, env } = setup(["native-handshake-2"], handshake);
   const out = join(root, "hs");
-  const r = run(["client-wait", "--repo", "o/r", "--run-id", "7", "--attempt", "2", "--out", out, "--timeout-min", "1"], env);
+  const r = run(["client-wait", "--label", "darwin-arm64", "--repo", "o/r", "--run-id", "7", "--attempt", "2", "--out", out, "--timeout-min", "1"], env);
   assert.notEqual(r.status, 0, what);
   assert.match(r.stderr, pattern, what);
   assert.ok(!existsSync(join(out, "service.key")), `${what}: no key file`);
@@ -139,7 +144,7 @@ for (const [ok, status] of [[true, 0], [false, 1]]) {
 // client-wait: another attempt's handshake is not accepted (attempt 3 finds only native-handshake-2).
 {
   const { root, env } = setup(["native-handshake-2"], ready);
-  const r = run(["client-wait", "--repo", "o/r", "--run-id", "7", "--attempt", "3", "--out", join(root, "hs"), "--timeout-min", "0.001"], env);
+  const r = run(["client-wait", "--label", "darwin-arm64", "--repo", "o/r", "--run-id", "7", "--attempt", "3", "--out", join(root, "hs"), "--timeout-min", "0.001"], env);
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /native-handshake-3/);
   assert.ok(!existsSync(join(root, "hs", "service.key")));
@@ -148,7 +153,7 @@ for (const [ok, status] of [[true, 0], [false, 1]]) {
 // client-wait/server-wait-done without --attempt refuse to guess.
 {
   const { root, env } = setup(["native-handshake-2"], ready);
-  const r = run(["client-wait", "--repo", "o/r", "--run-id", "7", "--out", join(root, "hs"), "--timeout-min", "0.001"], env);
+  const r = run(["client-wait", "--label", "darwin-arm64", "--repo", "o/r", "--run-id", "7", "--out", join(root, "hs"), "--timeout-min", "0.001"], env);
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /attempt/);
   rmSync(root, { recursive: true, force: true });
@@ -159,7 +164,7 @@ for (const [ok, status] of [[true, 0], [false, 1]]) {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { root, env } = setup([], ready);
   writeFileSync(join(root, "k"), `${key}\n`);
-  const child = spawn(process.execPath, [cli, "client-probe", "--label", "linux-x64", "--timeout-min", "0.02", "--request-sec", "1"], { env: { ...env, NATIVE_POLICY_URL: `https://127.0.0.1:${server.address().port}`, NATIVE_SERVICE_KEY_FILE: join(root, "k") } });
+  const child = spawn(process.execPath, [cli, "client-probe", "--label", "linux-x64", "--timeout-min", "0.02", "--request-sec", "1"], { env: { ...env, NATIVE_POLICY_URL: `https://127.0.0.1:${server.address().port}`, NATIVE_PROBE_KEY_FILE: join(root, "k"), NATIVE_SERVICE_KEY_FILE: join(root, "derived-key-the-probe-must-not-read") } });
   let stderr = "";
   child.stderr.on("data", (d) => { stderr += d; });
   const started = Date.now();
@@ -211,3 +216,13 @@ for (const content of ["", "0\n", "-3\n", "abc\n", "1.5\n"]) {
   }
 }
 console.log("rendezvous-cli.test: ok");
+// client-wait without a valid --label refuses before it downloads or writes anything.
+for (const label of [undefined, "", "../x", "A", "a--b"]) {
+  const { root, env } = setup(["native-handshake-2"], ready);
+  const out = join(root, "hs");
+  const r = run(["client-wait", ...(label === undefined ? [] : ["--label", label]), "--repo", "o/r", "--run-id", "7", "--attempt", "2", "--out", out, "--timeout-min", "1"], env);
+  assert.notEqual(r.status, 0, JSON.stringify(label));
+  assert.match(r.stderr, /label/);
+  assert.ok(!existsSync(join(out, "service.key")) && !existsSync(join(out, "probe.key")));
+  rmSync(root, { recursive: true, force: true });
+}
