@@ -226,3 +226,14 @@ for (const label of [undefined, "", "../x", "A", "a--b"]) {
   assert.ok(!existsSync(join(out, "service.key")) && !existsSync(join(out, "probe.key")));
   rmSync(root, { recursive: true, force: true });
 }
+// client-probe takes the throwaway key only from NATIVE_PROBE_KEY_FILE (written by client-wait): the probation's derived
+// key in NATIVE_SERVICE_KEY_FILE is never a substitute, and the missing variable is named.
+{
+  const { root, env } = setup([], ready);
+  writeFileSync(join(root, "k"), `${jobKey(key, "linux-x64")}\n`);
+  const r = run(["client-probe", "--label", "linux-x64", "--timeout-min", "0.02", "--request-sec", "1"], { ...env, NATIVE_POLICY_URL: "https://127.0.0.1:9", NATIVE_SERVICE_KEY_FILE: join(root, "k") });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /NATIVE_PROBE_KEY_FILE/, "the error names the missing variable");
+  assert.ok(!/timed out/.test(r.stderr), "it fails before any request, not by polling");
+  rmSync(root, { recursive: true, force: true });
+}

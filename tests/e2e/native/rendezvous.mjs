@@ -131,7 +131,8 @@ async function main(command) {
     if (process.env.GITHUB_ENV) appendFileSync(process.env.GITHUB_ENV, `${envLines(handshake, keyFile, probeKeyFile).join("\n")}\n`);
     console.log("handshake received; the real server's tunnel and registries are known");
   } else if (command === "client-probe") {
-    const [url, keyFile, label] = [process.env.NATIVE_POLICY_URL, process.env.NATIVE_PROBE_KEY_FILE ?? process.env.NATIVE_SERVICE_KEY_FILE, flag("label")];
+    const [url, keyFile, label] = [process.env.NATIVE_POLICY_URL, process.env.NATIVE_PROBE_KEY_FILE, flag("label")];
+    if (!keyFile) throw new Error("NATIVE_PROBE_KEY_FILE is not set (client-wait writes the throwaway key there for the probe)");
     const key = readFileSync(keyFile, "utf8").trim();
     // every request is bounded (a tunnel that accepts and never answers must not hang the step past the poll's deadline)
     const requestMs = Number(flag("request-sec", 10)) * 1000;

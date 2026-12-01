@@ -178,7 +178,7 @@ jobs:
   # of them reached it, and always tears the tunnel down. Hard job timeout; every wait bounded.
   real-server:
     runs-on: ubuntu-24.04
-    timeout-minutes: 110
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -194,7 +194,7 @@ jobs:
           nohup node tests/e2e/harness/run.mjs --only E2E-publishing-native-remote > "$E2E_REMOTE_DIR/harness.log" 2>&1 &
           echo $! > "$E2E_REMOTE_DIR/harness.pid"
       - name: Wait for the tunnel and mask it
-        run: node tests/e2e/native/rendezvous.mjs server-wait-ready --dir "$RUNNER_TEMP/remote" --timeout-min 35
+        run: node tests/e2e/native/rendezvous.mjs server-wait-ready --dir "$RUNNER_TEMP/remote" --timeout-min 45
       - name: Make sure a handshake exists
         if: always()
         run: node tests/e2e/native/rendezvous.mjs server-ensure-handshake --dir "$RUNNER_TEMP/remote"

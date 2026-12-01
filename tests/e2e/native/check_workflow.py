@@ -122,7 +122,7 @@ REAL_SERVER_STEPS = [
     {"name": "Fetch cloudflared (pinned, checksum-verified)", "run": 'node tests/e2e/native/cloudflared.mjs fetch "$RUNNER_TEMP/cloudflared"'},
     {"name": "Start the real stack and its tunnel", "shell": "bash",
      "run": 'mkdir -p "$RUNNER_TEMP/remote"\nexport E2E_REMOTE_DIR="$RUNNER_TEMP/remote"\nnohup node tests/e2e/harness/run.mjs --only E2E-publishing-native-remote > "$E2E_REMOTE_DIR/harness.log" 2>&1 &\necho $! > "$E2E_REMOTE_DIR/harness.pid"\n'},
-    {"name": "Wait for the tunnel and mask it", "run": f'{RV} server-wait-ready --dir "$RUNNER_TEMP/remote" --timeout-min 35'},
+    {"name": "Wait for the tunnel and mask it", "run": f'{RV} server-wait-ready --dir "$RUNNER_TEMP/remote" --timeout-min 45'},
     {"name": "Make sure a handshake exists", "if": "always()", "run": f'{RV} server-ensure-handshake --dir "$RUNNER_TEMP/remote"'},
     {"name": "Publish the handshake", "if": "always()", "uses": UPLOAD_SHA,
      "with": {"name": "native-handshake-${{ github.run_attempt }}", "path": "${{ runner.temp }}/remote/handshake.json", "retention-days": 1, "if-no-files-found": "error"}},
@@ -214,13 +214,13 @@ need(linux.get("runs-on") == "ubuntu-24.04", "linux-managed must run on ubuntu-2
 need(linux.get("timeout-minutes") == 120, "unexpected timeout")
 same_steps(linux.get("steps"), LINUX_STEPS, "linux-managed")
 
-# The real-server job: a hard timeout that covers its bounded waits (35 + 55 + 10 minutes), nothing conditional
+# The real-server job: a hard timeout that covers its bounded waits (45 + 55 + 10 minutes: the ready wait covers stack-up, about 14 minutes, plus the quick-tunnel retries, 25 minutes of waits and 8 launches), nothing conditional
 # but the always() steps, no `needs` (a job cannot need one that is still running: the jobs rendezvous
 # through artifacts), and exactly the canonical steps.
 real = jobs.get("real-server", {})
 need(set(real) == {"runs-on", "timeout-minutes", "steps"}, f"real-server has unexpected keys {sorted(real)}")
 need(real.get("runs-on") == "ubuntu-24.04", "real-server must run on ubuntu-24.04")
-need(real.get("timeout-minutes") == 110, "real-server must have the hard timeout of 110 minutes")
+need(real.get("timeout-minutes") == 120, "real-server must have the hard timeout of 120 minutes (its waits are 45 + 55 + 10, leaving 10 for set-up)")
 same_steps(real.get("steps"), REAL_SERVER_STEPS, "real-server")
 
 # The tunnel binary is pinned in tunnel.json: an exact release, the official asset, a SHA-256; and the rendezvous
@@ -794,7 +794,7 @@ for problem in requirement_findings(option("--native-requirements", root / "test
 # tests" step): the wrapper must discover them all, and judge them by behaviour.
 wrapper = option("--run-tests", root / "tests/e2e/native/run_tests.py").read_text(encoding="utf-8")
 # Floors the registry may not go below (F9): raise them with the tests, never lower them or drop an entry.
-MIN_FLOORS = {"assertions.test.mjs": 201, "ca-script.test.mjs": 3, "check_workflow.test.py": 160, "clients.test.mjs": 513, "cloudflared.test.mjs": 52, "crlf.test.py": 9, "dockerfile.test.mjs": 5, "encoding.test.py": 2, "harness-engine.test.mjs": 3, "linux-exec.test.mjs": 3, "lockfile.test.mjs": 11, "openssl-setup.test.mjs": 43, "pf.test.mjs": 35, "rendezvous-cli.test.mjs": 99, "rendezvous.test.mjs": 100, "run-ids.test.mjs": 6, "run_tests.test.py": 11, "scope.test.mjs": 3, "service-lifecycle.test.mjs": 69, "snapshot-proxy.test.mjs": 74, "spawn-args.test.mjs": 38, "stack.test.mjs": 24}
+MIN_FLOORS = {"assertions.test.mjs": 201, "ca-script.test.mjs": 3, "check_workflow.test.py": 160, "clients.test.mjs": 513, "cloudflared.test.mjs": 52, "crlf.test.py": 9, "dockerfile.test.mjs": 5, "encoding.test.py": 2, "harness-engine.test.mjs": 3, "linux-exec.test.mjs": 3, "lockfile.test.mjs": 11, "openssl-setup.test.mjs": 43, "pf.test.mjs": 35, "rendezvous-cli.test.mjs": 102, "rendezvous.test.mjs": 100, "run-ids.test.mjs": 6, "run_tests.test.py": 11, "scope.test.mjs": 3, "service-lifecycle.test.mjs": 69, "snapshot-proxy.test.mjs": 74, "spawn-args.test.mjs": 38, "stack.test.mjs": 24}
 SKIP_ON_LITERAL = '{"win32": {"clients.test.mjs", "rendezvous-cli.test.mjs"}}'
 expected_path = option("--expected", root / "tests/e2e/native/expected-asserts.json")
 registry = json.loads(expected_path.read_text(encoding="utf-8"))
