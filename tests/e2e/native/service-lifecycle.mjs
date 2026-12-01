@@ -176,8 +176,10 @@ export async function exercise(ctx) {
     if (platform !== "win32") return;
     // the stage is made under %SystemRoot%\Temp, or under the bin directory when that Temp cannot be trusted (security-7-1); TEMP is read too
     // as a leak check. The bin directory is not a stage root otherwise, but a refused run must not leave one made only for the stage.
-    const roots = [process.env.TEMP ?? tmpdir(), join(process.env.SystemRoot ?? "C:\\Windows", "Temp"), dirs.bin ?? join(process.env.ProgramFiles ?? "C:\\Program Files", "Probation")];
-    const left = roots.flatMap((root) => (existsSync(root) ? readdirSync(root) : [])).filter((entry) => entry.startsWith("probation-stage-"));
+    const bin = dirs.bin ?? join(process.env.ProgramFiles ?? "C:\\Program Files", "Probation");
+    const roots = [process.env.TEMP ?? tmpdir(), join(process.env.SystemRoot ?? "C:\\Windows", "Temp"), bin];
+    // code-review-9-5: in the bin directory the stage is <bin>\s; a TEMP may hold an unrelated "s", so only the bin root counts that name
+    const left = roots.flatMap((root) => (existsSync(root) ? readdirSync(root) : []).filter((entry) => entry.startsWith("probation-stage-") || (root === bin && entry === "s")));
     expect(left.length === 0, `${what}: the installer left its private copy behind: ${left.join(", ")}`);
   };
   const must = (argv, what) => { const r = run(argv); expect(r.status === 0, `${what}: ${argv.join(" ")} -> ${r.status}: ${r.stdout}${r.stderr}`); noStageLeft(what); return r; };
@@ -208,6 +210,8 @@ export async function exercise(ctx) {
   if (ctx.requireAttestation) expect(/Verified the attestation of .* \(workflow \.github\/workflows\/native-service\.yml, source [0-9a-f]{40}\)/.test(`${installed.stdout}${installed.stderr}`), `the installer verified the attestation: ${installed.stdout}${installed.stderr}`);
   // security-7-5: sudo's /tmp is /private/tmp, which has no ACL entry, so a fallback to the bin directory here is a false positive of the ACL check.
   if (platform === "darwin") expect(!/is missing, shared with other users or not writable/.test(`${installed.stdout}${installed.stderr}`), `the installer trusted TMPDIR with its copy: ${installed.stdout}${installed.stderr}`);
+  // security-9-1: the default directories (C:\ProgramData, C:\Program Files) give no other account a rename or delete right, so nothing is said about them.
+  if (platform === "win32") expect(!/can be replaced by another account/.test(`${installed.stdout}${installed.stderr}`), `the installer found a default directory another account can replace: ${installed.stdout}${installed.stderr}`);
   expect(existsSync(configFile), "install created config.toml");
   note("install", `config ${configFile}`);
 

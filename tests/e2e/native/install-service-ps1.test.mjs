@@ -3,12 +3,18 @@
 // The copy loses the Test-Admin line and gets a Get-ServiceOrNull that finds no service; the product script is not touched.
 // Windows PowerShell 5.1 (powershell.exe) on win32, pwsh elsewhere. A missing shell FAILS: the native-clients lanes all ship one.
 // node tests/e2e/native/install-service-ps1.test.mjs
-import assert from "node:assert/strict";
+import strictAssert from "node:assert/strict";
+// RED probe (not for merge): record every failed assertion and keep going, then fail at exit with all of them.
+const __reds = [];
+const __soft = (f) => (...a) => { try { return f(...a); } catch (e) { __reds.push(`PROBE-RED ${String(e.message).replace(/\s+/g, " ").slice(0, 900)}`); } };
+const assert = new Proxy(__soft(strictAssert), { get: (t, k) => (typeof strictAssert[k] === "function" ? __soft(strictAssert[k]) : strictAssert[k]) });
+process.on("exit", () => { if (__reds.length) { console.error(`\n${__reds.join("\n")}\n`); process.exitCode = 1; } });
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import os from "node:os";
+import { createHash } from "node:crypto";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const original = readFileSync(join(here, "../../../scripts/install-service.ps1"), "utf8");
@@ -79,11 +85,11 @@ try {
   // code === null: the whole patched script runs (its try/finally included), with the stage named probation-stage-smoketest
   // stubs (full runs only): functions put before `# ---- actions`; sysroot: the system Temp for this run is <sysroot>\\Temp, on every platform. It is the script's `$script:SystemTemp` seam, NEVER $env:SystemRoot:
   // Windows reads that for the whole process (CNG, csc), and a fake one fails Get-FileHash and Add-Type on win32 (hosted runs 46628600325, 46628579537)
-  const runDriver = (name, code, { ok, phrase, fullArgs, stubs = posix ? `function Get-StageParentRisk { $null }\n${NPD}` : "", sysroot: root }) => {
+  const runDriver = (name, code, { ok, phrase, fullArgs, stubs = posix ? `function Get-StageParentRisk { $null }\n${NPD}` : "", sysroot: root, extra = "" }) => {
     const file = join(scratch, `driver-${name}.ps1`);
-    const temp = root ?? (posix ? sysroot : undefined);
+    const temp = root ?? (posix ? sysroot : undefined);   // sysroot: false leaves the script's own $script:SystemTemp (no SystemRoot: null)
     const setTemp = temp ? `$script:SystemTemp = '${join(temp, "Temp")}'\n` : "";   // after the script defined it, before the case runs
-    writeFileSync(file, code === null ? withPre(patched.replace(GUID, "'smoketest'").replace("# ---- actions", `${stubs}${setTemp}# ---- actions`)) : `${withPre(original.slice(0, cut))}\n${fakeTrust}${setTemp}& {\n${code}\n}\n`);
+    writeFileSync(file, code === null ? withPre(patched.replace(GUID, "'smoketest'").replace("# ---- actions", `${stubs}${setTemp}# ---- actions`), extra) : `${withPre(original.slice(0, cut), extra)}\n${fakeTrust}${setTemp}& {\n${code}\n}\n`);
     const args = fullArgs ?? ["install", "-ConfigDir", join(scratch, "cfg"), "-DataDir", join(scratch, "data"), "-LogDir", join(scratch, "log"), "-BinDir", join(scratch, "bin"), "-Binary", join(scratch, "probation.exe"), "-NoVerify"];
     const r = spawnSync(shell, [...prefix, "-File", file, ...args], { env, encoding: "utf8", timeout: 120_000 });
     assert.ok(!r.error, `${name}: ${shell} started (${r.error?.message})`);
@@ -93,6 +99,8 @@ try {
     assert.ok(out.includes(phrase), `${name}: says "${phrase}" (${out})`);
     return out;
   };
+  const sep = process.platform === "win32" ? "\\" : "/";
+  const stageIs = (out, dir) => new RegExp(`STAGE=${dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}( |$)`).test(out);   // the whole STAGE= value, not a prefix of a longer name
   const readLog = () => (posix ? readFileSync(log, "utf8") : "");
   const reset = () => { if (posix) writeFileSync(log, ""); };
 
@@ -178,7 +186,8 @@ try {
       let code = "Assert-PackageHashes; \"STAGE=$script:StageDir\"";
       if (posix) code = `function Get-StageParentRisk { 'forced' }; ${code}`;
       else for (const argv of [["/setowner", "*S-1-5-32-544"], ["/grant", `*S-1-5-32-545:${grant}`]]) assert.equal(spawnSync("icacls", [join(root, "Temp"), ...argv]).status, 0, `${name}: the Temp is loosened`);
-      const out = runDriver(name, code, { ok: true, phrase: `STAGE=${join(scratch, "bin", "probation-stage-")}`, sysroot: root });
+      const out = runDriver(name, code, { ok: true, phrase: `STAGE=${join(scratch, "bin", "s")}`, sysroot: root });
+      assert.ok(stageIs(out, join(scratch, "bin", "s")), `${name}: under the bin directory the stage is <bin>${sep}s (code-review-9-5): ${out}`);
       assert.ok(out.includes("cannot hold the private copy") && out.includes(posix ? "forced" : "S-1-5-32-545"), `${name}: the fallback says why (${out})`);
       assert.ok(!out.includes(`STAGE=${join(root, "Temp")}`), `${name}: nothing is staged in the loosened Temp (${out})`);
       rmSync(join(scratch, "bin"), { recursive: true, force: true });
@@ -191,7 +200,75 @@ try {
     const out = runDriver("stage-fallback-refused", null, { ok: false, phrase: "has no SHA256SUMS", fullArgs: ["install", "-ConfigDir", join(scratch, "none"), "-BinDir", join(scratch, "bin2"), "-Binary", bin], stubs, sysroot: root });
     assert.ok(out.includes("cannot hold the private copy"), `the refused run still stages in the bin directory (${out})`);
     assert.ok(!existsSync(join(scratch, "bin2")), "a bin directory made only for the stage is removed again by the finally");
-    if (posix) assert.ok(readLog().split("\n").some((c) => c.startsWith(join(scratch, "bin2", "probation-stage-"))), "the stage is made private under the bin directory");
+    if (posix) assert.ok(readLog().split("\n").some((c) => c.startsWith(`${join(scratch, "bin2", "s")} `)), "the stage is made private under the bin directory, as <bin>/s (code-review-9-5)");
+  }
+
+  // code-review-9-5: under the bin directory the stage is <BinDir>\s (its copy is shorter than the <BinDir>\<leaf>.new every install writes), so a
+  // -BinDir that fits MAX_PATH for the install fits for the stage. A <BinDir>\s a stopped run left is removed when it is private and holds at most one plain file.
+  {
+    const bin = join(scratch, "bin"), s = join(bin, "s");
+    const root = join(scratch, "sysroot-short"); mkdirSync(join(root, "Temp"), { recursive: true });
+    const force = "function Get-StageParentRisk { 'forced' }; ";
+    // stage-short
+    let out = runDriver("stage-short", `${force}Assert-PackageHashes; "STAGE=$script:StageDir"`, { ok: true, phrase: "STAGE=", sysroot: root });
+    assert.ok(stageIs(out, s), `stage-short: STAGE is ${s} (${out})`);
+    rmSync(bin, { recursive: true, force: true });
+    // stage-leftover: run 1 finds a private <bin>\s holding one plain file and reuses the name; run 2 finds a second file and keeps both, with the guid name
+    const plant = `New-ProtectedDirectory '${bin}'; New-PrivateDirectory '${s}'; [IO.File]::WriteAllText('${join(s, "probation.exe")}', 'x'); Set-FileOwner '${join(s, "probation.exe")}'; `;
+    out = runDriver("stage-leftover", `${force}${plant}Assert-PackageHashes; "STAGE=$script:StageDir"`, { ok: true, phrase: `Removed ${s}`, sysroot: root });
+    assert.ok(stageIs(out, s), `stage-leftover: the name is reused after the leftover is removed (${out})`);
+    const other = join(s, "other");
+    out = runDriver("stage-leftover-two", `${force}[IO.File]::WriteAllText('${other}', 'y'); Set-FileOwner '${other}'; Assert-PackageHashes; "STAGE=$script:StageDir"`, { ok: true, phrase: `STAGE=${join(bin, "probation-stage-")}`, sysroot: root });
+    assert.ok(existsSync(other) && existsSync(join(s, "probation.exe")) && !out.includes(`Removed ${s}`), `stage-leftover: a leftover that holds two files is kept and the guid name is used (${out})`);
+    rmSync(bin, { recursive: true, force: true });
+    // stage-long-bindir (win32, Windows PowerShell 5.1): a -BinDir of 230 characters installed at 4655c53 (its longest path is 248); the stage may not refuse it.
+    // Red at 82c7c9e: the stage directory <BinDir>\probation-stage-<32 hex> is 279 characters and CreateDirectoryW fails (error 206, "The filename or extension is too long").
+    if (!posix) {
+      let long = join(scratch, "long");
+      for (let rest = 230 - long.length; rest > 0;) { const take = rest > 62 ? 60 : rest - 1; long = join(long, "d".repeat(take)); rest -= take + 1; }
+      assert.equal(long.length, 230, "stage-long-bindir: the bin directory is 230 characters");
+      try {
+        runDriver("stage-long-bindir", `${force}New-ProtectedDirectory '${long}'; Assert-PackageHashes; $script:Verified = $true; Install-BinaryFiles; "STAGE=$script:StageDir"; $script:StagePin.Dispose()`, { ok: true, phrase: `STAGE=${long}\\s`, sysroot: root, fullArgs: ["install", "-ConfigDir", join(scratch, "cfg"), "-DataDir", join(scratch, "data"), "-LogDir", join(scratch, "log"), "-BinDir", long, "-Binary", join(scratch, "probation.exe"), "-NoVerify"] });
+        assert.ok(existsSync(join(long, "probation.exe")), "stage-long-bindir: the binary is installed into the 230-character directory");
+      } finally { rmSync(join(scratch, "long"), { recursive: true, force: true }); }
+    }
+  }
+
+  // code-review-9-3: with no SystemRoot there is no system Temp; the copy is made under the bin directory, never in a user's TEMP (POSIX only: on
+  // win32 a process without SystemRoot cannot Add-Type or Get-FileHash, 8dd7b58).
+  if (posix) {
+    const out = runDriver("no-systemroot", `Assert-PackageHashes; "STAGE=$script:StageDir"`, { ok: true, phrase: "SystemRoot is not set", sysroot: false, extra: "Remove-Item Env:\\SystemRoot\n" });
+    assert.ok(stageIs(out, join(scratch, "bin", "s")), `no-systemroot: the stage is under the bin directory (${out})`);
+    assert.deepEqual(readdirSync(scratch).filter((e) => e.startsWith("probation-stage-")), [], `no-systemroot: nothing is staged in TMPDIR (${out})`);
+    rmSync(join(scratch, "bin"), { recursive: true, force: true });
+  }
+
+  // security-9-1: Test-Config runs the installed binary elevated, so it holds that file open and re-checks its hash first.
+  {
+    const f = join(scratch, posix ? "tc-stub" : "tc-where.exe");
+    if (posix) { writeFileSync(f, "#!/bin/sh\nexit 0\n"); chmodSync(f, 0o755); } else copyFileSync(join(sysroot, "System32", "where.exe"), f);
+    const swapped = runDriver("test-config-swapped", `$script:Installed = '${f}'; $script:StagedHash = ('0' * 64); Test-Config '${f}'; 'RAN'`, { ok: false, phrase: "no longer holds the verified bytes" });
+    assert.ok(!swapped.includes("RAN"), `test-config-swapped: the swapped binary is not run (${swapped})`);
+    // control: the verified hash lets it run (win32: where.exe itself rejects the config, which is past the new check)
+    const hash = createHash("sha256").update(readFileSync(f)).digest("hex");
+    const ctl = runDriver("test-config-verified", `$script:Installed = '${f}'; $script:StagedHash = '${hash}'; Test-Config '${f}'; 'RAN'`, posix ? { ok: true, phrase: "RAN" } : { ok: false, phrase: "rejects" });
+    assert.ok(!ctl.includes("no longer holds"), `test-config-verified: the verified bytes pass the check (${ctl})`);
+  }
+
+  // security-9-1: a directory another account can rename or delete is said, not refused (it installs today).
+  if (posix) {
+    const pre = join(scratch, "warn-pre"); mkdirSync(pre);
+    const fresh = join(scratch, "warn-fresh");
+    const out = runDriver("replaceable-warned-posix", `function Get-StageParentRisk([string]$P, [switch]$RenameOnly) { "$P lets S-1-5-32-545 list or rename entries" }; New-ProtectedDirectory '${pre}'; New-ProtectedDirectory '${fresh}'; 'CASE-OK'`, { ok: true, phrase: "CASE-OK" });
+    assert.ok(out.includes(`${pre} can be replaced by another account after this install`) && out.includes(`${scratch} can be replaced by another account after this install`), `an existing directory and the parent of a new one are warned about, not refused (${out})`);
+  } else {
+    // replaceable-warned (win32): <s>\loose is owned by the Administrators and Users may modify it, so Users can rename what is in it
+    const loose = join(scratch, "loose"); mkdirSync(loose);
+    for (const argv of [["/setowner", "*S-1-5-32-544"], ["/grant", "*S-1-5-32-545:(OI)(CI)M"]]) assert.equal(spawnSync("icacls", [loose, ...argv]).status, 0, "replaceable-warned: loose is loosened");
+    const pre = join(loose, "pre");
+    const out = runDriver("replaceable-warned", `New-ProtectedDirectory '${join(loose, "new")}'; New-Item -ItemType Directory '${pre}' | Out-Null; icacls '${pre}' /setowner *S-1-5-32-544 | Out-Null; New-ProtectedDirectory '${pre}'; "V1=$(Get-DaclViolation '${join(loose, "new")}')"; "V2=$(Get-DaclViolation '${pre}')"; 'CASE-OK'`, { ok: true, phrase: "CASE-OK" });
+    assert.ok(out.includes(`${loose} can be replaced by another account after this install`) && out.includes(`${pre} can be replaced by another account after this install`) && out.includes("S-1-5-32-545"), `replaceable-warned: both directories are named with the account (${out})`);
+    assert.ok(out.includes("V1= ") && out.includes("V2= "), `replaceable-warned: both end private (${out})`);
   }
 
   // stage-default (win32 only): the REAL, unmodified %SystemRoot%\Temp. Which location the runner gets is a fact to record, not to hard-code:
@@ -217,13 +294,13 @@ while ($dir -and -not $why) {
 if ($why) { "bindir $why" } else { 'systemtemp' }`], { encoding: "utf8" });
     assert.equal(reading.status, 0, `the independent reading of ${real} ran (${reading.stdout}${reading.stderr})`);
     const expected = flat(reading).trim();
-    const left = (dir) => (existsSync(dir) ? readdirSync(dir).filter((e) => e.startsWith("probation-stage-")) : []);
+    const left = (dir) => (existsSync(dir) ? readdirSync(dir).filter((e) => e.startsWith("probation-stage-") || (dir !== real && e === "s")) : []);
     const before = left(real);
     // (a) the install path works: the stage is made, and the notice names the location only when it is not the system Temp
     const out = runDriver("stage-default", "Assert-PackageHashes; \"STAGE=$script:StageDir\"", { ok: true, phrase: "STAGE=" });
     const notices = out.match(/cannot hold the private copy/g) ?? [];
     const inTemp = out.includes(`STAGE=${real}\\probation-stage-`);
-    const inBin = out.includes(`STAGE=${join(scratch, "bin")}\\probation-stage-`);
+    const inBin = stageIs(out, `${join(scratch, "bin")}\\s`);
     assert.ok(inTemp !== inBin && notices.length === (inBin ? 1 : 0), `exactly one location, and one notice only for the bin directory (${out})`);
     const why = /cannot hold the private copy of \S+ \((.*?)\): it is made under/.exec(out)?.[1] ?? "";
     console.log(`STAGE-DEFAULT=${inTemp ? "systemtemp" : "bindir"} ${why || "the system Temp passes"}`);
