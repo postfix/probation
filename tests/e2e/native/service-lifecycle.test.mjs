@@ -126,7 +126,8 @@ assert.ok(ps1.includes('$source = $script:Staged') && !ps1.includes('$source = i
   const fin = ps1.slice(ps1.lastIndexOf("} finally {")).replace(/#.*$/gm, "");
   assert.ok(fin.includes("[IO.Directory]::Delete($script:StageDir, $false)") && fin.includes("Test-Reparse $script:StageDir") && !fin.includes("-Recurse"), "the staged copy is removed at the end, never recursively and never through a link (security-4-5, security-6-7)");
   const iTemp = verify.indexOf("Join-Path $env:SystemRoot 'Temp'");
-  assert.ok(iTemp > 0 && iTemp < verify.indexOf("GetTempPath()") && verify.indexOf("$script:StageDir = $stage") > verify.indexOf("New-Item -ItemType Directory -Path $stage"), "the stage is made under SystemRoot\\Temp before TEMP, and StageDir is set only after New-Item (security-6-7)");
+  assert.ok(iTemp > 0 && iTemp < verify.indexOf("Get-StageParentRisk $temp") && verify.indexOf("Get-StageParentRisk $temp") < verify.indexOf("New-ProtectedDirectory $BinDir") && !verify.includes("GetTempPath()") && verify.indexOf("$script:StageDir = $stage") > verify.indexOf("New-Item -ItemType Directory -Path $stage"), "the stage is made under SystemRoot\\Temp only after Get-StageParentRisk, else under the bin directory, and StageDir is set only after New-Item (security-6-7, security-7-1)");
+  assert.ok(fin.includes("$script:StageMadeDirs") && fin.includes("[IO.Directory]::Delete($d, $false)"), "a bin directory made only for the stage is removed again, never recursively (security-7-1)");
 }
 // security-5-1: the finally reads the stage variables, so they are set before the try even when the action never stages (uninstall).
 assert.ok(ps1.indexOf("$script:StageDir = $null") > 0 && ps1.indexOf("$script:StageDir = $null") < ps1.indexOf("\ntry {"), "the stage variables are set before the try whose finally reads them (security-5-1)");
@@ -136,7 +137,7 @@ assert.ok(ps1.indexOf("$script:StageDir = $null") > 0 && ps1.indexOf("$script:St
   assert.ok(!files.includes("Get-PackageFiles") && files.includes("$source = $script:Staged") && files.split("Copy-Item -LiteralPath $source").length === 2, "Install-BinaryFiles installs only the staged binary (security-5-2)");
 }
 // security-5-4: the stage must hold exactly the one private copy, its hash is recorded, and the installed target must match it.
-assert.ok(verify.includes("Assert-PrivateStage $script:StageDir") && verify.includes("$script:StagedHash = (Get-FileHash -LiteralPath $script:Staged") && verify.includes("Join-Path $env:SystemRoot 'Temp'"), "the stage is checked for strangers and hashed, and a missing TEMP falls back to the system Temp (security-5-4)");
+assert.ok(verify.includes("Assert-PrivateStage $script:StageDir") && verify.includes("$script:StagedHash = (Get-FileHash -LiteralPath $script:Staged") && verify.includes("Join-Path $env:SystemRoot 'Temp'"), "the stage is checked for strangers and hashed, and is made under the system Temp (security-5-4)");
 assert.ok(ps1.slice(ps1.indexOf("function Install-BinaryFiles")).includes("-ne $script:StagedHash"), "the installed target must hold the staged bytes (security-5-4)");
 // code-review-5-3: the runtime harness (service-windows) checks that no stage directory is left after any action.
 assert.ok(readFileSync(join(here, "service-lifecycle.mjs"), "utf8").includes('startsWith("probation-stage-")'), "the lifecycle harness checks for a left-over stage directory (code-review-5-3)");
@@ -148,6 +149,7 @@ assert.ok(readFileSync(join(here, "service-lifecycle.mjs"), "utf8").includes('st
   assert.ok(at > 0 && verify.slice(at).includes("Set-PrivateAcl $script:StageDir"), "the stage is made private through Set-PrivateAcl (security-5-4, security-6-10)");
   const helper = ps1.slice(ps1.indexOf("function Set-PrivateAcl"), ps1.indexOf("function Assert-PrivateStage"));
   const reset = helper.indexOf("'/reset'"), strip = helper.indexOf("'/inheritance:r'");
+  assert.ok(helper.indexOf("Get-DaclViolation $Path") > helper.indexOf("'/inheritance:r'"), "Set-PrivateAcl looks at the directory again once its ACL is final (security-7-2)");
   assert.ok(helper.indexOf("'/setowner'") > 0 && helper.indexOf("'/setowner'") < reset && reset < strip, "Set-PrivateAcl sets the owner, resets every explicit ACE, then removes inheritance and adds the two grants (security-5-4, security-6-10)");
   const npd = ps1.slice(ps1.indexOf("function New-ProtectedDirectory"), ps1.indexOf("function Add-Record"));
   assert.ok(npd.split("Set-PrivateAcl $Path").length === 3 && !npd.includes("'/inheritance:r'"), "both branches of New-ProtectedDirectory use Set-PrivateAcl, never a bare /inheritance:r (security-6-10)");

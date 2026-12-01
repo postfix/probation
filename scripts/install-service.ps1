@@ -140,17 +140,42 @@ function Get-DaclViolation([string]$Path, [string[]]$Allowed) {
 }
 
 # Owner the Administrators, then EVERY explicit ACE dropped (`/inheritance:r` strips only inherited ones and `/grant:r` replaces only the
-# SIDs it names: service-windows run 46443406698), then SYSTEM and the Administrators only (security-6-10).
+# SIDs it names: service-windows run 46443406698), then SYSTEM and the Administrators only (security-6-10). Then the directory is looked at
+# again: a file another account created before the DACL was final (under the old DACL, or the parent's that /reset briefly restores)
+# keeps its owner, and with it its access (security-7-2).
 function Set-PrivateAcl([string]$Path) {
   Invoke-Native icacls @($Path, '/setowner', '*S-1-5-32-544')
   Invoke-Native icacls @($Path, '/reset')
   Invoke-Native icacls @($Path, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
+  if ($violation = Get-DaclViolation $Path) { Die "$Path changed while it was being protected ($violation): another account can create files in it or in $(Split-Path -Parent $Path); remove what it made, then run this again" }
 }
 
 # The private copy: exactly one file, owned by the Administrators, and no grant but SYSTEM and the Administrators (security-5-4, security-6-8).
 function Assert-PrivateStage([string]$Dir) {
-  if (@(Get-ChildItem -LiteralPath $Dir -Force).Count -ne 1) { Die "$Dir holds more than the copy of ${Binary}: set TMP and TEMP to a directory only administrators can write, then run this again" }
-  if ($violation = Get-DaclViolation $Dir @('S-1-5-18', 'S-1-5-32-544')) { Die "the private copy of $Binary is not private ($violation): set TMP and TEMP to a directory only administrators can write, then run this again`n$(& icacls $Dir (Join-Path $Dir (Split-Path -Leaf $Binary)) | Out-String)" }
+  if (@(Get-ChildItem -LiteralPath $Dir -Force).Count -ne 1) { Die "$Dir holds more than the copy of ${Binary}: another account wrote into it before it was protected; run this again" }
+  if ($violation = Get-DaclViolation $Dir @('S-1-5-18', 'S-1-5-32-544')) { Die "the private copy of $Binary is not private ($violation): another account changed $Dir before it was protected; run this again`n$(& icacls $Dir (Join-Path $Dir (Split-Path -Leaf $Binary)) | Out-String)" }
+}
+
+# security-7-1, security-7-3: a stage parent is trusted only when no account but SYSTEM, the Administrators and TrustedInstaller can
+# rename the stage or any directory above it (a rename needs DELETE on the entry or delete-child on its parent, whatever the entry's own
+# ACL says) or list the parent itself (so nobody can find the stage's name before Set-PrivateAcl ran), and none of them is a link.
+# $null when that holds, else the nearest offending directory and why.
+function Get-StageParentRisk([string]$Parent) {
+  $rename = [int][Security.AccessControl.FileSystemRights]'Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership' -bor 0x10000000   # and GENERIC_ALL
+  $mask = $rename -bor [int][Security.AccessControl.FileSystemRights]::ListDirectory
+  for ($dir = Get-Item -LiteralPath $Parent -Force; $dir; $dir = $dir.Parent) {
+    if (($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return "$($dir.FullName) is a link" }
+    $acl = Get-Acl -LiteralPath $dir.FullName
+    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($owner -notin $TrustedOwnerSids) { return "$($dir.FullName) is owned by $owner" }
+    foreach ($rule in $acl.Access) {
+      if ($rule.AccessControlType -ne 'Allow' -or ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }
+      $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+      if ($sid -notin $TrustedOwnerSids -and ([int]$rule.FileSystemRights -band $mask)) { return "$($dir.FullName) lets $sid list or rename entries" }
+    }
+    $mask = $rename   # above the parent only renaming matters
+  }
+  $null
 }
 
 function New-ProtectedDirectory([string]$Path) {
@@ -247,11 +272,19 @@ function Assert-PackageHashes {
   if ($dlls.Count -gt 0) { Die "the package holds a library ($(Split-Path -Leaf $dlls[0])); the release ships none (OpenSSL is linked in): refusing" }
   # security-4-5: the binary is read ONCE, into a directory only SYSTEM and Administrators can open; the hashes, gh, cosign, the upgrade's
   # check and the install all read that copy. $Binary still names it in messages and decides $shipped and the bundle.
-  # security-6-7: the stage is made in the system Temp, where other accounts may create entries but cannot rename or delete ours (no
-  # DELETE_CHILD); TEMP only when the system Temp is missing. StageDir is set only once New-Item made it, so the finally never removes a
-  # directory this run did not create.
+  # security-6-7, security-7-1, security-7-3: the stage is made in the system Temp only when Get-StageParentRisk finds that nobody else
+  # can list it or rename anything in it or above it; otherwise under the bin directory, the install target, which whoever could reach
+  # the copy there can already write (as install-service.sh falls back to its bin directory). StageDir is set only once New-Item made it,
+  # so the finally never removes a directory this run did not create; directories made only for the stage are removed by the finally.
   $temp = Join-Path $env:SystemRoot 'Temp'
-  if (-not (Test-Path -LiteralPath $temp -PathType Container)) { $temp = [IO.Path]::GetTempPath(); Say "$(Join-Path $env:SystemRoot 'Temp') is missing: the private copy of $Binary is made under $temp" }
+  $risk = if (Test-Path -LiteralPath $temp -PathType Container) { Get-StageParentRisk $temp } else { "$temp is missing" }
+  if ($risk) {
+    Say "$temp cannot hold the private copy of $Binary ($risk): it is made under $BinDir"
+    $before = $Created.Count
+    New-ProtectedDirectory $BinDir
+    $script:StageMadeDirs = @($Created | Select-Object -Skip $before)
+    $temp = $BinDir
+  }
   $stage = Join-Path $temp ("probation-stage-" + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Path $stage | Out-Null
   $script:StageDir = $stage
@@ -261,10 +294,10 @@ function Assert-PackageHashes {
   $script:Staged = Join-Path $script:StageDir (Split-Path -Leaf $Binary)
   # CreateNew: a file another account created here before icacls ran is refused, never reused (a handle it holds keeps write access).
   $in = [IO.File]::OpenRead($Binary)
-  try { $out = [IO.File]::Open($script:Staged, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None) } catch { $in.Dispose(); Die "$script:Staged already exists: another account wrote into the private directory before it was protected; refusing" }
+  try { $out = [IO.File]::Open($script:Staged, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None) } catch { $in.Dispose(); Die "cannot create $script:Staged ($($_.Exception.Message)): another account may have written into the private directory before it was protected; refusing" }
   try { $in.CopyTo($out) } finally { $out.Dispose(); $in.Dispose() }
   Set-FileOwner $script:Staged
-  # security-5-4: TEMP may be shared (C:\Temp): until icacls ran, another user could add a file or an ACE here. Only the one copy, owned by
+  # security-5-4: until Set-PrivateAcl ran, an account with create rights in the parent (Users, in the system Temp) could add an entry here. Only the one copy, owned by
   # the Administrators with no other grant, is accepted, and its hash is what the install must produce.
   Assert-PrivateStage $script:StageDir
   $script:StagedHash = (Get-FileHash -LiteralPath $script:Staged -Algorithm SHA256).Hash
@@ -486,7 +519,7 @@ function Invoke-InstallRollback {
 
 # Set before the try: the finally reads them, and an action that never stages (uninstall, a refusal before staging) must not fail on an
 # unset variable under Set-StrictMode (security-5-1).
-$script:StageDir = $null; $script:Staged = $null; $script:StagedHash = $null
+$script:StageDir = $null; $script:Staged = $null; $script:StagedHash = $null; $script:StageMadeDirs = @()
 try {
 switch ($Action) {
   'install' {
@@ -494,7 +527,8 @@ switch ($Action) {
       if (Test-Recorded "service:$Name") { Die "$Name is already installed here; use 'upgrade'" }
       Die "a service named $Name exists and was not installed by this script; use another -Name"
     }
-    # Verified before ANY directory or file is created: a package that does not verify leaves nothing behind.
+    # Verified before ANY directory or file is created: a package that does not verify leaves nothing behind (a bin directory made only
+    # for the stage is removed again by the finally).
     Assert-PackageHashes
     $script:Verified = $true
     try {
@@ -577,5 +611,12 @@ switch ($Action) {
       if ($script:Staged -and (Test-Path -LiteralPath $script:Staged)) { [IO.File]::Delete($script:Staged) }
       [IO.Directory]::Delete($script:StageDir, $false)
     } catch { Write-Warning "left $($script:StageDir) in place: $($_.Exception.Message)" }
+  }
+  # A bin directory (and parents) made only for the stage: removed again when empty, deepest first, never recursively (security-7-1).
+  for ($i = $script:StageMadeDirs.Count - 1; $i -ge 0; $i--) {
+    $d = $script:StageMadeDirs[$i]
+    if ((Test-Path -LiteralPath $d) -and -not (Test-Reparse $d) -and -not (Get-ChildItem -LiteralPath $d -Force)) {
+      try { [IO.Directory]::Delete($d, $false) } catch { Write-Warning "left $d in place: $($_.Exception.Message)" }
+    }
   }
 }

@@ -174,8 +174,9 @@ export async function exercise(ctx) {
   // Only Windows stages in a temp directory the harness can name (the PowerShell child inherits TEMP); install-service.sh is covered by tests/service_scripts.rs.
   const noStageLeft = (what) => {
     if (platform !== "win32") return;
-    // the stage is made under %SystemRoot%\Temp (TEMP only when that is missing): both are read (security-6-7)
-    const roots = [process.env.TEMP ?? tmpdir(), join(process.env.SystemRoot ?? "C:\\Windows", "Temp")];
+    // the stage is made under %SystemRoot%\Temp, or under the bin directory when that Temp cannot be trusted (security-7-1); TEMP is read too
+    // as a leak check. The bin directory is not a stage root otherwise, but a refused run must not leave one made only for the stage.
+    const roots = [process.env.TEMP ?? tmpdir(), join(process.env.SystemRoot ?? "C:\\Windows", "Temp"), dirs.bin ?? join(process.env.ProgramFiles ?? "C:\\Program Files", "Probation")];
     const left = roots.flatMap((root) => (existsSync(root) ? readdirSync(root) : [])).filter((entry) => entry.startsWith("probation-stage-"));
     expect(left.length === 0, `${what}: the installer left its private copy behind: ${left.join(", ")}`);
   };
@@ -205,6 +206,8 @@ export async function exercise(ctx) {
   const installed = must(c.install([noStartFlag(platform), ...(ctx.installExtra ?? [])]), "install");
   // A lane that names the attesting workflow must have VERIFIED: gh missing from PATH would only be said softly by a CI (dev) package.
   if (ctx.requireAttestation) expect(/Verified the attestation of .* \(workflow \.github\/workflows\/native-service\.yml, source [0-9a-f]{40}\)/.test(`${installed.stdout}${installed.stderr}`), `the installer verified the attestation: ${installed.stdout}${installed.stderr}`);
+  // security-7-5: sudo's /tmp is /private/tmp, which has no ACL entry, so a fallback to the bin directory here is a false positive of the ACL check.
+  if (platform === "darwin") expect(!/is missing, shared with other users or not writable/.test(`${installed.stdout}${installed.stderr}`), `the installer trusted TMPDIR with its copy: ${installed.stdout}${installed.stderr}`);
   expect(existsSync(configFile), "install created config.toml");
   note("install", `config ${configFile}`);
 

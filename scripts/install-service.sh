@@ -257,8 +257,10 @@ ensure_account() {
   if id -u "$SERVICE_USER" >/dev/null 2>&1; then return 0; fi
   say "Creating the '$SERVICE_USER' service account"
   if [ "$PLATFORM" = macos ]; then
-    local id=299 # the 200-400 range is for daemon accounts; take the first free one
-    while dscl . -list /Users UniqueID | awk '{print $2}' | grep -qx "$id" || dscl . -list /Groups PrimaryGroupID | awk '{print $2}' | grep -qx "$id"; do id=$((id - 1)); done
+    local id=299 taken # the 200-400 range is for daemon accounts; take the first free one
+    # Listed once and matched without a pipe: `… | grep -qx` under pipefail reports a taken id as free when grep's early exit SIGPIPEs awk.
+    taken="$(dscl . -list /Users UniqueID | awk '{print $2}'; dscl . -list /Groups PrimaryGroupID | awk '{print $2}')" || die "cannot list the user and group ids with dscl"
+    while grep -qx "$id" <<<"$taken"; do id=$((id - 1)); done
     dscl . -create "/Groups/$SERVICE_USER"
     dscl . -create "/Groups/$SERVICE_USER" PrimaryGroupID "$id"
     dscl . -create "/Users/$SERVICE_USER"
@@ -527,7 +529,11 @@ private_tmpdir() {
   walk="$dir"
   while :; do
     [ -n "$(find "$walk" -maxdepth 0 \( -user 0 -o -user "$UID_NOW" \) \( -perm -1000 -o \( ! -perm -0020 ! -perm -0002 \) \) -print 2>/dev/null)" ] || return 1
-    [ "$PLATFORM" != macos ] || ! ls -lde "$walk" 2>/dev/null | grep -q ' allow ' || return 1
+    if [ "$PLATFORM" = macos ]; then
+      local acl
+      acl="$(ls -lde "$walk" 2>/dev/null)" || return 1 # captured: `ls | grep -q` under pipefail turns grep's early exit into a pass (security-7-5)
+      case "$acl" in *' allow '*) return 1 ;; esac
+    fi
     [ "$walk" = / ] && break
     walk="$(dirname "$walk")"
   done

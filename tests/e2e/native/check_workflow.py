@@ -340,6 +340,18 @@ def token_holder(job):
     return isinstance(perms, dict) and any(str(perms.get(k)) == "write" for k in ("id-token", "attestations"))
 
 
+def uses_values(workflow):
+    """Every `uses` the runner reads (job-level reusable workflows and step actions), from the parsed file: a text regex misses `"uses":` and `uses :` (security-7-4)."""
+    for job in ((workflow or {}).get("jobs") or {}).values():
+        if not isinstance(job, dict):
+            continue
+        if "uses" in job:
+            yield str(job["uses"])
+        for step in job.get("steps") or []:
+            if isinstance(step, dict) and "uses" in step:
+                yield str(step["uses"])
+
+
 def steps_only(job):
     """Compiles nothing: a job of `uses` steps with no `run`, and not a call of another workflow."""
     return "uses" not in job and bool(job.get("steps")) and all("run" not in step and "uses" in step for step in job["steps"])
@@ -840,9 +852,13 @@ for problem in wrapper_findings(wrapper):
 # Whole-file rules (comments and strings included).
 for line in re.findall(r"uses:\s*(\S+)", text):
     need(re.search(r"@[0-9a-f]{40}$", line) is not None, f"action not pinned to a commit SHA: {line}")
+for u in uses_values(wf):
+    need(re.search(r"@[0-9a-f]{40}$", u) is not None, f"action not pinned to a commit SHA: {u}")
 # security-6-2: release.yml's actions are SHA-pinned in every job (the two local workflow calls are exempt).
 for line in re.findall(r"uses:\s*(\S+)", release_text_):
     need(line.startswith("./.github/workflows/") or re.search(r"@[0-9a-f]{40}$", line) is not None, f"release.yml: action not pinned to a commit SHA: {line} (security-6-2)")
+for u in uses_values(release_wf):
+    need(u.startswith("./.github/workflows/") or re.search(r"@[0-9a-f]{40}$", u) is not None, f"release.yml: action not pinned to a commit SHA: {u} (security-6-2)")
 for forbidden in ["continue-on-error", "client_cert", "TWINE_CERT", "TWINE_CLIENT_CERT", "--cert", "NPM_TOKEN", "PYPI_TOKEN", "TWINE_PASSWORD",
                   "NODE_TLS_REJECT_UNAUTHORIZED", "NATIVE_PINS_FILE", "curl ", "wget ", "Invoke-WebRequest", "releases/latest", "E2E_TUNNEL", "NATIVE_RENDEZVOUS", "secrets.", "vars.", "NATIVE_E2E", "secrets:"]:
     need(forbidden not in text, f"workflow must not contain {forbidden}")
@@ -898,6 +914,8 @@ for cilium_run in cilium_steps:
 need(re.fullmatch(r"[0-9a-f]{64}", str((cwf.get("env") or {}).get("CILIUM_CLI_SHA256", ""))) is not None, "cluster.yml: env CILIUM_CLI_SHA256 must be a pinned 64-hex sha256")
 for line in re.findall(r"uses:\s*(\S+)", cluster_text):
     need(re.search(r"@[0-9a-f]{40}$", line) is not None, f"cluster.yml: action not pinned to a commit SHA: {line}")
+for u in uses_values(cwf):
+    need(re.search(r"@[0-9a-f]{40}$", u) is not None, f"cluster.yml: action not pinned to a commit SHA: {u}")
 for forbidden in ("pull_request_target", "workflow_run", "secrets.", "vars.", "continue-on-error", "NODE_TLS_REJECT_UNAUTHORIZED", "releases/latest", "wget ", "curl -k", "--insecure"):
     need(forbidden not in cluster_text, f"cluster.yml must not contain {forbidden}")
 

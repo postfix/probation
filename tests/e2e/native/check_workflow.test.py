@@ -622,6 +622,8 @@ round6_mutations = {
     "release.yml: images contents: write (security-6-3)": (rel_edit("images", IMAGES_PERMS, "    permissions:\n      contents: write\n      packages: write\n"), "release.yml job images must have permissions exactly"),
     "release.yml: images with actions: write and id-token: write (security-6-3)": (rel_edit("images", IMAGES_PERMS, IMAGES_PERMS + "      actions: write\n      id-token: write\n"), "id-token: write is allowed only on the release and attest jobs"),
     "release.yml: e2e job env E2E_FIREWALL_IMAGE with a non-ghcr value (security-6-4)": (rel_edit("e2e", "    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    env:\n      E2E_FIREWALL_IMAGE: localhost/other:e2e\n"), "release.yml job e2e must have exactly the keys"),
+    "release.yml: a quoted \"uses\" key at @v4 (security-7-4)": (good_release.replace("uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262", '"uses": actions/checkout@v4', 1), "release.yml: action not pinned to a commit SHA: actions/checkout@v4"),
+    "release.yml: `uses :` with a space at @v4 (security-7-4)": (good_release.replace("uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "uses : actions/checkout@v4", 1), "release.yml: action not pinned to a commit SHA: actions/checkout@v4"),
 }
 for name, (release_text, wanted) in round6_mutations.items():
     assert release_text != good_release, f"{name}: mutation changed nothing"
@@ -794,6 +796,13 @@ with tempfile.TemporaryDirectory(dir=scratch) as d:
         if code == 0:
             failed.append(f"cluster.yml: {name}")
             print(f"BYPASS: cluster.yml {name}")
+    # security-7-4: a quoted `"uses":` key is read from the parsed file, so it is refused for its own reason.
+    extra_checks.append("cluster.yml: a quoted \"uses\" key at @v4 (security-7-4)")
+    (d / "cluster.yml").write_text(csub("uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262", '"uses": actions/checkout@v4', 1), encoding="utf-8")
+    code, out = run_checker("--cluster", str(d / "cluster.yml"))
+    if code == 0 or "cluster.yml: action not pinned to a commit SHA: actions/checkout@v4" not in out:
+        failed.append("cluster.yml: a quoted uses key")
+        print(f"BYPASS or wrong refusal: cluster.yml quoted uses: exit {code}: {out[-400:]}")
     (d / "cluster.yml").write_text(good_cluster, encoding="utf-8")
     code, out = run_checker("--cluster", str(d / "cluster.yml"))
     if code != 0:

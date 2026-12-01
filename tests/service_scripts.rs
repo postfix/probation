@@ -2924,3 +2924,164 @@ exec "$(command -v chroot || echo /usr/sbin/chroot)" "$r" "$@""#;
     noexec_install_then_upgrade(&dir, &pkg, &named, &wrap, &nx);
     std::fs::remove_dir(&root).unwrap();
 }
+
+// ---- round 7: macOS ACL clause and id loop under pipefail (security-7-5, code-review-7-3)
+
+/// A macOS install (--platform macos, run on Linux) with a stub `ls` first on PATH. For `ls -lde <TMPDIR>` the stub does `action`
+/// (`allow`: an allow entry on the first line followed by 20000 lines, far more than a pipe buffer, so a reader that stops early SIGPIPEs
+/// it; `fail`: exit 1; `plain`: no entry); for any other path it prints a plain root-owned line; anything else goes to the real ls.
+fn macos_tmpdir_install(action: &str) -> (tempfile::TempDir, PathBuf, Output) {
+    let (dir, pkg, copy) = package_and_named_copy(0);
+    private_root(&dir);
+    let private = dir.path().canonicalize().unwrap().join("private");
+    make_dir(&private, 0o700);
+    let real_ls = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v ls"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let stub = format!(
+        r#"#!/bin/sh
+if [ "$1" = -lde ]; then
+  if [ "$2" = "$ACL_DIR" ]; then
+    case "$ACL_ACTION" in
+      allow)
+        echo " 0: group:everyone allow delete_child"
+        i=0; while [ "$i" -lt 20000 ]; do echo "padding line that fills the pipe buffer $i"; i=$((i+1)); done
+        exit 0 ;;
+      fail) exit 1 ;;
+    esac
+  fi
+  echo "drwxr-xr-x 2 root wheel 64 Jan 1 00:00 $2"
+  exit 0
+fi
+exec {} "$@"
+"#,
+        real_ls.trim()
+    );
+    std::fs::write(dir.path().join("bin/ls"), stub).unwrap();
+    std::fs::set_permissions(
+        dir.path().join("bin/ls"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let out = install_env(
+        &dir,
+        &pkg,
+        &[
+            "--dev-package",
+            "--binary",
+            &copy,
+            "--source-digest",
+            SHA40,
+            "--platform",
+            "macos",
+        ],
+        &[
+            ("TMPDIR", &private),
+            ("ACL_DIR", &private),
+            ("ACL_ACTION", Path::new(action)),
+        ],
+    );
+    (dir, private, out)
+}
+
+const FELL_BACK: &str = "is missing, shared with other users or not writable";
+
+/// security-7-5: an allow entry on TMPDIR keeps the copy out of it. `ls -lde | grep -q` under pipefail made grep's early exit a SIGPIPE
+/// 141 that `!` turned into "no entry", so the directory was trusted.
+#[test]
+fn a_macos_tmpdir_with_an_allow_acl_entry_is_not_used_for_the_copy() {
+    let (dir, private, out) = macos_tmpdir_install("allow");
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(FELL_BACK),
+        "{}",
+        said(&out)
+    );
+    let bin = dir.path().join("root/usr/local/bin");
+    assert!(
+        gh_args(&dir).contains(&format!("{}/.probation-stage.", bin.display())),
+        "gh read: {}",
+        gh_args(&dir)
+    );
+    assert!(entries(&private).is_empty());
+}
+
+/// security-7-5: an `ls` that fails is not read as "no entry".
+#[test]
+fn a_macos_tmpdir_whose_acl_cannot_be_read_is_not_used_for_the_copy() {
+    let (dir, _private, out) = macos_tmpdir_install("fail");
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(FELL_BACK),
+        "{}",
+        said(&out)
+    );
+    let bin = dir.path().join("root/usr/local/bin");
+    assert!(
+        gh_args(&dir).contains(&format!("{}/.probation-stage.", bin.display())),
+        "gh read: {}",
+        gh_args(&dir)
+    );
+}
+
+/// Guard against a false fallback: no ACL entry, the copy is made under TMPDIR.
+#[test]
+fn a_macos_tmpdir_without_an_acl_entry_holds_the_copy() {
+    let (dir, private, out) = macos_tmpdir_install("plain");
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains(FELL_BACK),
+        "{}",
+        said(&out)
+    );
+    assert!(
+        gh_args(&dir).contains(&format!("{}/probation-stage.", private.display())),
+        "gh read: {}",
+        gh_args(&dir)
+    );
+}
+
+/// security-7-5 sibling: the macOS id loop must see a taken id however much `dscl` prints. `dscl | awk | grep -qx` under pipefail let
+/// grep's early exit SIGPIPE awk, so a taken id read as free and the service account shared a UID with an existing one.
+#[test]
+fn a_taken_macos_uid_is_skipped_however_long_the_dscl_listing_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = dir.path().join("recorded");
+    let dscl = dir.path().join("dscl");
+    std::fs::write(
+        &dscl,
+        format!(
+            r#"#!/bin/sh
+case "$*" in
+  ". -list /Users UniqueID") echo "_taken 299"; i=0; while [ "$i" -lt 20000 ]; do echo "_pad$i $((1000 + i))"; i=$((i+1)); done ;;
+  ". -list /Groups PrimaryGroupID") echo "_g 1" ;;
+  *UniqueID*) echo "$*" >> {} ;;
+esac
+"#,
+            rec.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&dscl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = format!(
+        r#"set -euo pipefail
+say() {{ :; }}; die() {{ echo "$*" >&2; exit 1; }}; id() {{ return 1; }}
+PLATFORM=macos SCOPE=system STAGING=0 SERVICE_USER=_probation
+PATH="{}:$PATH"
+eval "$(sed -n '/^ensure_account() {{/,/^}}/p' {SCRIPT})"
+ensure_account"#,
+        dir.path().display()
+    );
+    let out = Command::new("bash").args(["-c", &script]).output().unwrap();
+    assert!(out.status.success(), "{}", said(&out));
+    let recorded = std::fs::read_to_string(&rec).unwrap();
+    assert!(
+        recorded.contains("UniqueID 298") && !recorded.contains("UniqueID 299"),
+        "recorded: {recorded}"
+    );
+}
