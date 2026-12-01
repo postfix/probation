@@ -106,6 +106,16 @@ try {
     assert.ok(!existsSync(join(scratch, "bin", "probation.exe")) && !existsSync(join(scratch, "bin", "probation.exe.new")), "a mismatching copy reaches neither the target nor leaves .new (security-6-9)");
   }
 
+  // security-10-3: whatever -Binary is called, the verified binary is installed as probation.exe, the file the service runs and Test-Config pins.
+  {
+    const other = join(scratch, "other.exe"); writeFileSync(other, "other bytes");
+    const sum = createHash("sha256").update("other bytes").digest("hex").toUpperCase();
+    const cfg = join(scratch, "cfg-leaf"), bin = join(scratch, "bin");
+    const out = runDriver("install-other-leaf", `New-ProtectedDirectory '${cfg}'; New-ProtectedDirectory $BinDir; $script:Verified = $true; $script:Staged = '${other}'; $script:StagedHash = '${sum}'; Install-BinaryFiles; "I=$script:Installed"`, { ok: true, phrase: `I=${join(bin, "probation.exe")}`, fullArgs: ["install", "-ConfigDir", cfg, "-DataDir", join(scratch, "data"), "-LogDir", join(scratch, "log"), "-BinDir", bin, "-Binary", other, "-NoVerify"] });
+    assert.ok(existsSync(join(bin, "probation.exe")) && !existsSync(join(bin, "other.exe")) && !existsSync(join(bin, "probation.exe.new")), `install-other-leaf: the binary is installed as probation.exe, not under its own name (${out})`);
+    rmSync(bin, { recursive: true, force: true }); rmSync(cfg, { recursive: true, force: true });
+  }
+
   // code-review-7-2: the check BEFORE the rename is what keeps an existing target's bytes: the post-rename removal would delete it.
   // Planted owned by the Administrators, as an install leaves it (Set-FileOwner): a runner-owned target is refused by New-ProtectedDirectory first (code-review-8-1).
   {
@@ -147,29 +157,29 @@ try {
     // a directory this run did not create is never removed, and a link planted inside it is not followed (Windows PowerShell 5.1's -Recurse would).
     // Planted in EVERY root and under EVERY name the script could stage under, on every platform, so a script that stages elsewhere is red for
     // this reason (code-review-7-1): <SystemRoot>\Temp and the bin directory (probation-stage-<guid>, which the driver makes "smoketest"), plus
-    // <BinDir>\s, the short name the bin-directory fallback tries first (code-review-9-5). A <BinDir>\s that holds two files is not a leftover to
-    // remove, so the fallback takes the guid name. Whichever stage name is tried, CreateDirectoryW / New-Item says it already exists.
+    // <BinDir>\s and s0 ... s9, the short names the bin-directory fallback tries first (code-review-9-5, security-10-2). A directory that holds two files
+    // is not a leftover to remove, so with all eleven taken the fallback uses the guid name. Whichever stage name is tried, CreateDirectoryW / New-Item says it already exists.
     // Inside the bin directory the real Get-DaclViolation (win32) refuses a link or a file owned by another account before any stage is made, so
     // there the planted entries are plain and owned by the Administrators; off Windows the verdict is a stub and a link is planted as well.
     // The cleanup runs whatever fails, so a persistent host does not stop the next run at mkdirSync (code-review-7-5).
     const cleanRoot = join(scratch, "sysroot-finally");
     const own = (path) => { if (!posix) assert.equal(spawnSync("icacls", [path, "/setowner", "*S-1-5-32-544"]).status, 0, `finally: ${path} is owned by the Administrators`); };
-    const binStage = join(binDir, "probation-stage-smoketest"), binShort = join(binDir, "s");
-    const planted = [join(sysroot, "Temp", "probation-stage-smoketest"), join(scratch, "probation-stage-smoketest"), join(cleanRoot, "Temp", "probation-stage-smoketest"), binStage, binShort];
+    const binStage = join(binDir, "probation-stage-smoketest"), binShorts = ["s", ...Array.from({ length: 10 }, (_, i) => `s${i}`)].map((n) => join(binDir, n));
+    const planted = [join(sysroot, "Temp", "probation-stage-smoketest"), join(scratch, "probation-stage-smoketest"), join(cleanRoot, "Temp", "probation-stage-smoketest"), binStage, ...binShorts];
     try {
       // the bin directory exists and is private before the run, as an earlier install leaves it: the run then reaches the planted names
       runDriver("finally-prep", "New-ProtectedDirectory $BinDir; 'CASE-OK'", { ok: true, phrase: "CASE-OK" });
       mkdirSync(join(cleanRoot, "Temp"), { recursive: true });
       for (const dir of planted) {
         mkdirSync(dir);
-        if (dir === binShort) for (const f of ["a", "b"]) { writeFileSync(join(dir, f), "keep"); own(join(dir, f)); }
+        if (binShorts.includes(dir)) for (const f of ["a", "b"]) { writeFileSync(join(dir, f), "keep"); own(join(dir, f)); }
         else if (dir !== binStage || posix) symlinkSync(victim, join(dir, "j"), process.platform === "win32" ? "junction" : undefined);
         if (dir.startsWith(binDir)) own(dir);
       }
       const survives = (why) => {
         assert.ok(existsSync(join(victim, "sentinel.txt")), `${why}: the target of a planted link survives the finally (security-6-7)`);
         for (const dir of planted) assert.ok(existsSync(dir), `${why}: a stage directory this run did not create is left alone: ${dir} (security-6-7)`);
-        assert.ok(existsSync(join(binShort, "a")) && existsSync(join(binShort, "b")), `${why}: a <BinDir>\\s that holds two files is kept, not taken for a leftover (code-review-9-5)`);
+        assert.ok(binShorts.every((d) => existsSync(join(d, "a")) && existsSync(join(d, "b"))), `${why}: a <BinDir>\\s that holds two files is kept, not taken for a leftover (code-review-9-5)`);
       };
       // (a) the system Temp as the host has it: it is the stage root where it passes, the bin directory where it does not (win32: C:\Windows\Temp on a hosted runner)
       reset();
@@ -229,34 +239,90 @@ try {
     if (posix) assert.ok(readLog().split("\n").some((c) => c.startsWith(`${join(scratch, "bin2", "s")} `)), "the stage is made private under the bin directory, as <bin>/s (code-review-9-5)");
   }
 
-  // code-review-9-5: under the bin directory the stage is <BinDir>\s (its copy is shorter than the <BinDir>\<leaf>.new every install writes), so a
-  // -BinDir that fits MAX_PATH for the install fits for the stage. A <BinDir>\s a stopped run left is removed when it is private and holds at most one plain file.
+  // code-review-9-5, security-10-2: under the bin directory the stage takes the first free name of s, s0 ... s9 (its copy is never longer than the
+  // <BinDir>\<leaf>.new every install writes), so a -BinDir that fits MAX_PATH for the install fits for the stage. Nothing is deleted before the
+  // stage's own pin is open; a <BinDir>\s a stopped run left is then removed only when the bin directory checks out again under that pin and
+  // s holds nothing but one plain file named like the binary (code-review-10-4); anything else is kept and named in a warning.
   {
-    const bin = join(scratch, "bin"), s = join(bin, "s");
+    const bin = join(scratch, "bin"), s = join(bin, "s"), s0 = join(bin, "s0");
     const root = join(scratch, "sysroot-short"); mkdirSync(join(root, "Temp"), { recursive: true });
     const force = "function Get-StageParentRisk { 'forced' }; ";
+    const stageCode = `${force}Assert-PackageHashes; "STAGE=$script:StageDir"`;
+    // a private <bin>\s holding the named files, each owned by the Administrators as an install leaves them
+    const plantS = (files) => `New-ProtectedDirectory '${bin}'; New-PrivateDirectory '${s}'; ${files.map((f) => `[IO.File]::WriteAllText('${join(s, f)}', 'x'); Set-FileOwner '${join(s, f)}'`).join("; ")}; `;
+    const victim = join(scratch, "victim-s"); mkdirSync(victim); writeFileSync(join(victim, "probation.exe"), "keep");
     // stage-short
-    let out = runDriver("stage-short", `${force}Assert-PackageHashes; "STAGE=$script:StageDir"`, { ok: true, phrase: "STAGE=", sysroot: root });
+    let out = runDriver("stage-short", stageCode, { ok: true, phrase: "STAGE=", sysroot: root });
     assert.ok(stageIs(out, s), `stage-short: STAGE is ${s} (${out})`);
     rmSync(bin, { recursive: true, force: true });
-    // stage-leftover: run 1 finds a private <bin>\s holding one plain file and reuses the name; run 2 finds a second file and keeps both, with the guid name
-    const plant = `New-ProtectedDirectory '${bin}'; New-PrivateDirectory '${s}'; [IO.File]::WriteAllText('${join(s, "probation.exe")}', 'x'); Set-FileOwner '${join(s, "probation.exe")}'; `;
-    out = runDriver("stage-leftover", `${force}${plant}Assert-PackageHashes; "STAGE=$script:StageDir"`, { ok: true, phrase: `Removed ${s}`, sysroot: root });
-    assert.ok(stageIs(out, s), `stage-leftover: the name is reused after the leftover is removed (${out})`);
-    const other = join(s, "other");
-    out = runDriver("stage-leftover-two", `${force}[IO.File]::WriteAllText('${other}', 'y'); Set-FileOwner '${other}'; Assert-PackageHashes; "STAGE=$script:StageDir"`, { ok: true, phrase: `STAGE=${join(bin, "probation-stage-")}`, sysroot: root });
-    assert.ok(existsSync(other) && existsSync(join(s, "probation.exe")) && !out.includes(`Removed ${s}`), `stage-leftover: a leftover that holds two files is kept and the guid name is used (${out})`);
+    // stage-leftover: run 1 removes a private <bin>\s that holds one probation.exe, after the pin, and stages as s0; run 1b (no plant) reuses the name s
+    out = runDriver("stage-leftover", `${force}${plantS(["probation.exe"])}Assert-PackageHashes; "STAGE=$script:StageDir"`, { ok: true, phrase: `Removed ${s}`, sysroot: root });
+    assert.ok(stageIs(out, s0) && !existsSync(s), `stage-leftover: the leftover is removed under the pin and the stage is s0 (${out})`);
+    out = runDriver("stage-leftover-reuse", stageCode, { ok: true, phrase: "STAGE=", sysroot: root });
+    assert.ok(stageIs(out, s), `stage-leftover-reuse: with no leftover the name s is used again (${out})`);
     rmSync(bin, { recursive: true, force: true });
-    // stage-long-bindir (win32, Windows PowerShell 5.1): a -BinDir of 230 characters installed at 4655c53 (its longest path is 248); the stage may not refuse it.
+    // stage-leftover-two: two files are not a leftover of this installer: both are kept and the stage takes s0
+    out = runDriver("stage-leftover-two", `${force}${plantS(["probation.exe", "other"])}Assert-PackageHashes; "STAGE=$script:StageDir"`, { ok: true, phrase: `left ${s} in place`, sysroot: root });
+    assert.ok(stageIs(out, s0) && existsSync(join(s, "other")) && existsSync(join(s, "probation.exe")) && !out.includes(`Removed ${s}`), `stage-leftover-two: a leftover that holds two files is kept (${out})`);
+    rmSync(bin, { recursive: true, force: true });
+    // stage-leftover-foreign (code-review-10-4): a file that is not named like the binary is the operator's, never deleted
+    out = runDriver("stage-leftover-foreign", `${force}${plantS(["note.txt"])}Assert-PackageHashes; "STAGE=$script:StageDir"`, { ok: true, phrase: `left ${s} in place`, sysroot: root });
+    assert.ok(stageIs(out, s0) && existsSync(join(s, "note.txt")) && !out.includes(`Removed ${s}`), `stage-leftover-foreign: another file's name is kept (${out})`);
+    rmSync(bin, { recursive: true, force: true });
+    // stage-leftover-link (code-review-10-2): <bin>\s is a link to a directory holding a probation.exe: the target survives. Off Windows the trust
+    // checks are stubs, so only the reparse guard stands between the link and the delete. On win32 Get-DaclViolation refuses a link below the bin directory first.
+    const link = `New-Item -ItemType ${posix ? "SymbolicLink" : "Junction"} -Path '${s}' -Target '${victim}' | Out-Null; `;
+    out = runDriver("stage-leftover-link", `${force}New-ProtectedDirectory '${bin}'; ${link}Assert-PackageHashes; "STAGE=$script:StageDir"`, posix ? { ok: true, phrase: `STAGE=${s0}`, sysroot: root } : { ok: false, phrase: "is a link", sysroot: root });
+    assert.ok(existsSync(join(victim, "probation.exe")) && !out.includes(`Removed ${s}`), `stage-leftover-link: the target of a linked <bin>\\s survives (${out})`);
+    if (!posix) spawnSync("cmd", ["/c", "rmdir", s]); else rmSync(s, { force: true });
+    rmSync(bin, { recursive: true, force: true });
+    // stage-leftover-swapped (security-10-2): the bin directory stops being private once the stage exists (a swapped BinDir): the leftover stays
+    const swapped = posix
+      ? `function Get-DaclViolation([string]$Path) { if ($Path -eq '${bin}' -and (Test-Path -LiteralPath '${s0}')) { "$Path grants access to S-1-5-32-545" } }\n`
+      : `$realNew = \${function:New-PrivateDirectory}\nfunction script:New-PrivateDirectory([string]$Path) { & $realNew $Path; if ([IO.Path]::GetFileName($Path) -eq 's0') { icacls '${bin}' /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null } }\n`;
+    out = runDriver("stage-leftover-swapped", `${force}${plantS(["probation.exe"])}${swapped}Assert-PackageHashes; "STAGE=$script:StageDir"`, { ok: true, phrase: `left ${s} in place`, sysroot: root });
+    assert.ok(stageIs(out, s0) && existsSync(join(s, "probation.exe")) && !out.includes(`Removed ${s}`), `stage-leftover-swapped: a bin directory that is no longer private deletes nothing (${out})`);
+    rmSync(bin, { recursive: true, force: true });
+    // stage-names-full: s and s0 ... s9 all exist (two files each): the guid name is used and every file is kept
+    const names = ["s", ...Array.from({ length: 10 }, (_, i) => `s${i}`)];
+    const plantAll = `New-ProtectedDirectory '${bin}'; foreach ($n in @(${names.map((n) => `'${n}'`).join(",")})) { $d = Join-Path '${bin}' $n; New-PrivateDirectory $d; foreach ($f in @('probation.exe', 'other')) { $p = Join-Path $d $f; [IO.File]::WriteAllText($p, 'x'); Set-FileOwner $p } }; `;
+    out = runDriver("stage-names-full", `${force}${plantAll}Assert-PackageHashes; "STAGE=$script:StageDir"`, { ok: true, phrase: `STAGE=${join(bin, "probation-stage-")}`, sysroot: root });
+    assert.ok(names.every((n) => existsSync(join(bin, n, "probation.exe")) && existsSync(join(bin, n, "other"))), `stage-names-full: every planted file is kept (${out})`);
+    rmSync(bin, { recursive: true, force: true });
+    rmSync(victim, { recursive: true, force: true });
+    // stage-long-bindir (win32, Windows PowerShell 5.1): a -BinDir of 230 characters installed at 4655c53 (its longest path is 248); the stage may not refuse it,
+    // with no leftover and after a stopped run left <BinDir>\s with two files (stage-long-bindir-leftover: the stage is s0, still short).
     // Red at 82c7c9e: the stage directory <BinDir>\probation-stage-<32 hex> is 279 characters and CreateDirectoryW fails (error 206, "The filename or extension is too long").
+    // The driver makes its own -ConfigDir (Add-Record writes the install record there), apart from the <scratch>\cfg the other cases share (code-review-10-1).
     if (!posix) {
       let long = join(scratch, "long");
       for (let rest = 230 - long.length; rest > 0;) { const take = rest > 62 ? 60 : rest - 1; long = join(long, "d".repeat(take)); rest -= take + 1; }
       assert.equal(long.length, 230, "stage-long-bindir: the bin directory is 230 characters");
+      const cfgLong = join(scratch, "cfg-long");
+      const fullArgs = ["install", "-ConfigDir", cfgLong, "-DataDir", join(scratch, "data"), "-LogDir", join(scratch, "log"), "-BinDir", long, "-Binary", join(scratch, "probation.exe"), "-NoVerify"];
+      for (const [name, plant, stageName] of [["stage-long-bindir", "", "s"], ["stage-long-bindir-leftover", `New-PrivateDirectory '${join(long, "s")}'; foreach ($f in @('probation.exe', 'other')) { $p = Join-Path '${join(long, "s")}' $f; [IO.File]::WriteAllText($p, 'x'); Set-FileOwner $p }; `, "s0"]]) {
+        try {
+          // after Install-BinaryFiles the two calls Test-Config makes on the bin directory (security-10-1) run over the 230-character path
+          out = runDriver(name, `${force}New-ProtectedDirectory '${cfgLong}'; New-ProtectedDirectory '${long}'; ${plant}Assert-PackageHashes; $script:Verified = $true; Install-BinaryFiles; "STAGE=$script:StageDir"; Assert-Trusted '${long}'; "V=[$(Get-DaclViolation '${long}')]"; $script:StagePin.Dispose()`, { ok: true, phrase: `STAGE=${long}\\${stageName}`, sysroot: root, fullArgs });
+          assert.ok(stageIs(out, join(long, stageName)) && out.includes("V=[]"), `${name}: the stage is <BinDir>\\${stageName} and the bin directory checks out (${out})`);
+          assert.ok(existsSync(join(long, "probation.exe")), `${name}: the binary is installed into the 230-character directory`);
+        } finally { rmSync(join(scratch, "long"), { recursive: true, force: true }); rmSync(cfgLong, { recursive: true, force: true }); }
+      }
+    }
+    // stage-temp-bindir (POSIX): a -BinDir equal to the system Temp: no fallback, so the short names do not apply and a planted <Temp>\s is never touched
+    if (posix) {
+      const victim2 = join(scratch, "victim-temp"); mkdirSync(victim2); writeFileSync(join(victim2, "probation.exe"), "keep");
+      const temp = join(root, "Temp");
+      const args = ["install", "-ConfigDir", join(scratch, "none"), "-BinDir", temp, "-Binary", join(scratch, "probation.exe"), "-NoVerify"];
+      const clean = () => { for (const e of readdirSync(temp)) rmSync(join(temp, e), { recursive: true, force: true }); };
       try {
-        runDriver("stage-long-bindir", `${force}New-ProtectedDirectory '${long}'; Assert-PackageHashes; $script:Verified = $true; Install-BinaryFiles; "STAGE=$script:StageDir"; $script:StagePin.Dispose()`, { ok: true, phrase: `STAGE=${long}\\s`, sysroot: root, fullArgs: ["install", "-ConfigDir", join(scratch, "cfg"), "-DataDir", join(scratch, "data"), "-LogDir", join(scratch, "log"), "-BinDir", long, "-Binary", join(scratch, "probation.exe"), "-NoVerify"] });
-        assert.ok(existsSync(join(long, "probation.exe")), "stage-long-bindir: the binary is installed into the 230-character directory");
-      } finally { rmSync(join(scratch, "long"), { recursive: true, force: true }); }
+        out = runDriver("stage-temp-bindir", `Assert-PackageHashes; "STAGE=$script:StageDir"`, { ok: true, phrase: `STAGE=${join(temp, "probation-stage-")}`, sysroot: root, fullArgs: args });
+        assert.ok(!stageIs(out, join(temp, "s")), `stage-temp-bindir: the system Temp stages under the guid name, not s (${out})`);
+        clean();
+        symlinkSync(victim2, join(temp, "s"));
+        out = runDriver("stage-temp-bindir-link", `Assert-PackageHashes; "STAGE=$script:StageDir"`, { ok: true, phrase: `STAGE=${join(temp, "probation-stage-")}`, sysroot: root, fullArgs: args });
+        assert.ok(existsSync(join(victim2, "probation.exe")), `stage-temp-bindir-link: the target of a planted <Temp>\\s survives (${out})`);
+      } finally { clean(); rmSync(victim2, { recursive: true, force: true }); }
     }
   }
 
@@ -269,16 +335,31 @@ try {
     rmSync(join(scratch, "bin"), { recursive: true, force: true });
   }
 
-  // security-9-1: Test-Config runs the installed binary elevated, so it holds that file open and re-checks its hash first.
+  // security-9-1, security-10-1: Test-Config runs the installed binary elevated, so it holds that file open, re-checks its hash and, under that pin,
+  // checks the directory it loads libraries from (a bin directory replaced since the install, with the genuine bytes in it, never runs).
   {
     const f = join(scratch, posix ? "tc-stub" : "tc-where.exe");
     if (posix) { writeFileSync(f, "#!/bin/sh\nexit 0\n"); chmodSync(f, 0o755); } else copyFileSync(join(sysroot, "System32", "where.exe"), f);
     const swapped = runDriver("test-config-swapped", `$script:Installed = '${f}'; $script:StagedHash = ('0' * 64); Test-Config '${f}'; 'RAN'`, { ok: false, phrase: "no longer holds the verified bytes" });
     assert.ok(!swapped.includes("RAN"), `test-config-swapped: the swapped binary is not run (${swapped})`);
-    // control: the verified hash lets it run (win32: where.exe itself rejects the config, which is past the new check)
+    // control: the verified hash lets it run (win32: where.exe itself rejects the config, which is past the new checks). A private directory, as an installed binary has.
     const hash = createHash("sha256").update(readFileSync(f)).digest("hex");
-    const ctl = runDriver("test-config-verified", `$script:Installed = '${f}'; $script:StagedHash = '${hash}'; Test-Config '${f}'; 'RAN'`, posix ? { ok: true, phrase: "RAN" } : { ok: false, phrase: "rejects" });
-    assert.ok(!ctl.includes("no longer holds"), `test-config-verified: the verified bytes pass the check (${ctl})`);
+    const setup = (dir, g) => (posix ? "" : `New-ProtectedDirectory '${dir}'; Copy-Item -LiteralPath '${f}' -Destination '${g}'; Set-FileOwner '${g}'; `);
+    const home = join(scratch, "tc"), g = posix ? f : join(home, "tc-where.exe");
+    const ctl = runDriver("test-config-verified", `${setup(home, g)}$script:Installed = '${g}'; $script:StagedHash = '${hash}'; Test-Config '${g}'; 'RAN'`, posix ? { ok: true, phrase: "RAN" } : { ok: false, phrase: "rejects" });
+    assert.ok(!ctl.includes("no longer holds") && !ctl.includes("is not private"), `test-config-verified: the verified bytes in a private directory pass the checks (${ctl})`);
+    // test-config-dir-open: the bytes match and the directory is not private: refused, and the binary did not run
+    const open = join(scratch, "tcopen"), ran = join(scratch, "tcopen.ran");
+    let code;
+    if (posix) {
+      mkdirSync(open); writeFileSync(join(open, "tc-stub"), `#!/bin/sh\n: > '${ran}'\nexit 0\n`); chmodSync(join(open, "tc-stub"), 0o755);
+      code = `function Get-DaclViolation([string]$Path) { if ($Path -eq '${open}') { "$Path grants access to S-1-5-32-545" } }; $script:Installed = '${join(open, "tc-stub")}'; $script:StagedHash = '${createHash("sha256").update(readFileSync(join(open, "tc-stub"))).digest("hex")}'; Test-Config '${join(open, "tc-stub")}'; 'RAN'`;
+    } else {
+      const h = join(open, "tc-where.exe");
+      code = `${setup(open, h)}icacls '${open}' /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null; $script:Installed = '${h}'; $script:StagedHash = '${hash}'; Test-Config '${h}'; 'RAN'`;
+    }
+    const refused = runDriver("test-config-dir-open", code, { ok: false, phrase: "is not private" });
+    assert.ok(!refused.includes("RAN") && !refused.includes("rejects") && !existsSync(ran), `test-config-dir-open: a directory that is not private never runs the binary elevated (${refused})`);
   }
 
   // security-9-1: a directory another account can rename or delete is said, not refused (it installs today).
@@ -347,7 +428,7 @@ if ($why) { "bindir $why" } else { 'systemtemp' }`], { encoding: "utf8" });
     const fn = (name) => new RegExp(`function ${name}[\\s\\S]*?\\n}\\n`).exec(original)[0];
     if (posix) {
       const dir = join(scratch, "untranslatable"); mkdirSync(dir);
-      const stub = `${fn("Get-StageParentRisk")}${fn("Write-ReplaceableWarning")}${fn("Get-DaclViolation")}
+      const head = `${fn("Get-StageParentRisk")}${fn("Write-ReplaceableWarning")}${fn("Get-DaclViolation")}
 function New-Rule([string]$Sid, $Rights) {
   $id = New-Object psobject -Property @{ Value = $Sid }
   $id | Add-Member ScriptMethod Translate { throw 'Some or all identity references could not be translated.' }
@@ -359,7 +440,8 @@ function Get-Acl { param([string]$LiteralPath)
   $o | Add-Member ScriptMethod GetAccessRules { param($a, $b, $t) $this.Access }
   $o
 }
-$pkg = New-Rule 'S-1-15-2-1' ([Security.AccessControl.FileSystemRights]::ReadAndExecute)
+`;
+      const stub = `${head}$pkg = New-Rule 'S-1-15-2-1' ([Security.AccessControl.FileSystemRights]::ReadAndExecute)
 $users = New-Rule 'S-1-5-32-545' ([Security.AccessControl.FileSystemRights]::Delete)
 $script:Rules = @($pkg)
 "R1=$(Get-StageParentRisk '${dir}' -RenameOnly)"
@@ -373,6 +455,19 @@ Write-ReplaceableWarning '${dir}'
       assert.ok(out.includes("grants access to S-1-15-2-1"), `acl-untranslatable-sid: the private-directory check names the SID it cannot place (${out})`);
       assert.ok(out.includes("R2=") && out.includes("lets S-1-5-32-545 list or rename entries"), `acl-untranslatable-sid: a real delete right is still found beside it (${out})`);
       assert.ok(out.includes(`${dir} can be replaced by another account after this install`), `acl-untranslatable-sid: and still warned about (${out})`);
+      // code-review-10-3: this install's own service account (Modify on the data and log directories) is not "another account" in the advisory warning
+      const dirW = join(scratch, "untranslatable-w"); mkdirSync(dirW);
+      const own = runDriver("service-sid-not-warned", `${head}$modify = [Security.AccessControl.FileSystemRights]::Modify
+$svc = Get-ServiceSid $Name
+$script:Rules = @(New-Rule $svc $modify)
+"S1=$(Get-StageParentRisk '${dir}' -RenameOnly)"
+"S2=$(Get-StageParentRisk '${dir}')"
+Write-ReplaceableWarning '${dirW}'
+$script:Rules = @((New-Rule $svc $modify), (New-Rule 'S-1-5-32-545' ([Security.AccessControl.FileSystemRights]::Delete)))
+"S3=$(Get-StageParentRisk '${dir}' -RenameOnly)"
+'CASE-OK'`, { ok: true, phrase: "CASE-OK" });
+      assert.ok(own.includes("S1= S2=") && !own.includes(`${dirW} can be replaced`), `service-sid-not-warned: the service's own account is not named by the advisory check or warned about (${own})`);
+      assert.ok(own.includes(`S2=${dir} lets S-1-5-80-`) && own.includes(`S3=${dir} lets S-1-5-32-545`), `service-sid-not-warned: the stage-parent check still names it, and another account still shows beside it (${own})`);
     } else {
       const out = runDriver("acl-untranslatable-sid", `foreach ($p in @($env:ProgramFiles, $env:ProgramData)) { "R=$(Get-StageParentRisk $p -RenameOnly)"; Write-ReplaceableWarning $p }; 'CASE-OK'`, { ok: true, phrase: "CASE-OK" });
       assert.ok(!out.includes("could not be translated"), `acl-untranslatable-sid: the default directories are read without a translation error (${out})`);

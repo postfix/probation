@@ -197,6 +197,9 @@ function Get-StageParentRisk([string]$Parent, [switch]$RenameOnly) {
   $rename = [int][Security.AccessControl.FileSystemRights]'Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership' -bor 0x10000000   # and GENERIC_ALL
   # -RenameOnly: who can rename the directory or one above it, or (on the directory itself) open it with DELETE, WRITE_DAC or WRITE_OWNER (security-9-1)
   $mask = if ($RenameOnly) { $rename } else { $rename -bor [int][Security.AccessControl.FileSystemRights]::ListDirectory -bor 0x80000000 }   # and GENERIC_READ (security-8-2)
+  # -RenameOnly also passes this install's own service account: Set-ServiceAcls grants it Modify on the data and log directories, which it serves;
+  # it is not another account (code-review-10-3). The stage-parent check passes only SYSTEM, the Administrators and TrustedInstaller.
+  $grantees = if ($RenameOnly) { $TrustedOwnerSids + (Get-ServiceSid $Name) } else { $TrustedOwnerSids }
   for ($dir = Get-Item -LiteralPath $Parent -Force; $dir; $dir = $dir.Parent) {
     if (($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return "$($dir.FullName) is a link" }
     $acl = Get-Acl -LiteralPath $dir.FullName
@@ -205,7 +208,7 @@ function Get-StageParentRisk([string]$Parent, [switch]$RenameOnly) {
     foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {   # as SIDs: an untranslatable name must not end the install
       if ($rule.AccessControlType -ne 'Allow' -or ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }
       $sid = $rule.IdentityReference.Value
-      if ($sid -notin $TrustedOwnerSids -and ([int]$rule.FileSystemRights -band $mask)) { return "$($dir.FullName) lets $sid list or rename entries" }
+      if ($sid -notin $grantees -and ([int]$rule.FileSystemRights -band $mask)) { return "$($dir.FullName) lets $sid list or rename entries" }
     }
     $mask = $rename   # above the parent only renaming matters
   }
@@ -271,11 +274,17 @@ function Set-ServiceAcls {
 $script:Installed = $null   # the target Install-BinaryFiles wrote: Test-Config pins and re-hashes exactly that file
 function Test-Config([string]$Exe) {
   $saved = $env:PATH
-  # security-9-1: the binary this run installed is held open while it is checked and run (nobody may write, delete or rename it or a
-  # directory above it) and must still hold the verified bytes, so a bin directory replaced since the install never runs elevated.
+  # security-9-1, security-10-1: the binary this run installed is held open while it is checked and run (nobody may write, delete or rename it
+  # or a directory above it). It must still hold the verified bytes, and its directory, where Windows looks for its libraries first, must still
+  # be the private bin directory, so a bin directory replaced since the install never runs elevated.
   $pin = if ($script:Installed -and $Exe -eq $script:Installed) { [IO.File]::Open($Exe, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read) } else { $null }
   try {
     if ($pin -and (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash -ne $script:StagedHash) { Die "$Exe no longer holds the verified bytes of ${Binary}: another account replaced it or a directory above it; refusing" }
+    if ($pin) {
+      $dir = Split-Path -Parent $Exe
+      Assert-Trusted $dir
+      if ($violation = Get-DaclViolation $dir) { Die "$dir, where $Exe loads its libraries from, is not private ($violation): another account replaced it or a directory above it; refusing" }
+    }
     $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
     $env:PROBATION_SERVICE_NAME = $Name   # the key-file check accepts THIS service's virtual account, whatever the service is called
     & $Exe check-config $ConfigFile
@@ -336,19 +345,14 @@ function Assert-PackageHashes {
     $temp = $BinDir
   }
   $stage = Join-Path $temp ("probation-stage-" + [guid]::NewGuid().ToString('N'))
-  # code-review-9-5: under the bin directory the stage is <BinDir>\s, so its copy is shorter than the <BinDir>\<leaf>.new every install
-  # writes: a -BinDir that fits MAX_PATH (Windows PowerShell 5.1) for the install fits for the stage. A <BinDir>\s that a stopped run
-  # left is private (New-ProtectedDirectory accepted the bin directory above) and is removed when it holds at most one plain file; anything
-  # else there, or a removal that fails (another run holds its copy open), keeps the guid name.
-  if ($temp -eq $BinDir) {
+  # code-review-9-5, security-10-2: on the bin-directory fallback the stage takes the first free name of s, s0 ... s9, so its copy is never longer
+  # than the <BinDir>\<leaf>.new every install writes: a -BinDir that fits MAX_PATH (Windows PowerShell 5.1) for the install fits for the stage.
+  # The guid name is used only when all eleven exist. Nothing is deleted here: a leftover <BinDir>\s is removed below, under the pin.
+  $short = $null
+  if ($risk) {
     $short = Join-Path $BinDir 's'
-    if (-not (Test-Path -LiteralPath $short)) { $stage = $short }
-    elseif ((Test-Path -LiteralPath $short -PathType Container) -and -not (Test-Reparse $short)) {
-      $left = @(Get-ChildItem -LiteralPath $short -Force)
-      if ($left.Count -le 1 -and @($left | Where-Object { $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }).Count -eq 0) {
-        try { foreach ($f in $left) { [IO.File]::Delete($f.FullName) }; [IO.Directory]::Delete($short, $false); Say "Removed $short, left by an earlier run that stopped"; $stage = $short } catch { }
-      }
-    }
+    $free = @(@('s') + @(0..9 | ForEach-Object { "s$_" }) | ForEach-Object { Join-Path $BinDir $_ } | Where-Object { -not (Get-Item -LiteralPath $_ -Force -ErrorAction SilentlyContinue) })
+    if ($free.Count -gt 0) { $stage = $free[0] }
   }
   # security-8-1: private from creation (New-PrivateDirectory); an inherit-only grant on the parent never reaches it. StageDir is set only
   # once this run made it, so the finally never removes a directory this run did not create.
@@ -369,6 +373,16 @@ function Assert-PackageHashes {
   # security-5-4, security-8-1: the stage is private from creation; only the one copy, owned by the Administrators with no other grant, is
   # accepted, and its hash is what the install must produce.
   Assert-PrivateStage $script:StageDir
+  # security-10-2, code-review-10-4: a <BinDir>\s that a stopped run left is removed only now. The copy pinned above sits under the bin directory,
+  # so nobody can rename it or a directory above it any more. The bin directory is checked again under that pin (owners, grants, no link below,
+  # so no other account can turn s into a junction), and s may hold nothing but one plain file named like the binary.
+  if ($short -and $stage -ne $short -and (Test-Path -LiteralPath $short -PathType Container) -and -not (Test-Reparse $short)) {
+    $left = @(Get-ChildItem -LiteralPath $short -Force)
+    $ours = @($left | Where-Object { -not $_.PSIsContainer -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $_.Name -eq (Split-Path -Leaf $Binary) })
+    if ($left.Count -le 1 -and $ours.Count -eq $left.Count -and -not (Get-DaclViolation $BinDir)) {
+      try { foreach ($f in $ours) { [IO.File]::Delete($f.FullName) }; [IO.Directory]::Delete($short, $false); Say "Removed $short, left by an earlier run that stopped" } catch { Write-Warning "left $short in place ($($_.Exception.Message)): remove it" }
+    } else { Write-Warning "left $short in place: it holds more than an earlier run's copy of $(Split-Path -Leaf $Binary), or $BinDir changed; remove it if it is not yours" }
+  }
   $script:StagedHash = (Get-FileHash -LiteralPath $script:Staged -Algorithm SHA256).Hash
   if ($NoVerify) {
     Write-Warning "verification of $Binary is DISABLED (-NoVerify): its hashes, attestation and signature are NOT checked$(if ($SourceDigest) { "; the pin -SourceDigest $SourceDigest is NOT checked" })"
@@ -431,8 +445,9 @@ function Install-BinaryFiles {
   if (-not $Binary -or -not (Test-Path -LiteralPath $Binary)) { Die "no probation binary at '$Binary' (-Binary)" }
   if (-not $script:Verified) { Assert-PackageHashes; $script:Verified = $true }
   New-ProtectedDirectory $BinDir
-  # Only the verified, staged binary is installed; no library can pass verification (security-5-2).
-  $target = Join-Path $BinDir (Split-Path -Leaf $Binary)
+  # Only the verified, staged binary is installed; no library can pass verification (security-5-2). It is installed as $BinPath, the file the
+  # service runs and Test-Config pins, whatever -Binary is called (security-10-3).
+  $target = $BinPath
   if ($Action -eq 'install' -and (Test-Path -LiteralPath $target) -and -not (Test-Recorded "file:$target") `
       -and ($script:StagedHash -ne (Get-FileHash -LiteralPath $target).Hash)) {
     Die "$target exists and was not installed by this script; use 'upgrade', or -BinDir/-Name for a second install"

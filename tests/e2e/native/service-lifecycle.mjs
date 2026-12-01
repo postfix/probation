@@ -178,8 +178,8 @@ export async function exercise(ctx) {
     // as a leak check. The bin directory is not a stage root otherwise, but a refused run must not leave one made only for the stage.
     const bin = dirs.bin ?? join(process.env.ProgramFiles ?? "C:\\Program Files", "Probation");
     const roots = [process.env.TEMP ?? tmpdir(), join(process.env.SystemRoot ?? "C:\\Windows", "Temp"), bin];
-    // code-review-9-5: in the bin directory the stage is <bin>\s; a TEMP may hold an unrelated "s", so only the bin root counts that name
-    const left = roots.flatMap((root) => (existsSync(root) ? readdirSync(root) : []).filter((entry) => entry.startsWith("probation-stage-") || (root === bin && entry === "s")));
+    // code-review-9-5, security-10-2: in the bin directory the stage is the first free of <bin>\s, s0 ... s9; a TEMP may hold an unrelated "s", so only the bin root counts those names
+    const left = roots.flatMap((root) => (existsSync(root) ? readdirSync(root) : []).filter((entry) => entry.startsWith("probation-stage-") || (root === bin && /^s\d?$/.test(entry))));
     expect(left.length === 0, `${what}: the installer left its private copy behind: ${left.join(", ")}`);
   };
   const must = (argv, what) => { const r = run(argv); expect(r.status === 0, `${what}: ${argv.join(" ")} -> ${r.status}: ${r.stdout}${r.stderr}`); noStageLeft(what); return r; };
@@ -334,7 +334,9 @@ export async function exercise(ctx) {
   }
   // On darwin the reinstall runs without --no-start: the installer's own service_start (enable, then bootstrap, after the uninstall's
   // `launchctl disable`) is the product path under test, so the harness bootstraps nothing there. Elsewhere --no-start/-NoStart holds it back.
-  must(c.install([...(platform === "darwin" ? [] : [noStartFlag(platform)]), ...(ctx.installExtra ?? [])]), "reinstall over kept data");
+  const again = must(c.install([...(platform === "darwin" ? [] : [noStartFlag(platform)]), ...(ctx.installExtra ?? [])]), "reinstall over kept data");
+  // code-review-10-3: the service's own account holds Modify on the kept data and log directories; that is not "another account"
+  if (platform === "win32") expect(!/can be replaced by another account/.test(again.stdout + again.stderr), `reinstall over kept data: no replaceable warning about the service's own account (code-review-10-3): ${again.stdout}${again.stderr}`);
   if (platform !== "darwin") startAgain();
   await waitFor("the reinstalled service listening", 30_000, serviceUp);
   must(c.stop, "stop after reinstall");
