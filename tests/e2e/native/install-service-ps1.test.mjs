@@ -5,7 +5,7 @@
 // node tests/e2e/native/install-service-ps1.test.mjs
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import os from "node:os";
@@ -29,6 +29,10 @@ try {
   const missing = join(scratch, "missing.exe");
   const env = { ...process.env, ProgramData: join(scratch, "pd"), ProgramFiles: join(scratch, "pf"), TMPDIR: scratch, TEMP: scratch, TMP: scratch };
   mkdirSync(join(scratch, "pd")); mkdirSync(join(scratch, "pf"));
+  // pwsh wraps and colours error text, and ConciseView starts each wrapped line with a "| " gutter (linux-x64 job 142530098174):
+  // every check compares one line, without escapes or gutter (code-review-8-2)
+  const flat = (r) => `${r.stdout}${r.stderr}`.replace(/\x1b\[[0-9;]*m/g, "").replace(/\r?\n[ \t]*\| /g, " ").replace(/\s+/g, " ");
+  assert.ok(flat({ stdout: "", stderr: "x/window-new changed\n     | while it was being protected" }).includes("window-new changed while it was being protected"), "flat() removes the ConciseView gutter");
   const cases = [
     ["uninstall", ["uninstall", "-ConfigDir", none], "no install record"],
     ["install -NoVerify with no binary", ["install", "-ConfigDir", none, "-Binary", missing, "-NoVerify"], "no probation binary at"],
@@ -37,8 +41,7 @@ try {
   for (const [what, args, phrase] of cases) {
     const r = spawnSync(shell, [...prefix, "-File", script, ...args], { env, encoding: "utf8", timeout: 120_000 });
     assert.ok(!r.error, `${shell} started (${r.error?.message}): the native-clients lanes must have it`);
-    // pwsh wraps and colours error text: compare one line, without escapes
-    const out = `${r.stdout}${r.stderr}`.replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+/g, " ");
+    const out = flat(r);
     assert.notEqual(r.status, 0, `${what}: refused (${out})`);
     assert.ok(out.includes(phrase), `${what}: says "${phrase}" (${out})`);
     assert.ok(!out.includes("cannot be retrieved"), `${what}: no unset-variable error replaces the refusal (${out})`);
@@ -68,14 +71,14 @@ try {
   }
   const pre = posix ? `$env:PATH = '${fakebin}:' + $env:PATH; $env:SystemRoot = '${sysroot}'\n` : "";
   // Off Windows nothing can call Get-Acl: the trust checks are stubs and the control flow around them is what runs.
-  const fakeTrust = posix ? "function Assert-Trusted {}\nfunction Get-StageParentRisk { $null }\nfunction Get-DaclViolation { $null }\n" : "";
-  const flat = (r) => `${r.stdout}${r.stderr}`.replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+/g, " ");
+  const NPD = "function New-PrivateDirectory([string]$Path) { New-Item -ItemType Directory -Path $Path | Out-Null; Invoke-Native icacls @($Path, '/private-at-creation') }\n";   // the CreateDirectoryW call is Windows-only: off Windows the fake icacls records that the directory was made private at creation
+  const fakeTrust = posix ? `function Assert-Trusted {}\nfunction Get-StageParentRisk { $null }\nfunction Get-DaclViolation { $null }\n${NPD}` : "";
   const withPre = (text, extra = "") => text.replace("Set-StrictMode -Version Latest\n", `Set-StrictMode -Version Latest\n${pre}${extra}`);
   const GUID = "[guid]::NewGuid().ToString('N')";
   assert.ok(original.includes(GUID), "the stage name is still made from a guid, patched here to a known name");
   // code === null: the whole patched script runs (its try/finally included), with the stage named probation-stage-smoketest
   // stubs (full runs only): functions put before `# ---- actions`; sysroot: SystemRoot for this run, on every platform
-  const runDriver = (name, code, { ok, phrase, fullArgs, stubs = posix ? "function Get-StageParentRisk { $null }\n" : "", sysroot: root }) => {
+  const runDriver = (name, code, { ok, phrase, fullArgs, stubs = posix ? `function Get-StageParentRisk { $null }\n${NPD}` : "", sysroot: root }) => {
     const file = join(scratch, `driver-${name}.ps1`);
     const setRoot = root ? `$env:SystemRoot = '${root}'\n` : "";
     writeFileSync(file, code === null ? withPre(patched.replace(GUID, "'smoketest'").replace("# ---- actions", `${stubs}# ---- actions`), setRoot) : `${withPre(original.slice(0, cut), setRoot)}\n${fakeTrust}& {\n${code}\n}\n`);
@@ -99,10 +102,11 @@ try {
   }
 
   // code-review-7-2: the check BEFORE the rename is what keeps an existing target's bytes: the post-rename removal would delete it.
+  // Planted owned by the Administrators, as an install leaves it (Set-FileOwner): a runner-owned target is refused by New-ProtectedDirectory first (code-review-8-1).
   {
     const old = join(scratch, "bin", "probation.exe");
     const a = join(scratch, "probation.exe");
-    runDriver("hash-mismatch-existing", `New-ProtectedDirectory $BinDir; [IO.File]::WriteAllText('${old}', 'old bytes'); $Action = 'upgrade'; $script:Verified = $true; $script:Staged = '${a}'; $script:StagedHash = ('0' * 64); Install-BinaryFiles; 'CASE-OK'`, { ok: false, phrase: "probation.exe.new does not hold the verified bytes" });
+    runDriver("hash-mismatch-existing", `New-ProtectedDirectory $BinDir; [IO.File]::WriteAllText('${old}', 'old bytes'); Set-FileOwner '${old}'; $Action = 'upgrade'; $script:Verified = $true; $script:Staged = '${a}'; $script:StagedHash = ('0' * 64); Install-BinaryFiles; 'CASE-OK'`, { ok: false, phrase: "probation.exe.new does not hold the verified bytes" });
     assert.equal(readFileSync(old, "utf8"), "old bytes", "a mismatching copy leaves the existing target as it was (code-review-7-2)");
     assert.ok(!existsSync(`${old}.new`), "no probation.exe.new is left (code-review-7-2)");
     rmSync(join(scratch, "bin"), { recursive: true, force: true });
@@ -114,12 +118,16 @@ try {
     const existing = join(scratch, "pre"); mkdirSync(existing);
     if (!posix) assert.equal(spawnSync("icacls", [existing, "/setowner", "*S-1-5-32-544"]).status, 0, "the pre-created directory is owned by the Administrators, as a trusted one is");
     const fresh = join(scratch, "fresh");
-    runDriver("protected-dir", `New-ProtectedDirectory '${existing}'; New-ProtectedDirectory '${fresh}'; 'CASE-OK'`, { ok: true, phrase: "CASE-OK" });
+    const open = posix ? "" : `; if ($v = Get-DaclViolation '${fresh}' @('S-1-5-18','S-1-5-32-544')) { "OPEN $v" }`;
+    const out = runDriver("protected-dir", `New-ProtectedDirectory '${existing}'; New-ProtectedDirectory '${fresh}'${open}; 'CASE-OK'`, { ok: true, phrase: "CASE-OK" });
+    assert.ok(!out.includes("OPEN "), `a new protected directory carries no other grant once it exists (security-8-1): ${out}`);
     const calls = readLog().split("\n").filter(Boolean);
-    for (const dir of posix ? [existing, fresh] : []) {   // the calls are recorded only by the fake icacls; on win32 the explicit-ace case below shows the effect
-      const mine = calls.filter((c) => c.startsWith(`${dir} `));
+    if (posix) {   // the calls are recorded only by the fake icacls; on win32 the explicit-ace case below shows the effect
+      const mine = calls.filter((c) => c.startsWith(`${existing} `));
       const at = (flag) => mine.findIndex((c) => c.includes(flag));
-      assert.ok(at("/setowner") === 0 && at("/reset") === 1 && at("/inheritance:r") === 2, `${dir}: setowner, reset, then inheritance:r (security-6-10): ${mine.join(" | ")}`);
+      assert.ok(at("/setowner") === 0 && at("/reset") === 1 && at("/inheritance:r") === 2, `${existing}: setowner, reset, then inheritance:r (security-6-10): ${mine.join(" | ")}`);
+      // security-8-1: a NEW directory is private from creation: exactly that call, no /reset (it would bring inheritance back)
+      assert.deepEqual(calls.filter((c) => c.startsWith(`${fresh} `)), [`${fresh} /private-at-creation`], "a new protected directory is made private at creation and touched by no other icacls call (security-8-1)");
     }
   }
 
@@ -161,7 +169,8 @@ try {
   // is a stub (control flow); on win32 it is the real ACL of a Temp the test loosens.
   {
     const bin = join(scratch, "probation.exe");
-    for (const [name, grant] of [["stage-loose", "(OI)(CI)(DC)"], ["stage-listable", "(OI)(CI)(RX)"]]) {
+    // stage-listable-generic (win32): GENERIC_READ in the list mask (security-8-2); icacls may store (GR) as specific rights, then it is a guard
+    for (const [name, grant] of [["stage-loose", "(OI)(CI)(DC)"], ["stage-listable", "(OI)(CI)(RX)"], ...(posix ? [] : [["stage-listable-generic", "(OI)(CI)(GR)"]])]) {
       reset();
       const root = join(scratch, `sysroot-${name}`); mkdirSync(join(root, "Temp"), { recursive: true });
       let code = "Assert-PackageHashes; \"STAGE=$script:StageDir\"";
@@ -175,7 +184,7 @@ try {
     // a package that does not verify leaves no bin directory made only for the stage (guard: the finally removes it)
     reset();
     const root = join(scratch, "sysroot-refused"); mkdirSync(join(root, "Temp"), { recursive: true });
-    const stubs = posix ? "function Get-StageParentRisk { 'forced' }\nfunction Assert-Trusted {}\nfunction Get-DaclViolation { $null }\n" : "";
+    const stubs = posix ? `function Get-StageParentRisk { 'forced' }\nfunction Assert-Trusted {}\nfunction Get-DaclViolation { $null }\n${NPD}` : "";
     if (!posix) for (const argv of [["/setowner", "*S-1-5-32-544"], ["/grant", "*S-1-5-32-545:(OI)(CI)(DC)"]]) assert.equal(spawnSync("icacls", [join(root, "Temp"), ...argv]).status, 0, "the Temp is loosened");
     const out = runDriver("stage-fallback-refused", null, { ok: false, phrase: "has no SHA256SUMS", fullArgs: ["install", "-ConfigDir", join(scratch, "none"), "-BinDir", join(scratch, "bin2"), "-Binary", bin], stubs, sysroot: root });
     assert.ok(out.includes("cannot hold the private copy"), `the refused run still stages in the bin directory (${out})`);
@@ -190,7 +199,7 @@ try {
     const reading = spawnSync(shell, [...prefix, "-Command", `$ok = @('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'); $why = $null; $first = $true
 $dir = Get-Item -LiteralPath '${real}' -Force
 while ($dir -and -not $why) {
-  $need = 0x10000 + 0x40 + 0x40000 + 0x80000 + 0x10000000; if ($first) { $need += 1 }
+  $need = 0x10000 + 0x40 + 0x40000 + 0x80000 + 0x10000000; if ($first) { $need += 1 + 0x80000000 }   # ListDirectory and GENERIC_READ, as the installer's list mask (security-8-2)
   if ($dir.Attributes -band 0x400) { $why = "$($dir.FullName) is a link" }
   $acl = Get-Acl -LiteralPath $dir.FullName
   $o = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
@@ -238,8 +247,13 @@ if ($why) { "bindir $why" } else { 'systemtemp' }`], { encoding: "utf8" });
     const dir = join(scratch, name);
     if (preCreated) { mkdirSync(dir); if (!posix) assert.equal(spawnSync("icacls", [dir, "/setowner", "*S-1-5-32-544"]).status, 0, `${name} is owned by the Administrators`); }
     const stub = posix ? "function Get-DaclViolation([string]$Path) { if (Test-Path -LiteralPath (Join-Path $Path 'planted.txt')) { \"$Path\\planted.txt is owned by S-1-5-21-1\" } }\n" : "";
-    const plant = posix ? "" : "; icacls (Join-Path $Arguments[0] 'planted.txt') /grant '*S-1-5-32-545:R' | Out-Null";
-    const out = runDriver(name, `${stub}$real = \${function:Invoke-Native}\nfunction script:Invoke-Native([string]$File, [string[]]$Arguments) { & $real $File $Arguments; if ($Arguments -contains '/reset' -and $Arguments[0] -like '*window-*') { Set-Content -LiteralPath (Join-Path $Arguments[0] 'planted.txt') x${plant} } }\nNew-ProtectedDirectory '${dir}'; 'CASE-OK'`, { ok: false, phrase: "changed while it was being protected" });
+    const plant = posix ? "" : "; icacls (Join-Path $P 'planted.txt') /grant '*S-1-5-32-545:R' | Out-Null";
+    // window-existing: right after /reset, inside Set-PrivateAcl's window. window-new: right after the directory was created (New-PrivateDirectory),
+    // the only window a new directory has left (security-8-1).
+    const hook = preCreated
+      ? `$real = \${function:Invoke-Native}\nfunction script:Invoke-Native([string]$File, [string[]]$Arguments) { & $real $File $Arguments; $P = $Arguments[0]; if ($Arguments -contains '/reset' -and $P -like '*window-*') { Set-Content -LiteralPath (Join-Path $P 'planted.txt') x${plant} } }`
+      : `$realNew = \${function:New-PrivateDirectory}\nfunction script:New-PrivateDirectory([string]$Path) { & $realNew $Path; $P = $Path; if ($P -like '*window-*') { Set-Content -LiteralPath (Join-Path $P 'planted.txt') x${plant} } }`;
+    const out = runDriver(name, `${stub}${hook}\nNew-ProtectedDirectory '${dir}'; 'CASE-OK'`, { ok: false, phrase: "changed while it was being protected" });
     assert.ok(out.includes("planted.txt") && !out.includes("CASE-OK"), `${name}: the refusal names the file (${out})`);
   }
 
@@ -254,6 +268,34 @@ if ($why) { "bindir $why" } else { 'systemtemp' }`], { encoding: "utf8" });
     assert.ok(stage("creator-owner", "'*S-1-3-0:(OI)(CI)F'", false, "is not private").includes("S-1-3-0"), "the stage refuses CREATOR OWNER (security-6-8)");
     assert.ok(stage("service-sid", '"*$(Get-ServiceSid $Name):(OI)(CI)F"', false, "is not private").includes("S-1-5-80-"), "the stage refuses a service SID (security-6-8)");
     stage("only-private", "", true, "CASE-OK");
+    // security-8-1: the stage is private from creation. Temp carries an INHERIT-ONLY Users grant, which Get-StageParentRisk rightly does not
+    // count (it does not apply to Temp) but which a directory made with New-Item would inherit as an effective grant until the first icacls.
+    // The verdict is forced (the ancestors of the runner's scratch are not trusted ones); the subject is the stage's birth. Red at a7187cb: BIRTH-OPEN.
+    {
+      const root = join(scratch, "sysroot-io"); mkdirSync(join(root, "Temp"), { recursive: true });
+      assert.equal(spawnSync("icacls", [join(root, "Temp"), "/grant", "*S-1-5-32-545:(OI)(CI)(IO)M"]).status, 0, "stage-inherit-only: Temp gets an inherit-only Users grant");
+      const users = "$_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-545'";
+      const out = runDriver("stage-inherit-only", `function Get-StageParentRisk { $null }\n$real = \${function:Invoke-Native}\nfunction script:Invoke-Native([string]$File, [string[]]$Arguments) { if ($Arguments[0] -like '*probation-stage-*' -and @((Get-Acl -LiteralPath $Arguments[0]).Access | Where-Object { ${users} }).Count -gt 0) { 'BIRTH-OPEN' }; & $real $File $Arguments }\nAssert-PackageHashes; "STAGE=$script:StageDir"; if ($v = Get-DaclViolation $script:StageDir @('S-1-5-18','S-1-5-32-544')) { "OPEN $v" }`, { ok: true, phrase: `STAGE=${join(root, "Temp", "probation-stage-")}`, sysroot: root });
+      assert.ok(!out.includes("BIRTH-OPEN") && !out.includes("OPEN "), `the stage never carried the inherited Users grant (security-8-1): ${out}`);
+    }
+    // security-8-1: New-PrivateDirectory makes the directory with its final descriptor and refuses an existing one
+    {
+      const x = join(scratch, "sysroot-io", "Temp", "private-x");
+      const out = runDriver("private-at-creation", `New-PrivateDirectory '${x}'; "V=$(Get-DaclViolation '${x}' @('S-1-5-18','S-1-5-32-544'))"; try { New-PrivateDirectory '${x}'; 'TWICE-OK' } catch { "EXISTS $($_.Exception.Message)" }`, { ok: true, phrase: "EXISTS" });
+      assert.ok(out.includes("V= EXISTS") && out.includes("already exists") && !out.includes("TWICE-OK"), `private from creation, and an existing path is an error (security-8-1): ${out}`);
+    }
+    // security-8-3: the staged copy is held open, so NTFS refuses to rename the stage or a directory above it (the runner is an administrator,
+    // so only the open file can stop the rename). Red at a7187cb: MOVED.
+    {
+      const anc = join(scratch, "anc"), moved = join(scratch, "anc-moved");
+      try {
+        runDriver("stage-pinned", `function Get-StageParentRisk { 'forced' }; Assert-PackageHashes; try { Rename-Item -LiteralPath '${anc}' -NewName 'anc-moved' -ErrorAction Stop; 'MOVED' } catch { "PINNED $($_.Exception.Message)" }`, { ok: true, phrase: "PINNED", fullArgs: ["install", "-ConfigDir", join(scratch, "cfg"), "-DataDir", join(scratch, "data"), "-LogDir", join(scratch, "log"), "-BinDir", join(anc, "bin"), "-Binary", join(scratch, "probation.exe"), "-NoVerify"] });
+        assert.ok(!existsSync(moved), "the directory above the stage was not renamed while the copy was held (security-8-3)");
+      } finally {
+        if (existsSync(moved)) renameSync(moved, anc);
+        rmSync(anc, { recursive: true, force: true });
+      }
+    }
     runDriver("explicit-ace", `${owner}$d = '${join(scratch, "pre-win")}'; New-Item -ItemType Directory $d | Out-Null; icacls $d /setowner *S-1-5-32-544 | Out-Null; icacls $d /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null; New-ProtectedDirectory $d; if ($v = Get-DaclViolation $d) { "STILL-OPEN $v" } else { 'CASE-OK' }`, { ok: true, phrase: "CASE-OK" });
   }
 } finally {

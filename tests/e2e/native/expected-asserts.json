@@ -13,7 +13,7 @@
   "encoding.test.py": 2,
   "go-fake.test.mjs": 35,
   "harness-engine.test.mjs": 6,
-  "install-service-ps1.test.mjs": 72,
+  "install-service-ps1.test.mjs": 82,
   "lane_probe.test.py": 0,
   "linux-exec.test.mjs": 3,
   "lockfile.test.mjs": 11,
@@ -28,7 +28,7 @@
   "run-ids.test.mjs": 6,
   "run_tests.test.py": 11,
   "scope.test.mjs": 3,
-  "service-lifecycle.test.mjs": 143,
+  "service-lifecycle.test.mjs": 145,
   "snapshot-proxy.test.mjs": 58,
   "spawn-args.test.mjs": 38,
   "stack.test.mjs": 24
