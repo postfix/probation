@@ -134,9 +134,11 @@ function Get-DaclViolation([string]$Path, [string[]]$Allowed) {
     $owner = (Get-Acl -LiteralPath $item.FullName).GetOwner([Security.Principal.SecurityIdentifier]).Value
     $serviceOwned = ($owner -eq $serviceSid) -and @($serviceRoots | Where-Object { $item.FullName.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
     if ($owner -notin $TrustedOwnerSids -and -not $serviceOwned) { return "$($item.FullName) is owned by $owner" }
-    foreach ($rule in (Get-Acl -LiteralPath $item.FullName).Access) {
+    # Rules are read as SIDs, never translated from names: some well-known names (APPLICATION PACKAGE AUTHORITY\ALL APPLICATION PACKAGES on
+    # C:\Program Files) cannot be translated back and the translation throws (hosted run 46722846520).
+    foreach ($rule in (Get-Acl -LiteralPath $item.FullName).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
       if ($rule.AccessControlType -ne 'Allow') { continue }
-      $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+      $sid = $rule.IdentityReference.Value
       if ($sid -notin $Allowed) { return "$($item.FullName) grants access to $sid" }
     }
   }
@@ -200,9 +202,9 @@ function Get-StageParentRisk([string]$Parent, [switch]$RenameOnly) {
     $acl = Get-Acl -LiteralPath $dir.FullName
     $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
     if ($owner -notin $TrustedOwnerSids) { return "$($dir.FullName) is owned by $owner" }
-    foreach ($rule in $acl.Access) {
+    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {   # as SIDs: an untranslatable name must not end the install
       if ($rule.AccessControlType -ne 'Allow' -or ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }
-      $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+      $sid = $rule.IdentityReference.Value
       if ($sid -notin $TrustedOwnerSids -and ([int]$rule.FileSystemRights -band $mask)) { return "$($dir.FullName) lets $sid list or rename entries" }
     }
     $mask = $rename   # above the parent only renaming matters

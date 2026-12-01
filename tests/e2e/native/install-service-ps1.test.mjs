@@ -278,9 +278,9 @@ while ($dir -and -not $why) {
   $acl = Get-Acl -LiteralPath $dir.FullName
   $o = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
   if (-not $why -and $o -notin $ok) { $why = "$($dir.FullName) is owned by $o" }
-  foreach ($r in $acl.Access) {
+  foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
     if ($why -or $r.AccessControlType -ne 'Allow' -or [int]$r.PropagationFlags -band 2) { continue }
-    $sid = $r.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+    $sid = $r.IdentityReference.Value
     $bits = [int64]$r.FileSystemRights
     if ($sid -notin $ok -and ($bits -band $need)) { $why = "$($dir.FullName) lets $sid list or rename entries (rights $($r.FileSystemRights))" }
   }
@@ -306,6 +306,46 @@ if ($why) { "bindir $why" } else { 'systemtemp' }`], { encoding: "utf8" });
     const refused = runDriver("stage-default-refused", null, { ok: false, phrase: "has no SHA256SUMS", fullArgs: ["install", "-ConfigDir", join(scratch, "none"), "-BinDir", join(scratch, "bin3"), "-Binary", join(scratch, "probation.exe")] });
     assert.deepEqual(left(real).filter((e) => !before.includes(e)), [], `the refused run left no stage in ${real} (${refused})`);
     assert.ok(!existsSync(join(scratch, "bin3")), `the refused run left no bin directory (${refused})`);
+  }
+
+  // code-review-9-6 (hosted run 46722846520, win32 job 142912671801): an ACE whose name cannot be translated back to a SID (C:\Program Files carries
+  // "APPLICATION PACKAGE AUTHORITY\ALL APPLICATION PACKAGES") made `IdentityReference.Translate` throw inside the round-9 warning, so a default install ended.
+  // The rules are read as SIDs and an unknown one is judged by its rights, never an error.
+  // win32 case "acl-untranslatable-sid", red at 7a6dec9: exit 1, "Exception calling "Translate" with "1" argument(s): "Some or all identity references could not be translated.""
+  {
+    const fn = (name) => new RegExp(`function ${name}[\\s\\S]*?\\n}\\n`).exec(original)[0];
+    if (posix) {
+      const dir = join(scratch, "untranslatable"); mkdirSync(dir);
+      const stub = `${fn("Get-StageParentRisk")}${fn("Write-ReplaceableWarning")}${fn("Get-DaclViolation")}
+function New-Rule([string]$Sid, $Rights) {
+  $id = New-Object psobject -Property @{ Value = $Sid }
+  $id | Add-Member ScriptMethod Translate { throw 'Some or all identity references could not be translated.' }
+  New-Object psobject -Property @{ IdentityReference = $id; AccessControlType = 'Allow'; PropagationFlags = [Security.AccessControl.PropagationFlags]::None; FileSystemRights = $Rights }
+}
+function Get-Acl { param([string]$LiteralPath)
+  $o = New-Object psobject -Property @{ Access = $script:Rules }
+  $o | Add-Member ScriptMethod GetOwner { param($t) New-Object psobject -Property @{ Value = 'S-1-5-18' } }
+  $o | Add-Member ScriptMethod GetAccessRules { param($a, $b, $t) $this.Access }
+  $o
+}
+$pkg = New-Rule 'S-1-15-2-1' ([Security.AccessControl.FileSystemRights]::ReadAndExecute)
+$users = New-Rule 'S-1-5-32-545' ([Security.AccessControl.FileSystemRights]::Delete)
+$script:Rules = @($pkg)
+"R1=$(Get-StageParentRisk '${dir}' -RenameOnly)"
+"R3=$(Get-DaclViolation '${dir}')"
+$script:Rules = @($pkg, $users)
+"R2=$(Get-StageParentRisk '${dir}' -RenameOnly)"
+Write-ReplaceableWarning '${dir}'
+'CASE-OK'`;
+      const out = runDriver("acl-untranslatable-sid", stub, { ok: true, phrase: "CASE-OK" });
+      assert.ok(out.includes("R1= R3="), `acl-untranslatable-sid: an unreadable name with no delete or rename right is no risk (${out})`);
+      assert.ok(out.includes("grants access to S-1-15-2-1"), `acl-untranslatable-sid: the private-directory check names the SID it cannot place (${out})`);
+      assert.ok(out.includes("R2=") && out.includes("lets S-1-5-32-545 list or rename entries"), `acl-untranslatable-sid: a real delete right is still found beside it (${out})`);
+      assert.ok(out.includes(`${dir} can be replaced by another account after this install`), `acl-untranslatable-sid: and still warned about (${out})`);
+    } else {
+      const out = runDriver("acl-untranslatable-sid", `foreach ($p in @($env:ProgramFiles, $env:ProgramData)) { "R=$(Get-StageParentRisk $p -RenameOnly)"; Write-ReplaceableWarning $p }; 'CASE-OK'`, { ok: true, phrase: "CASE-OK" });
+      assert.ok(!out.includes("could not be translated"), `acl-untranslatable-sid: the default directories are read without a translation error (${out})`);
+    }
   }
 
   // code-review-7-4: the stage refusals no longer tell the operator to move TMP and TEMP, which does not move the stage.
@@ -348,8 +388,8 @@ if ($why) { "bindir $why" } else { 'systemtemp' }`], { encoding: "utf8" });
     {
       const root = join(scratch, "sysroot-io"); mkdirSync(join(root, "Temp"), { recursive: true });
       assert.equal(spawnSync("icacls", [join(root, "Temp"), "/grant", "*S-1-5-32-545:(OI)(CI)(IO)M"]).status, 0, "stage-inherit-only: Temp gets an inherit-only Users grant");
-      const users = "$_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-545'";
-      const out = runDriver("stage-inherit-only", `function Get-StageParentRisk { $null }\n$real = \${function:Invoke-Native}\nfunction script:Invoke-Native([string]$File, [string[]]$Arguments) { if ($Arguments[0] -like '*probation-stage-*' -and @((Get-Acl -LiteralPath $Arguments[0]).Access | Where-Object { ${users} }).Count -gt 0) { 'BIRTH-OPEN' }; & $real $File $Arguments }\nAssert-PackageHashes; "STAGE=$script:StageDir"; if ($v = Get-DaclViolation $script:StageDir @('S-1-5-18','S-1-5-32-544')) { "OPEN $v" }`, { ok: true, phrase: `STAGE=${join(root, "Temp", "probation-stage-")}`, sysroot: root });
+      const users = "$_.IdentityReference.Value -eq 'S-1-5-32-545'";
+      const out = runDriver("stage-inherit-only", `function Get-StageParentRisk { $null }\n$real = \${function:Invoke-Native}\nfunction script:Invoke-Native([string]$File, [string[]]$Arguments) { if ($Arguments[0] -like '*probation-stage-*' -and @((Get-Acl -LiteralPath $Arguments[0]).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { ${users} }).Count -gt 0) { 'BIRTH-OPEN' }; & $real $File $Arguments }\nAssert-PackageHashes; "STAGE=$script:StageDir"; if ($v = Get-DaclViolation $script:StageDir @('S-1-5-18','S-1-5-32-544')) { "OPEN $v" }`, { ok: true, phrase: `STAGE=${join(root, "Temp", "probation-stage-")}`, sysroot: root });
       assert.ok(!out.includes("BIRTH-OPEN") && !out.includes("OPEN "), `the stage never carried the inherited Users grant (security-8-1): ${out}`);
     }
     // security-8-1: New-PrivateDirectory makes the directory with its final descriptor and refuses an existing one
