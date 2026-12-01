@@ -79,9 +79,9 @@ function Invoke-Native([string]$File, [string[]]$Arguments) {
 }
 function Get-ServiceOrNull { Get-Service -Name $Name -ErrorAction SilentlyContinue }
 # The system Temp, where the verified copy is staged when it can be trusted: read once here, so a test can point it elsewhere without changing
-# $env:SystemRoot, which Windows itself reads (CNG, csc) for the whole process.
-# SystemRoot is always set on Windows; the fallback only lets the script load where it is not (the tests' first loop on Linux).
-$script:SystemTemp = if ($env:SystemRoot) { Join-Path $env:SystemRoot 'Temp' } else { [IO.Path]::GetTempPath() }
+# $env:SystemRoot, which Windows itself reads (CNG, csc) for the whole process. With no SystemRoot there is no system Temp, and the copy is
+# made under the bin directory, never in a user's TEMP (security-7-1, security-7-3; the tests' first loop loads the script on Linux without one).
+$script:SystemTemp = if ($env:SystemRoot) { Join-Path $env:SystemRoot 'Temp' } else { $null }
 function Write-Text([string]$Path, [string]$Text) { [IO.File]::WriteAllText($Path, $Text, $Utf8) }
 function Read-Text([string]$Path) { if (Test-Path -LiteralPath $Path) { [IO.File]::ReadAllText($Path, $Utf8) } else { '' } }
 
@@ -191,9 +191,10 @@ function Assert-PrivateStage([string]$Dir) {
 # ACL says) or list the parent itself (the stage is private from creation, so its name gives nothing; the list rule keeps it out of view),
 # and none of them is a link. Inherit-only entries are skipped on purpose: they reach only new children, and the stage is created with its
 # final descriptor (security-8-1). $null when that holds, else the nearest offending directory and why.
-function Get-StageParentRisk([string]$Parent) {
+function Get-StageParentRisk([string]$Parent, [switch]$RenameOnly) {
   $rename = [int][Security.AccessControl.FileSystemRights]'Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership' -bor 0x10000000   # and GENERIC_ALL
-  $mask = $rename -bor [int][Security.AccessControl.FileSystemRights]::ListDirectory -bor 0x80000000   # and GENERIC_READ (security-8-2)
+  # -RenameOnly: who can rename the directory or one above it, or (on the directory itself) open it with DELETE, WRITE_DAC or WRITE_OWNER (security-9-1)
+  $mask = if ($RenameOnly) { $rename } else { $rename -bor [int][Security.AccessControl.FileSystemRights]::ListDirectory -bor 0x80000000 }   # and GENERIC_READ (security-8-2)
   for ($dir = Get-Item -LiteralPath $Parent -Force; $dir; $dir = $dir.Parent) {
     if (($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return "$($dir.FullName) is a link" }
     $acl = Get-Acl -LiteralPath $dir.FullName
@@ -209,9 +210,19 @@ function Get-StageParentRisk([string]$Parent) {
   $null
 }
 
+# security-9-1, triage-8 card [2]: a directory another account can rename, or open with DELETE or WRITE_DAC while it still has its old ACL, can
+# be replaced after this install, and the service then loads what is there. It installs today, so it is said, not refused (an accepted residual).
+$script:Warned = New-Object System.Collections.Generic.HashSet[string]
+function Write-ReplaceableWarning([string]$Path) {
+  if (($risk = Get-StageParentRisk $Path -RenameOnly) -and $script:Warned.Add($risk)) {
+    Write-Warning "$Path can be replaced by another account after this install ($risk): remove that account's delete and permission rights there (icacls), or install under a directory only SYSTEM and the Administrators control"
+  }
+}
+
 function New-ProtectedDirectory([string]$Path) {
   if (Test-Path -LiteralPath $Path) {
     Assert-Trusted $Path
+    Write-ReplaceableWarning $Path   # before Set-PrivateAcl replaces the old DACL this reads
     $children = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue)
     if ($children.Count -eq 0) {
       # An empty directory is ours to take over completely: its DACL is replaced, not trusted.
@@ -224,6 +235,7 @@ function New-ProtectedDirectory([string]$Path) {
   $parent = Split-Path -Parent $Path
   if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-ProtectedDirectory $parent }
   Assert-Trusted $parent
+  Write-ReplaceableWarning $parent
   New-PrivateDirectory $Path
   $Created.Add($Path)
   if ($violation = Get-DaclViolation $Path) { Die "$Path changed while it was being protected ($violation): remove what another account made in it, then run this again" }
@@ -254,14 +266,19 @@ function Set-ServiceAcls {
 
 # Run with the machine's own PATH, not the shell's: the service manager starts the service with no PATH of ours, so a library
 # found only through a shim directory on the build machine would be found here and missing there.
+$script:Installed = $null   # the target Install-BinaryFiles wrote: Test-Config pins and re-hashes exactly that file
 function Test-Config([string]$Exe) {
   $saved = $env:PATH
+  # security-9-1: the binary this run installed is held open while it is checked and run (nobody may write, delete or rename it or a
+  # directory above it) and must still hold the verified bytes, so a bin directory replaced since the install never runs elevated.
+  $pin = if ($script:Installed -and $Exe -eq $script:Installed) { [IO.File]::Open($Exe, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read) } else { $null }
   try {
+    if ($pin -and (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash -ne $script:StagedHash) { Die "$Exe no longer holds the verified bytes of ${Binary}: another account replaced it or a directory above it; refusing" }
     $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
     $env:PROBATION_SERVICE_NAME = $Name   # the key-file check accepts THIS service's virtual account, whatever the service is called
     & $Exe check-config $ConfigFile
     if ($LASTEXITCODE -ne 0) { Die "$Exe rejects $ConfigFile" }
-  } finally { $env:PATH = $saved; Remove-Item Env:\PROBATION_SERVICE_NAME -ErrorAction SilentlyContinue }
+  } finally { if ($pin) { $pin.Dispose() }; $env:PATH = $saved; Remove-Item Env:\PROBATION_SERVICE_NAME -ErrorAction SilentlyContinue }
 }
 
 function New-ConfigIfAbsent {
@@ -308,15 +325,29 @@ function Assert-PackageHashes {
   # the copy there can already write (as install-service.sh falls back to its bin directory). StageDir is set only once New-PrivateDirectory made it,
   # so the finally never removes a directory this run did not create; directories made only for the stage are removed by the finally.
   $temp = $script:SystemTemp
-  $risk = if (Test-Path -LiteralPath $temp -PathType Container) { Get-StageParentRisk $temp } else { "$temp is missing" }
+  $risk = if (-not $temp) { 'SystemRoot is not set' } elseif (Test-Path -LiteralPath $temp -PathType Container) { Get-StageParentRisk $temp } else { "$temp is missing" }
   if ($risk) {
-    Say "$temp cannot hold the private copy of $Binary ($risk): it is made under $BinDir"
+    Say "$(if ($temp) { $temp } else { 'The system Temp' }) cannot hold the private copy of $Binary ($risk): it is made under $BinDir"
     $before = $Created.Count
     New-ProtectedDirectory $BinDir
     $script:StageMadeDirs = @($Created | Select-Object -Skip $before)
     $temp = $BinDir
   }
   $stage = Join-Path $temp ("probation-stage-" + [guid]::NewGuid().ToString('N'))
+  # code-review-9-5: under the bin directory the stage is <BinDir>\s, so its copy is shorter than the <BinDir>\<leaf>.new every install
+  # writes: a -BinDir that fits MAX_PATH (Windows PowerShell 5.1) for the install fits for the stage. A <BinDir>\s that a stopped run
+  # left is private (New-ProtectedDirectory accepted the bin directory above) and is removed when it holds at most one plain file; anything
+  # else there, or a removal that fails (another run holds its copy open), keeps the guid name.
+  if ($temp -eq $BinDir) {
+    $short = Join-Path $BinDir 's'
+    if (-not (Test-Path -LiteralPath $short)) { $stage = $short }
+    elseif ((Test-Path -LiteralPath $short -PathType Container) -and -not (Test-Reparse $short)) {
+      $left = @(Get-ChildItem -LiteralPath $short -Force)
+      if ($left.Count -le 1 -and @($left | Where-Object { $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }).Count -eq 0) {
+        try { foreach ($f in $left) { [IO.File]::Delete($f.FullName) }; [IO.Directory]::Delete($short, $false); Say "Removed $short, left by an earlier run that stopped"; $stage = $short } catch { }
+      }
+    }
+  }
   # security-8-1: private from creation (New-PrivateDirectory); an inherit-only grant on the parent never reaches it. StageDir is set only
   # once this run made it, so the finally never removes a directory this run did not create.
   New-PrivateDirectory $stage
@@ -414,6 +445,7 @@ function Install-BinaryFiles {
   if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $script:StagedHash) { Remove-Item -LiteralPath $target -Force; Die "$target does not hold the verified bytes of ${Binary}: refusing" }
   # The renamed copy is owned by the elevated user, replaced target or not.
   Set-FileOwner $target
+  $script:Installed = $target
   if (-not $existed) { $Created.Add($target); Add-Record "file:$target" }
 }
 
