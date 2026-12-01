@@ -78,6 +78,7 @@ function Invoke-Native([string]$File, [string[]]$Arguments) {
   if ($LASTEXITCODE -ne 0) { Die "$File $($Arguments -join ' ') exited $LASTEXITCODE" }
 }
 function Get-ServiceOrNull { Get-Service -Name $Name -ErrorAction SilentlyContinue }
+$script:SystemTemp = if ($env:SystemRoot) { Join-Path $env:SystemRoot 'Temp' } else { [IO.Path]::GetTempPath() }
 function Write-Text([string]$Path, [string]$Text) { [IO.File]::WriteAllText($Path, $Text, $Utf8) }
 function Read-Text([string]$Path) { if (Test-Path -LiteralPath $Path) { [IO.File]::ReadAllText($Path, $Utf8) } else { '' } }
 
@@ -276,7 +277,7 @@ function Assert-PackageHashes {
   # can list it or rename anything in it or above it; otherwise under the bin directory, the install target, which whoever could reach
   # the copy there can already write (as install-service.sh falls back to its bin directory). StageDir is set only once New-Item made it,
   # so the finally never removes a directory this run did not create; directories made only for the stage are removed by the finally.
-  $temp = Join-Path $env:SystemRoot 'Temp'
+  $temp = $script:SystemTemp
   $risk = if (Test-Path -LiteralPath $temp -PathType Container) { Get-StageParentRisk $temp } else { "$temp is missing" }
   if ($risk) {
     Say "$temp cannot hold the private copy of $Binary ($risk): it is made under $BinDir"

@@ -125,7 +125,8 @@ assert.ok(ps1.includes('$source = $script:Staged') && !ps1.includes('$source = i
 {
   const fin = ps1.slice(ps1.lastIndexOf("} finally {")).replace(/#.*$/gm, "");
   assert.ok(fin.includes("[IO.Directory]::Delete($script:StageDir, $false)") && fin.includes("Test-Reparse $script:StageDir") && !fin.includes("-Recurse"), "the staged copy is removed at the end, never recursively and never through a link (security-4-5, security-6-7)");
-  const iTemp = verify.indexOf("Join-Path $env:SystemRoot 'Temp'");
+  const iTemp = verify.indexOf("$temp = $script:SystemTemp");
+  assert.ok(ps1.includes("$script:SystemTemp = if ($env:SystemRoot) { Join-Path $env:SystemRoot 'Temp' }"), "the system Temp is read once, at the top, from SystemRoot (code-review-8-5)");
   assert.ok(iTemp > 0 && iTemp < verify.indexOf("Get-StageParentRisk $temp") && verify.indexOf("Get-StageParentRisk $temp") < verify.indexOf("New-ProtectedDirectory $BinDir") && !verify.includes("GetTempPath()") && verify.indexOf("$script:StageDir = $stage") > verify.indexOf("New-PrivateDirectory $stage"), "the stage is made under SystemRoot\\Temp only after Get-StageParentRisk, else under the bin directory, and StageDir is set only after New-PrivateDirectory (security-6-7, security-7-1, security-8-1)");
   assert.ok(fin.includes("$script:StagePin.Dispose()") && fin.indexOf("$script:StagePin.Dispose()") < fin.indexOf("[IO.File]::Delete($script:Staged)") && verify.includes("$script:StagePin = [IO.File]::Open($script:Staged") && verify.indexOf("$script:StagePin = ") < verify.indexOf("Set-FileOwner $script:Staged"), "the staged copy is held open from the copy until the finally disposes it, before the delete (security-8-3)");
   assert.ok(fin.includes("$script:StageMadeDirs") && fin.includes("[IO.Directory]::Delete($d, $false)"), "a bin directory made only for the stage is removed again, never recursively (security-7-1)");
@@ -138,7 +139,7 @@ assert.ok(ps1.indexOf("$script:StageDir = $null") > 0 && ps1.indexOf("$script:St
   assert.ok(!files.includes("Get-PackageFiles") && files.includes("$source = $script:Staged") && files.split("Copy-Item -LiteralPath $source").length === 2, "Install-BinaryFiles installs only the staged binary (security-5-2)");
 }
 // security-5-4: the stage must hold exactly the one private copy, its hash is recorded, and the installed target must match it.
-assert.ok(verify.includes("Assert-PrivateStage $script:StageDir") && verify.includes("$script:StagedHash = (Get-FileHash -LiteralPath $script:Staged") && verify.includes("Join-Path $env:SystemRoot 'Temp'"), "the stage is checked for strangers and hashed, and is made under the system Temp (security-5-4)");
+assert.ok(verify.includes("Assert-PrivateStage $script:StageDir") && verify.includes("$script:StagedHash = (Get-FileHash -LiteralPath $script:Staged") && verify.includes("$temp = $script:SystemTemp"), "the stage is checked for strangers and hashed, and is made under the system Temp (security-5-4)");
 assert.ok(ps1.slice(ps1.indexOf("function Install-BinaryFiles")).includes("-ne $script:StagedHash"), "the installed target must hold the staged bytes (security-5-4)");
 // code-review-5-3: the runtime harness (service-windows) checks that no stage directory is left after any action.
 assert.ok(readFileSync(join(here, "service-lifecycle.mjs"), "utf8").includes('startsWith("probation-stage-")'), "the lifecycle harness checks for a left-over stage directory (code-review-5-3)");

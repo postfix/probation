@@ -69,7 +69,7 @@ try {
     writeFileSync(join(fakebin, "icacls"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\n`); chmodSync(join(fakebin, "icacls"), 0o755);
     writeFileSync(log, "");
   }
-  const pre = posix ? `$env:PATH = '${fakebin}:' + $env:PATH; $env:SystemRoot = '${sysroot}'\n` : "";
+  const pre = posix ? `$env:PATH = '${fakebin}:' + $env:PATH; $env:SystemRoot = '${sysroot}'\n` : "";   // off Windows nothing reads SystemRoot but the script itself: win32 never sets it
   // Off Windows nothing can call Get-Acl: the trust checks are stubs and the control flow around them is what runs.
   const NPD = "function New-PrivateDirectory([string]$Path) { New-Item -ItemType Directory -Path $Path | Out-Null; Invoke-Native icacls @($Path, '/private-at-creation') }\n";   // the CreateDirectoryW call is Windows-only: off Windows the fake icacls records that the directory was made private at creation
   const fakeTrust = posix ? `function Assert-Trusted {}\nfunction Get-StageParentRisk { $null }\nfunction Get-DaclViolation { $null }\n${NPD}` : "";
@@ -77,11 +77,13 @@ try {
   const GUID = "[guid]::NewGuid().ToString('N')";
   assert.ok(original.includes(GUID), "the stage name is still made from a guid, patched here to a known name");
   // code === null: the whole patched script runs (its try/finally included), with the stage named probation-stage-smoketest
-  // stubs (full runs only): functions put before `# ---- actions`; sysroot: SystemRoot for this run, on every platform
+  // stubs (full runs only): functions put before `# ---- actions`; sysroot: the system Temp for this run is <sysroot>\\Temp, on every platform. It is the script's `$script:SystemTemp` seam, NEVER $env:SystemRoot:
+  // Windows reads that for the whole process (CNG, csc), and a fake one fails Get-FileHash and Add-Type on win32 (hosted runs 46628600325, 46628579537)
   const runDriver = (name, code, { ok, phrase, fullArgs, stubs = posix ? `function Get-StageParentRisk { $null }\n${NPD}` : "", sysroot: root }) => {
     const file = join(scratch, `driver-${name}.ps1`);
-    const setRoot = root ? `$env:SystemRoot = '${root}'\n` : "";
-    writeFileSync(file, code === null ? withPre(patched.replace(GUID, "'smoketest'").replace("# ---- actions", `${stubs}# ---- actions`), setRoot) : `${withPre(original.slice(0, cut), setRoot)}\n${fakeTrust}& {\n${code}\n}\n`);
+    const temp = root ?? (posix ? sysroot : undefined);
+    const setTemp = temp ? `$script:SystemTemp = '${join(temp, "Temp")}'\n` : "";   // after the script defined it, before the case runs
+    writeFileSync(file, code === null ? withPre(patched.replace(GUID, "'smoketest'").replace("# ---- actions", `${stubs}${setTemp}# ---- actions`)) : `${withPre(original.slice(0, cut))}\n${fakeTrust}${setTemp}& {\n${code}\n}\n`);
     const args = fullArgs ?? ["install", "-ConfigDir", join(scratch, "cfg"), "-DataDir", join(scratch, "data"), "-LogDir", join(scratch, "log"), "-BinDir", join(scratch, "bin"), "-Binary", join(scratch, "probation.exe"), "-NoVerify"];
     const r = spawnSync(shell, [...prefix, "-File", file, ...args], { env, encoding: "utf8", timeout: 120_000 });
     assert.ok(!r.error, `${name}: ${shell} started (${r.error?.message})`);
