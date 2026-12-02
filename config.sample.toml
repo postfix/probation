@@ -181,7 +181,33 @@ osv_mode = "enforce"
 # Default: ["mcr.microsoft.com", "*.data.mcr.microsoft.com", "go.microsoft.com", "download.microsoft.com"].
 # oci_foreign_layer_hosts = ["mcr.microsoft.com", "*.data.mcr.microsoft.com", "go.microsoft.com", "download.microsoft.com"]
 
-# Shared-service mode ([service_policy], see docs/configuration.md) only: the load
+# Every mode. With false (the default) the firewall refuses to start when `data_dir` is on a network file
+# system (NFS, CIFS/SMB, FUSE and the others docs/configuration.md lists), where its exclusive lock is not
+# reliable across hosts. true accepts that risk.
+# allow_network_data_dir = false
+
+# Shared-service mode ([service_policy]) only. These are top-level keys, so they stay above `[service_policy]`.
+# The address ranges whose TCP peer address the listener admits; loopback is always admitted. Each at least /8
+# (IPv4) or /32 (IPv6). A non-loopback `listen` with [service_policy] needs this list and tls_cert_path and
+# tls_key_path. Forwarding headers are never read for it. Optional, empty if left out.
+# allowed_peer_cidrs = ["10.20.0.11/32", "10.20.0.12/32"]
+# Cluster control-plane ranges a registry named by the policy server may never name or dial (loopback,
+# link-local, cloud-metadata addresses and this firewall's own listener are always refused). Optional, empty.
+# control_plane_cidrs = ["10.96.0.0/12"]
+# Bounds on the request-owned temporary files under data_dir that hold credential-bearing responses: the
+# largest one (a larger response gets 413) and their total in the process (a request that would not fit
+# beside the others gets 503 with Retry-After). Not zero when set; unset, the disk is the limit.
+# credential_temp_max_request_bytes = 1073741824   # 1 GiB
+# credential_temp_max_total_bytes = 8589934592     # 8 GiB
+
+# Shared-service mode (docs/configuration.md, "Shared service"): the firewall takes one organisation's complete
+# policy from the policy server with that organisation's service key. It cannot be combined with [management],
+# and `listen` must name a fixed port. server_url is the policy server's https origin (no path, user, query or
+# fragment). service_key_file is the absolute path of a private file holding the `prb_` service key (one
+# trailing newline is trimmed). sync_interval_seconds is how often the firewall asks for a new snapshot: 1 to
+# 86400, 60 if left out.
+#
+# trusted_proxies: the load
 # balancers in front of this firewall. From these peers `X-Forwarded-For` names the
 # client whose upload places are counted (docs/operations.md, "who a spool share
 # belongs to"). Without it every caller behind one counts as the balancer's address
@@ -190,6 +216,7 @@ osv_mode = "enforce"
 # [service_policy]
 # server_url = "https://policy.example.com"
 # service_key_file = "/etc/probation/service.key"
+# sync_interval_seconds = 60
 # trusted_proxies = ["10.0.0.0/8"]
 
 # Managed mode (docs/management-server.md): the firewall serves each request under

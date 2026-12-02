@@ -6,7 +6,8 @@
 //! purpose:
 //!
 //! * a **schema version** mismatch is refused, except versions 4 and 5, whose
-//!   unscoped package state is invalidated during an in-place upgrade. This release cannot read another schema's rows, and SPEC
+//!   unscoped package state is carried into registry 0 during an in-place upgrade,
+//!   and 6, which is relabelled. This release cannot read another schema's rows, and SPEC
 //!   §10 forbids recreating the database to get past that, so the only safe answer
 //!   is to keep the bytes and report why the store is unusable.
 //! * an **engine version** change is recorded and logged rather than refused. The
@@ -20,8 +21,9 @@ use turso::transaction::Transaction;
 
 use std::fmt;
 
-/// The version of the tables below. Slices that add tables bump it. Versions 4 and
-/// 5 are upgraded by invalidating ambiguous package state; all others are refused.
+/// The version of the tables below. Slices that add tables bump it. Versions 4, 5
+/// and 6 are upgraded in place, keeping pins and first-seen times; all others are
+/// refused.
 pub const SCHEMA_VERSION: i64 = 7;
 
 /// The `turso` release this build was compiled against, recorded so a diagnosis can
@@ -161,15 +163,38 @@ async fn ensure_in(transaction: &Transaction<'_>) -> Result<(), SchemaError> {
     drop(rows);
 
     match recorded {
-        // Earlier rows have no registry identity. Invalidate their ambiguous package
-        // snapshots and references, keeping blocklist and content metadata intact.
+        // Earlier rows have no registry identity. They belong to registry 0, the
+        // default the new column carries, so every pin and first-seen time is copied
+        // into the new tables and nothing is invalidated.
         Some((from @ (4 | 5), _)) => {
             tracing::info!(from, to = SCHEMA_VERSION, "upgrading the database schema");
-            transaction
-                .execute("DROP TABLE artifact_references", ())
-                .await?;
-            transaction.execute("DROP TABLE projects", ()).await?;
+            // The old indexes follow their table through the rename and would collide
+            // with the new ones of the same names.
+            for statement in [
+                "DROP INDEX IF EXISTS artifact_references_by_project",
+                "DROP INDEX IF EXISTS artifact_references_by_content",
+                "ALTER TABLE artifact_references RENAME TO artifact_references_v4",
+                "ALTER TABLE projects RENAME TO projects_v4",
+            ] {
+                transaction.execute(statement, ()).await?;
+            }
             for statement in DDL.split_inclusive(';').filter(|s| !s.trim().is_empty()) {
+                transaction.execute(statement, ()).await?;
+            }
+            for statement in [
+                "INSERT INTO projects (registry_id, ecosystem, name, payload, etag, last_modified, \
+                 validated_at_micros, fetched_at_micros, generation, digest_generation) \
+                 SELECT 0, ecosystem, name, payload, etag, last_modified, validated_at_micros, \
+                 fetched_at_micros, generation, digest_generation FROM projects_v4",
+                "INSERT INTO artifact_references (id, registry_id, ecosystem, name, version, \
+                 filename, upstream_url, expected, publication_micros, first_seen_micros, \
+                 pinned_sha256, pinned_sha512, pinned_size, content_key) \
+                 SELECT id, 0, ecosystem, name, version, filename, upstream_url, expected, \
+                 publication_micros, first_seen_micros, pinned_sha256, pinned_sha512, \
+                 pinned_size, content_key FROM artifact_references_v4",
+                "DROP TABLE artifact_references_v4",
+                "DROP TABLE projects_v4",
+            ] {
                 transaction.execute(statement, ()).await?;
             }
             transaction
@@ -362,98 +387,181 @@ mod tests {
         );
     }
 
-    /// A Slice-1 database has no registry identity on its package rows. The safe
-    /// upgrade invalidates those ambiguous rows while retaining the blocklist and
-    /// content records; a later selected-registry fetch repopulates them.
+    /// The tables v0.1.0 (version 4) and v0.2.x (version 5) wrote, copied from
+    /// `git show 4af6432:src/store/schema.rs` and `8d9f5e3^:src/store/schema.rs`:
+    /// no `registry_id`, keyed by `(ecosystem, name)`. Version 5 adds only the
+    /// `content_key` index.
+    const OLD_DDL: &str = "\
+CREATE TABLE schema_meta (id INTEGER PRIMARY KEY CHECK (id = 1), \
+    schema_version INTEGER NOT NULL, engine_version TEXT NOT NULL);
+CREATE TABLE blocklist (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, \
+    generated_at_micros INTEGER NOT NULL, expires_at_micros INTEGER NOT NULL, \
+    snapshot BLOB NOT NULL);
+CREATE TABLE projects (ecosystem TEXT NOT NULL, name TEXT NOT NULL, payload BLOB NOT NULL, \
+    etag TEXT, last_modified TEXT, validated_at_micros INTEGER NOT NULL, \
+    fetched_at_micros INTEGER NOT NULL, generation INTEGER NOT NULL, \
+    digest_generation INTEGER NOT NULL, PRIMARY KEY (ecosystem, name));
+CREATE TABLE artifact_references (id BLOB PRIMARY KEY, ecosystem TEXT NOT NULL, \
+    name TEXT NOT NULL, version TEXT NOT NULL, \
+    filename TEXT NOT NULL CHECK (length(filename) > 0), upstream_url TEXT NOT NULL, \
+    expected TEXT NOT NULL, publication_micros INTEGER, first_seen_micros INTEGER, \
+    pinned_sha256 BLOB, pinned_sha512 BLOB, pinned_size INTEGER, content_key BLOB);
+CREATE INDEX artifact_references_by_project ON artifact_references (ecosystem, name);
+CREATE TABLE content (key BLOB PRIMARY KEY, sha512 BLOB NOT NULL, size INTEGER NOT NULL, \
+    created_micros INTEGER NOT NULL, accessed_micros INTEGER NOT NULL);
+";
+    const OLD_CONTENT_INDEX: &str =
+        "CREATE INDEX artifact_references_by_content ON artifact_references (content_key);";
+
+    async fn text_column(connection: &Connection, sql: &str) -> Vec<Vec<String>> {
+        let mut rows = connection.query(sql, ()).await.expect("the query");
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.expect("a row") {
+            let mut cells = Vec::new();
+            for i in 0..row.column_count() {
+                cells.push(format!("{:?}", row.get_value(i).expect("a value")));
+            }
+            out.push(cells);
+        }
+        out
+    }
+
+    /// A 0.1.0 (version 4) or 0.2.x (version 5) database upgrades in place and keeps
+    /// every pin and first-seen time, now under registry 0; the blocklist and content
+    /// rows are kept too.
     #[tokio::test]
-    async fn a_version_4_database_invalidates_unscoped_package_rows() {
-        let dir = tempfile::tempdir().expect("a temporary directory");
-        let path = dir.path().join("firewall.db");
-
-        let content_index = "CREATE INDEX IF NOT EXISTS artifact_references_by_content\n    \
-                             ON artifact_references (content_key);\n";
-        let version_4 = DDL
-            .replace(content_index, "")
-            .replace("    registry_id INTEGER NOT NULL DEFAULT 0,\n", "")
-            .replace(
-                "PRIMARY KEY (registry_id, ecosystem, name)",
-                "PRIMARY KEY (ecosystem, name)",
-            )
-            .replace(
-                "ON artifact_references (registry_id, ecosystem, name)",
-                "ON artifact_references (ecosystem, name)",
-            );
-        assert_ne!(
-            version_4, DDL,
-            "the fixture lacks exactly the version 5 index"
-        );
-
-        let mut connection = open(&path).await;
-        connection
-            .execute_batch(&version_4)
-            .await
-            .expect("v0.1.0's tables");
-        for statement in [
-            "INSERT INTO schema_meta (id, schema_version, engine_version) VALUES (1, 4, '0.7.2')",
-            "INSERT INTO artifact_references (id, ecosystem, name, version, filename, \
-             upstream_url, expected, first_seen_micros, pinned_sha256, pinned_size) \
-             VALUES (x'01', 'npm', 'widget', '1.0.0', 'widget-1.0.0.tgz', \
-             'https://registry.npmjs.org/widget/-/widget-1.0.0.tgz', '[]', 1234, x'abcd', 7)",
-            "INSERT INTO projects (ecosystem, name, payload, validated_at_micros, fetched_at_micros, generation, digest_generation) VALUES ('npm', 'widget', x'01', 1234, 1234, 1, 1)",
-            "INSERT INTO blocklist (id, revision, generated_at_micros, expires_at_micros, snapshot) VALUES (1, 7, 1, 2, x'42')",
-        ] {
+    async fn versions_4_and_5_upgrade_keeping_pins_and_first_seen_times() {
+        for version in [4, 5] {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let mut connection = open(&dir.path().join("firewall.db")).await;
             connection
-                .execute(statement, ())
+                .execute_batch(OLD_DDL)
                 .await
-                .expect("v0.1.0's rows");
-        }
+                .expect("the old tables");
+            if version == 5 {
+                connection
+                    .execute(OLD_CONTENT_INDEX, ())
+                    .await
+                    .expect("version 5's index");
+            }
+            for statement in [
+                format!("INSERT INTO schema_meta VALUES (1, {version}, '0.7.2')"),
+                "INSERT INTO artifact_references (id, ecosystem, name, version, filename, \
+                 upstream_url, expected, publication_micros, first_seen_micros, pinned_sha256, \
+                 pinned_sha512, pinned_size, content_key) VALUES (x'01', 'npm', 'widget', \
+                 '1.0.0', 'widget-1.0.0.tgz', 'https://registry.npmjs.org/w.tgz', '[]', 99, 1234, \
+                 x'abcd', x'ef01', 7, x'c0')"
+                    .to_owned(),
+                "INSERT INTO artifact_references (id, ecosystem, name, version, filename, \
+                 upstream_url, expected) VALUES (x'02', 'pypi', 'gadget', '2.0', 'g.whl', \
+                 'https://files.pythonhosted.org/g.whl', '[]')"
+                    .to_owned(),
+                "INSERT INTO projects VALUES ('npm', 'widget', x'01', 'e1', 'lm', 11, 12, 3, 4)"
+                    .to_owned(),
+                "INSERT INTO blocklist VALUES (1, 7, 1, 2, x'42')".to_owned(),
+                "INSERT INTO content VALUES (x'c0', x'ef01', 7, 5, 6)".to_owned(),
+            ] {
+                connection.execute(&statement, ()).await.expect("old rows");
+            }
 
-        ensure(&mut connection)
-            .await
-            .expect("version 4 is upgraded");
+            ensure(&mut connection).await.expect("the upgrade");
 
-        let mut rows = connection
-            .query("SELECT schema_version FROM schema_meta WHERE id = 1", ())
-            .await
-            .expect("the schema row");
-        let row = rows.next().await.expect("a row").expect("exactly one row");
-        assert_eq!(
-            row.get_value(0).expect("a value").as_integer().copied(),
-            Some(SCHEMA_VERSION)
-        );
-        drop(rows);
-
-        for table in ["projects", "artifact_references"] {
-            let mut rows = connection
-                .query(&format!("SELECT count(*) FROM {table}"), ())
-                .await
-                .expect("the package table");
-            let row = rows.next().await.expect("count row").expect("one row");
-            assert_eq!(row.get_value(0).unwrap().as_integer().copied(), Some(0));
-        }
-        let mut rows = connection
-            .query("SELECT revision, snapshot FROM blocklist WHERE id = 1", ())
-            .await
-            .expect("preserved blocklist");
-        let row = rows.next().await.expect("blocklist row").expect("one row");
-        assert_eq!(row.get_value(0).unwrap().as_integer().copied(), Some(7));
-        assert_eq!(
-            row.get_value(1).unwrap().as_blob().cloned(),
-            Some(vec![0x42])
-        );
-        drop(rows);
-
-        let mut rows = connection
-            .query(
-                "SELECT name FROM sqlite_schema WHERE name = 'artifact_references_by_content'",
-                (),
+            let meta = text_column(&connection, "SELECT schema_version FROM schema_meta").await;
+            assert_eq!(meta, [[format!("Integer({SCHEMA_VERSION})")]], "v{version}");
+            let refs = text_column(
+                &connection,
+                "SELECT id, registry_id, ecosystem, name, version, filename, upstream_url, \
+                 expected, publication_micros, first_seen_micros, pinned_sha256, pinned_sha512, \
+                 pinned_size, content_key FROM artifact_references ORDER BY id",
             )
-            .await
-            .expect("the schema listing");
-        assert!(
-            rows.next().await.expect("a row").is_some(),
-            "and the index version 5 adds is there"
-        );
+            .await;
+            assert_eq!(refs.len(), 2, "v{version}: both references kept");
+            assert_eq!(
+                refs[0],
+                [
+                    "Blob([1])",
+                    "Integer(0)",
+                    "Text(\"npm\")",
+                    "Text(\"widget\")",
+                    "Text(\"1.0.0\")",
+                    "Text(\"widget-1.0.0.tgz\")",
+                    "Text(\"https://registry.npmjs.org/w.tgz\")",
+                    "Text(\"[]\")",
+                    "Integer(99)",
+                    "Integer(1234)",
+                    "Blob([171, 205])",
+                    "Blob([239, 1])",
+                    "Integer(7)",
+                    "Blob([192])",
+                ],
+                "v{version}: the pinned reference is intact under registry 0"
+            );
+            assert_eq!(refs[1][1], "Integer(0)");
+            assert_eq!(refs[1][9], "Null", "an unseen reference stays unseen");
+            let projects = text_column(
+                &connection,
+                "SELECT registry_id, ecosystem, name, payload, etag, last_modified, \
+                 validated_at_micros, fetched_at_micros, generation, digest_generation \
+                 FROM projects",
+            )
+            .await;
+            assert_eq!(
+                projects,
+                [[
+                    "Integer(0)",
+                    "Text(\"npm\")",
+                    "Text(\"widget\")",
+                    "Blob([1])",
+                    "Text(\"e1\")",
+                    "Text(\"lm\")",
+                    "Integer(11)",
+                    "Integer(12)",
+                    "Integer(3)",
+                    "Integer(4)",
+                ]],
+                "v{version}: the project snapshot is kept"
+            );
+            assert_eq!(
+                text_column(&connection, "SELECT revision, snapshot FROM blocklist").await,
+                [["Integer(7)", "Blob([66])"]]
+            );
+            assert_eq!(
+                text_column(&connection, "SELECT count(*) FROM content").await,
+                [["Integer(1)"]]
+            );
+            let indexes = text_column(
+                &connection,
+                "SELECT name FROM sqlite_schema WHERE type = 'index' \
+                 AND name LIKE 'artifact_references_by_%' ORDER BY name",
+            )
+            .await;
+            assert_eq!(
+                indexes,
+                [
+                    ["Text(\"artifact_references_by_content\")"],
+                    ["Text(\"artifact_references_by_project\")"]
+                ],
+                "v{version}: the current indexes exist once"
+            );
+            assert_eq!(
+                text_column(
+                    &connection,
+                    "SELECT name FROM sqlite_schema WHERE name LIKE '%old%'"
+                )
+                .await,
+                Vec::<Vec<String>>::new(),
+                "v{version}: no staging table is left"
+            );
+            // A second open is a no-op, and the registry-0 key now takes new rows.
+            ensure(&mut connection).await.expect("reopen");
+            connection
+                .execute(
+                    "INSERT INTO projects VALUES (1, 'npm', 'widget', x'02', NULL, NULL, 1, 1, 1, 1)",
+                    (),
+                )
+                .await
+                .expect("the new primary key admits another registry");
+        }
     }
 
     /// Eviction clears one content key's mappings per evicted object, so that

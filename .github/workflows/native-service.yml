@@ -12,6 +12,9 @@ name: Native service
 #   tools            native Cargo, Go, NuGet and RubyGems clients against the firewall on each OS
 #   tools-linux      the Maven and Conan pinned client images and the podman OCI engine (Linux only: those clients run in images)
 #   docker-engine    Docker Engine 29.9.2 pinned, daemon pull through tests/oci_native.rs
+#   docker-desktop-macos / docker-desktop-windows  Docker Desktop 4.97.0 (244584) installed from the official installer on the hosted macos-26 and
+#                    windows-2025 runners (WSL 2 backend), daemon pull through tests/oci_native.rs; they fail with the runner's evidence when Desktop cannot start
+#   docker-engine-systemd  the same pinned Engine as a root overlay2 daemon under systemd inside a privileged container (tests/e2e/native/systemd-engine.sh)
 
 on:
   workflow_call:
@@ -35,6 +38,9 @@ env:
   PIN_RUBY: "3.4.11"
   PIN_RUBYGEMS: "3.6.9"
   PIN_DOCKER_ENGINE: "29.9.2"
+  PIN_DOCKER_DESKTOP: "Docker Desktop 4.97.0 (244584)"
+  # The socat image of the Desktop lanes' forwarders (linux/amd64 and linux/arm64), pinned by index digest.
+  PIN_DESKTOP_FORWARDER: alpine/socat@sha256:c95c67c1b4860a195bb2ea1351cb8388e1ec1bf4636633ccac7e0d19661ed5fe
 
 jobs:
   service-linux:
@@ -658,3 +664,98 @@ jobs:
           cargo test --locked --test oci_native -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/docker-engine.log"
           grep -q "DOCKER ENGINE WITNESS: version $PIN_DOCKER_ENGINE" "$RUNNER_TEMP/docker-engine.log"
           if grep -q "SKIPPED" "$RUNNER_TEMP/docker-engine.log"; then echo "the Docker lane did NOT run"; exit 1; fi
+
+  # Row 25, systemd-in-container (drift D12, decision D35): a ROOT Docker Engine daemon on overlay2, managed by systemd as PID 1 of a
+  # privileged container with the runner's network, not the user-namespace vfs daemon of the local witness.
+  docker-engine-systemd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt
+          cargo --version
+      - name: Boot the systemd container and install the pinned Docker Engine in it
+        run: tests/e2e/native/systemd-engine.sh up
+      - name: Witness the systemd container's daemon (systemd version, overlay2, root, route)
+        run: |
+          tests/e2e/native/systemd-engine.sh witness 2>&1 | tee "$RUNNER_TEMP/systemd-engine-witness.log"
+          grep -q "^SYSTEMD ENGINE WITNESS: systemd [0-9]*, pid1 systemd, engine $PIN_DOCKER_ENGINE, storage overlay2, rootless false, route host-network loopback$" "$RUNNER_TEMP/systemd-engine-witness.log"
+      - name: Docker Engine daemon pull through the firewall (systemd container daemon)
+        env:
+          PROBATION_OCI_ENGINE: docker
+        run: |
+          cargo test --locked --test oci_native -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/systemd-engine-oci.log"
+          if grep -q "SKIPPED" "$RUNNER_TEMP/systemd-engine-oci.log"; then echo "the systemd Docker lane did NOT run"; exit 1; fi
+          grep -q "DOCKER ENGINE WITNESS: version $PIN_DOCKER_ENGINE" "$RUNNER_TEMP/systemd-engine-oci.log"
+          grep -q "^test result: ok. 6 passed" "$RUNNER_TEMP/systemd-engine-oci.log"
+          echo "SYSTEMD ENGINE ADMISSION: the daemon of the systemd container pulled through the firewall, 6 oci_native tests passed"
+
+  # Drift D12 (Docker Desktop half), decision D39: Docker Desktop 4.97.0 (244584) on a GitHub-hosted runner, not a user-provisioned one. A runner
+  # that cannot start Desktop (no nested virtualization, no WSL 2) FAILS this job and the log holds the reason.
+  docker-desktop-macos:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt
+          cargo --version
+      - name: Install and start Docker Desktop (macOS)
+        run: tests/e2e/native/docker-desktop.sh install
+      - name: Witness Docker Desktop (macOS)
+        run: |
+          tests/e2e/native/docker-desktop.sh witness 2>&1 | tee "$RUNNER_TEMP/docker-desktop-witness.log"
+          grep -q "^DOCKER DESKTOP WITNESS: $PIN_DOCKER_DESKTOP, runner macOS " "$RUNNER_TEMP/docker-desktop-witness.log"
+      - name: Docker Desktop daemon pull through the firewall (macOS)
+        env:
+          PROBATION_OCI_ENGINE: desktop
+          PROBATION_OCI_DESKTOP_FORWARDER: ${{ env.PIN_DESKTOP_FORWARDER }}
+        run: |
+          cargo test --locked --test oci_native -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/docker-desktop-oci.log"
+          if grep -q "SKIPPED" "$RUNNER_TEMP/docker-desktop-oci.log"; then echo "the Docker Desktop lane did NOT run"; exit 1; fi
+          grep -q "DOCKER DESKTOP WITNESS: platform $PIN_DOCKER_DESKTOP," "$RUNNER_TEMP/docker-desktop-oci.log"
+          grep -q "DOCKER DESKTOP ROUTE: daemon 127.0.0.1:[0-9]* -> forwarder .* -> host.docker.internal:[0-9]* -> the firewall$" "$RUNNER_TEMP/docker-desktop-oci.log"
+          grep -q "DOCKER DESKTOP ROUTE: daemon 127.0.0.1:[0-9]* -> forwarder .* -> host.docker.internal:[0-9]* -> the registry origin$" "$RUNNER_TEMP/docker-desktop-oci.log"
+          grep -q "DOCKER DESKTOP ROUTE: daemon 127.0.0.1:[0-9]* -> forwarder .* -> host.docker.internal:[0-9]* -> the storage host$" "$RUNNER_TEMP/docker-desktop-oci.log"
+          grep -q "^test result: ok. 6 passed" "$RUNNER_TEMP/docker-desktop-oci.log"
+          echo "DOCKER DESKTOP ADMISSION: the daemon of $PIN_DOCKER_DESKTOP pulled through the firewall, 6 oci_native tests passed"
+
+  # Drift D12 (Docker Desktop half), decision D39: Docker Desktop 4.97.0 (244584) on a GitHub-hosted runner, not a user-provisioned one. A runner
+  # that cannot start Desktop (no nested virtualization, no WSL 2) FAILS this job and the log holds the reason.
+  docker-desktop-windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt
+          cargo --version
+      - name: Install and start Docker Desktop (Windows)
+        run: tests/e2e/native/docker-desktop.sh install
+      - name: Witness Docker Desktop (Windows)
+        run: |
+          tests/e2e/native/docker-desktop.sh witness 2>&1 | tee "$RUNNER_TEMP/docker-desktop-witness.log"
+          grep -q "^DOCKER DESKTOP WITNESS: $PIN_DOCKER_DESKTOP, runner Windows " "$RUNNER_TEMP/docker-desktop-witness.log"
+      - name: Docker Desktop daemon pull through the firewall (Windows)
+        env:
+          PROBATION_OCI_ENGINE: desktop
+          PROBATION_OCI_DESKTOP_FORWARDER: ${{ env.PIN_DESKTOP_FORWARDER }}
+        run: |
+          cargo test --locked --test oci_native -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/docker-desktop-oci.log"
+          if grep -q "SKIPPED" "$RUNNER_TEMP/docker-desktop-oci.log"; then echo "the Docker Desktop lane did NOT run"; exit 1; fi
+          grep -q "DOCKER DESKTOP WITNESS: platform $PIN_DOCKER_DESKTOP," "$RUNNER_TEMP/docker-desktop-oci.log"
+          grep -q "DOCKER DESKTOP ROUTE: daemon 127.0.0.1:[0-9]* -> forwarder .* -> host.docker.internal:[0-9]* -> the firewall$" "$RUNNER_TEMP/docker-desktop-oci.log"
+          grep -q "DOCKER DESKTOP ROUTE: daemon 127.0.0.1:[0-9]* -> forwarder .* -> host.docker.internal:[0-9]* -> the registry origin$" "$RUNNER_TEMP/docker-desktop-oci.log"
+          grep -q "DOCKER DESKTOP ROUTE: daemon 127.0.0.1:[0-9]* -> forwarder .* -> host.docker.internal:[0-9]* -> the storage host$" "$RUNNER_TEMP/docker-desktop-oci.log"
+          grep -q "^test result: ok. 6 passed" "$RUNNER_TEMP/docker-desktop-oci.log"
+          echo "DOCKER DESKTOP ADMISSION: the daemon of $PIN_DOCKER_DESKTOP pulled through the firewall, 6 oci_native tests passed"

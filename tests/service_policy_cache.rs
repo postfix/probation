@@ -614,6 +614,213 @@ fn reset_revision_floor_command_leaves_the_marker_and_requires_service_policy() 
     );
 }
 
+// ---- LS-F8 digest properties, legacy envelope, running-enforcer marker, audit line ----
+
+/// The snapshot as JSON text with every object's keys in reverse order and whitespace between
+/// every token: the same parsed values, a different byte sequence.
+fn scrambled(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<_> = map.keys().collect();
+            keys.reverse();
+            let members: Vec<String> = keys
+                .into_iter()
+                .map(|key| format!("\n  \"{key}\" :\t{}", scrambled(&map[key])))
+                .collect();
+            format!("{{{} }}", members.join(" ,"))
+        }
+        serde_json::Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(scrambled).collect();
+            format!("[ {} ]", items.join(" , "))
+        }
+        other => other.to_string(),
+    }
+}
+
+fn with_exceptions(names: &[&str]) -> ServicePolicySnapshot {
+    let mut value = at_revision(5);
+    value.layers[1].layer.exceptions = names
+        .iter()
+        .map(|name| exception((*name).to_owned()))
+        .collect();
+    value
+}
+
+#[test]
+fn digest_independent_of_json_key_order_and_whitespace() {
+    let original = with_exceptions(&["alpha", "beta"]);
+    let text = scrambled(&serde_json::to_value(&original).unwrap());
+    assert_ne!(text, serde_json::to_string(&original).unwrap());
+    let reparsed: ServicePolicySnapshot = serde_json::from_str(&text).unwrap();
+    assert_eq!(reparsed, original);
+    assert_eq!(reparsed.policy_digest(), original.policy_digest());
+}
+
+#[test]
+fn digest_changes_when_rule_order_changes() {
+    assert_ne!(
+        with_exceptions(&["alpha", "beta"]).policy_digest(),
+        with_exceptions(&["beta", "alpha"]).policy_digest(),
+        "rule order is policy"
+    );
+}
+
+#[test]
+fn digest_distinguishes_unicode_normalisation_forms() {
+    let composed = with_exceptions(&["caf\u{e9}"]);
+    let decomposed = with_exceptions(&["cafe\u{301}"]);
+    assert_ne!(composed.policy_digest(), decomposed.policy_digest());
+    assert_eq!(
+        composed.policy_digest(),
+        with_exceptions(&["caf\u{e9}"]).policy_digest()
+    );
+}
+
+#[tokio::test]
+async fn activation_envelope_without_active_revision_loads() {
+    let (server, config, dir, policy) = with_floor(5).await;
+    drop(policy);
+    // An envelope written before the floor field existed carries no `floor` member.
+    let file = dir.path().join("service-policy.json");
+    let mut envelope: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert!(envelope.as_object_mut().unwrap().remove("floor").is_some());
+    std::fs::write(&file, serde_json::to_vec(&envelope).unwrap()).unwrap();
+    let policy = ServicePolicy::load(&config, dir.path());
+    assert_eq!(policy.snapshot().unwrap().revision, 5, "it loads");
+    serve(&server, &at_revision(3)).await;
+    policy.sync_once().await.unwrap();
+    assert_eq!(
+        policy.snapshot().unwrap().revision,
+        3,
+        "no floor: the first valid snapshot activates"
+    );
+    serve(&server, &at_revision(2)).await;
+    assert!(policy.sync_once().await.is_err(), "and sets the floor");
+}
+
+#[tokio::test]
+async fn reset_revision_floor_marker_consumed_by_running_enforcer() {
+    let (server, config, dir, policy) = with_floor(5).await;
+    // The enforcer keeps running: its in-memory floor is not reloaded from disk.
+    ServicePolicy::reset_revision_floor(&config, dir.path()).unwrap();
+    assert!(dir.path().join("revision-floor-reset").exists());
+    serve(&server, &at_revision(2)).await;
+    policy.sync_once().await.unwrap();
+    assert_eq!(policy.snapshot().unwrap().revision, 2);
+    assert!(
+        !dir.path().join("revision-floor-reset").exists(),
+        "the marker is consumed"
+    );
+    serve(&server, &at_revision(1)).await;
+    assert!(
+        policy.sync_once().await.is_err(),
+        "the next valid snapshot set the new floor"
+    );
+}
+
+/// What `tracing` writes in this test binary. The subscriber is global: a scoped one would be
+/// bypassed once another test's event cached its callsite as disabled.
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Captured {
+        self.clone()
+    }
+}
+
+impl Captured {
+    fn install() -> Captured {
+        static CAPTURED: std::sync::OnceLock<Captured> = std::sync::OnceLock::new();
+        CAPTURED
+            .get_or_init(|| {
+                let captured = Captured::default();
+                let _ = tracing::subscriber::set_global_default(
+                    tracing_subscriber::fmt()
+                        .with_writer(captured.clone())
+                        .with_max_level(tracing::Level::WARN)
+                        .finish(),
+                );
+                captured
+            })
+            .clone()
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+#[tokio::test]
+async fn floor_failure_alert_names_the_reset_command() {
+    let captured = Captured::install();
+    let (server, _config, _dir, policy) = with_floor(5).await;
+    serve(&server, &at_revision(4)).await;
+    assert!(policy.sync_once().await.is_err());
+    let text = captured.text();
+    assert!(text.contains("revision floor"), "{text}");
+    assert!(
+        text.contains("probation reset-revision-floor --config"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn reset_revision_floor_command_writes_an_audit_line() {
+    let (_server, mut config, dir, policy) = with_floor(5).await;
+    drop(policy);
+    // The command's configuration names https://policy.example.test; re-bind the saved
+    // envelope to it so the command finds the floor of revision 5.
+    config.server_url = "https://policy.example.test".parse().unwrap();
+    let file = dir.path().join("service-policy.json");
+    let mut envelope: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    envelope["binding"]["server"] = config.server_url.to_string().into();
+    std::fs::write(&file, serde_json::to_vec(&envelope).unwrap()).unwrap();
+    let key = dir.path().join("service.key");
+    std::fs::write(&key, "prb_01234567890123456789012345678901").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let toml = format!(
+        "data_dir = {:?}\n{}\n[service_policy]\nserver_url = \"https://policy.example.test\"\nservice_key_file = {:?}\n",
+        dir.path(),
+        include_str!("../config.sample.toml")
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("data_dir"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        key
+    );
+    let path = dir.path().join("probation.toml");
+    std::fs::write(&path, toml).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_probation"))
+        .args(["reset-revision-floor", "--config"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let audit = stdout
+        .lines()
+        .find(|line| line.contains("revision floor reset by the operator command"))
+        .unwrap_or_else(|| panic!("no audit line in:\n{stdout}"));
+    assert!(audit.contains("\"previous_floor\":5"), "{audit}");
+    assert!(audit.contains("\"account\":\""), "{audit}");
+    assert!(audit.contains("\"timestamp\""), "{audit}");
+}
+
 // ---- LS-F7 bounds on the policy snapshot ----
 
 /// Each case builds a snapshot just over one bound; at the limit it must activate.

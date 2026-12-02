@@ -1,7 +1,10 @@
-// Every fake upstream in one stdlib-only Node process: npm, PyPI, OSV, the leaked-
-// password range API and the OIDC IdP, on https :443 under their real names (compose
-// gives this container those names as network aliases on the public-range e2e network).
-// Plain http :8080 is the control API the harness sets their state through:
+// Every fake upstream in one stdlib-only Node process: the package registries (npm, PyPI,
+// RubyGems, Cargo, Go, NuGet, Maven, Conan, OCI), OSV, the leaked-password range API, the
+// OIDC IdP, the SIEM sink and the certificate issuers with OCSP. They serve https :443
+// (E2E_HTTPS_PORT overrides) under their real names, the `hosts` map below says which name
+// is which fake (compose gives this container those names as network aliases on the
+// public-range e2e network). Plain http :8080 (E2E_CONTROL_PORT overrides) is the control
+// API the harness sets their state through:
 //
 //   POST /reset                       seed state back, faults and logs cleared
 //   GET  /log?host=                   every request served: {at, host, method, path, status, fault}

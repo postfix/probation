@@ -4,7 +4,11 @@
 // node tests/e2e/native/harness-engine.test.mjs
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { resolverFor } from "../harness/stack.mjs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CA_MIN_REMAINING_SECONDS, caFixtureStaleReason, certExpiresWithin, resolverFor } from "../harness/stack.mjs";
 
 assert.equal(resolverFor({ versionText: "podman version 5.4.2", net: "11.220.0" }), "11.220.0.1");
 assert.equal(resolverFor({ versionText: "Docker version 28.0.4, build b8034c0", net: "11.220.0" }), "127.0.0.11");
@@ -20,4 +24,22 @@ const connections = Number(/worker_connections\s+(\d+);/.exec(conf)?.[1]);
 assert.ok(connections >= 4096, `worker_connections ${connections} must be at least 4096`);
 assert.ok(Number(/worker_rlimit_nofile\s+(\d+);/.exec(conf)?.[1]) >= 2 * connections, "worker_rlimit_nofile must be at least twice worker_connections");
 assert.match(conf, /^error_log\s+\/dev\/stderr\s+(warn|notice|info|debug);/m, "error_log must reach stderr at warn or lower");
+
+// make-ca.sh issues 7-day certificates; a kept work directory must not reuse expired (or soon expiring) ones.
+const fresh = { exists: true, stamp: "abc", sourceHash: "abc", expiring: false };
+assert.equal(caFixtureStaleReason(fresh), null, "a present, current, unexpired CA is reused");
+assert.match(caFixtureStaleReason({ ...fresh, exists: false }), /missing/);
+assert.match(caFixtureStaleReason({ ...fresh, stamp: "old" }), /make-ca\.sh changed/);
+assert.match(caFixtureStaleReason({ ...fresh, expiring: true }), /expir/);
+assert.ok(CA_MIN_REMAINING_SECONDS >= 3 * 3600, "the margin covers the longest CI job (180 minutes)");
+// certExpiresWithin asks openssl about a real certificate: a 1-day certificate is fine for an hour, not for two days.
+const scratch = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "ca-expiry-"));
+try {
+  const made = spawnSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1",
+    "-subj", "/CN=expiry-probe", "-keyout", join(scratch, "k.pem"), "-out", join(scratch, "c.pem")], { encoding: "utf8" });
+  assert.equal(made.status, 0, made.stderr);
+  assert.equal(certExpiresWithin(join(scratch, "c.pem"), 3600), false);
+  assert.equal(certExpiresWithin(join(scratch, "c.pem"), 2 * 86400), true);
+  assert.equal(certExpiresWithin(join(scratch, "absent.pem"), 1), true, "an unreadable certificate counts as expiring");
+} finally { rmSync(scratch, { recursive: true, force: true }); }
 console.log("harness-engine.test: ok");

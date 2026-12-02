@@ -623,6 +623,56 @@ if grep -q "SKIPPED" "$RUNNER_TEMP/native-lifecycle.log"; then echo "a native li
 grep -q "^test result: ok. " "$RUNNER_TEMP/native-lifecycle.log"
 """
 pin_lane("service-linux", LIFECYCLE_STEP, LIFECYCLE_RUN, after=ROLLBACK_STEP, why="tests/native_lifecycle.rs prints SKIPPED where it cannot run")
+# Drift D12 / decision D35: the systemd-in-container Docker Engine lane. Each of its steps is pinned whole, in order, in the one job
+# docker-engine-systemd on ubuntu-24.04: a gutted witness, a dropped overlay2/rootless/route condition, a lowered pass count or a dropped SKIPPED gate
+# keeps the job green while the lane proves nothing.
+SYSTEMD_JOB = "docker-engine-systemd"
+need(((service.get("jobs") or {}).get(SYSTEMD_JOB) or {}).get("runs-on") == "ubuntu-24.04", f"native-service.yml job {SYSTEMD_JOB} must exist and run on ubuntu-24.04")
+SYSTEMD_UP_STEP = "Boot the systemd container and install the pinned Docker Engine in it"
+SYSTEMD_WITNESS_STEP = "Witness the systemd container's daemon (systemd version, overlay2, root, route)"
+SYSTEMD_WITNESS_RUN = """tests/e2e/native/systemd-engine.sh witness 2>&1 | tee "$RUNNER_TEMP/systemd-engine-witness.log"
+grep -q "^SYSTEMD ENGINE WITNESS: systemd [0-9]*, pid1 systemd, engine $PIN_DOCKER_ENGINE, storage overlay2, rootless false, route host-network loopback$" "$RUNNER_TEMP/systemd-engine-witness.log"
+"""
+SYSTEMD_OCI_STEP = "Docker Engine daemon pull through the firewall (systemd container daemon)"
+SYSTEMD_OCI_RUN = """cargo test --locked --test oci_native -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/systemd-engine-oci.log"
+if grep -q "SKIPPED" "$RUNNER_TEMP/systemd-engine-oci.log"; then echo "the systemd Docker lane did NOT run"; exit 1; fi
+grep -q "DOCKER ENGINE WITNESS: version $PIN_DOCKER_ENGINE" "$RUNNER_TEMP/systemd-engine-oci.log"
+grep -q "^test result: ok. 6 passed" "$RUNNER_TEMP/systemd-engine-oci.log"
+echo "SYSTEMD ENGINE ADMISSION: the daemon of the systemd container pulled through the firewall, 6 oci_native tests passed"
+"""
+pin_lane(SYSTEMD_JOB, SYSTEMD_UP_STEP, "tests/e2e/native/systemd-engine.sh up", why="the container, its systemd boot and the root overlay2 engine are built only here")
+pin_lane(SYSTEMD_JOB, SYSTEMD_WITNESS_STEP, SYSTEMD_WITNESS_RUN, after=SYSTEMD_UP_STEP, why="the witness line is the logged proof of the systemd version, overlay2, root daemon and route")
+pin_lane(SYSTEMD_JOB, SYSTEMD_OCI_STEP, SYSTEMD_OCI_RUN, extra={"env": {"PROBATION_OCI_ENGINE": "docker"}}, after=SYSTEMD_WITNESS_STEP,
+         why="the admission result: the container's daemon pulls through the firewall, and a SKIPPED lane or a lowered pass count must fail")
+
+# Drift D12 (Docker Desktop half) / decision D39: the Docker Desktop lanes on GitHub-hosted runners. Both jobs have exactly these steps, pinned whole
+# and in order; the installer, its checksum and the forwarder image are pinned in the workflow env and in docker-desktop.sh (checked below).
+DESKTOP_JOBS = {"docker-desktop-macos": ("macos-26", "macOS"), "docker-desktop-windows": ("windows-2025", "Windows")}
+for desktop_job, (desktop_runner, desktop_label) in DESKTOP_JOBS.items():
+    need(((service.get("jobs") or {}).get(desktop_job) or {}).get("runs-on") == desktop_runner, f"native-service.yml job {desktop_job} must exist and run on the hosted {desktop_runner} (no self-hosted runner)")
+    up_step = f"Install and start Docker Desktop ({desktop_label})"
+    witness_step = f"Witness Docker Desktop ({desktop_label})"
+    oci_step = f"Docker Desktop daemon pull through the firewall ({desktop_label})"
+    witness_run = f"""tests/e2e/native/docker-desktop.sh witness 2>&1 | tee "$RUNNER_TEMP/docker-desktop-witness.log"
+grep -q "^DOCKER DESKTOP WITNESS: $PIN_DOCKER_DESKTOP, runner {desktop_label} " "$RUNNER_TEMP/docker-desktop-witness.log"
+"""
+    route_grep = 'grep -q "DOCKER DESKTOP ROUTE: daemon 127.0.0.1:[0-9]* -> forwarder .* -> host.docker.internal:[0-9]* -> {what}$" "$RUNNER_TEMP/docker-desktop-oci.log"\n'
+    oci_run = """cargo test --locked --test oci_native -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/docker-desktop-oci.log"
+if grep -q "SKIPPED" "$RUNNER_TEMP/docker-desktop-oci.log"; then echo "the Docker Desktop lane did NOT run"; exit 1; fi
+grep -q "DOCKER DESKTOP WITNESS: platform $PIN_DOCKER_DESKTOP," "$RUNNER_TEMP/docker-desktop-oci.log"
+""" + "".join(route_grep.format(what=what) for what in ("the firewall", "the registry origin", "the storage host")) + """grep -q "^test result: ok. 6 passed" "$RUNNER_TEMP/docker-desktop-oci.log"
+echo "DOCKER DESKTOP ADMISSION: the daemon of $PIN_DOCKER_DESKTOP pulled through the firewall, 6 oci_native tests passed"
+"""
+    pin_lane(desktop_job, up_step, "tests/e2e/native/docker-desktop.sh install", why="the pinned installer, its checksum check, the start and the bounded wait for docker info run only here")
+    pin_lane(desktop_job, witness_step, witness_run, after=up_step, why="the witness line is the logged proof of the Desktop version and build, the installer hash and the bundled versions")
+    pin_lane(desktop_job, oci_step, oci_run, extra={"env": {"PROBATION_OCI_ENGINE": "desktop", "PROBATION_OCI_DESKTOP_FORWARDER": "${{ env.PIN_DESKTOP_FORWARDER }}"}}, after=witness_step,
+             why="the route and the admission result: the Desktop daemon pulls through the firewall, and a SKIPPED lane or a lowered pass count must fail")
+need((service.get("env") or {}).get("PIN_DOCKER_DESKTOP") == "Docker Desktop 4.97.0 (244584)", "native-service.yml env PIN_DOCKER_DESKTOP must be exactly `Docker Desktop 4.97.0 (244584)`")
+need(re.fullmatch(r"alpine/socat@sha256:[0-9a-f]{64}", str((service.get("env") or {}).get("PIN_DESKTOP_FORWARDER", ""))) is not None, "native-service.yml env PIN_DESKTOP_FORWARDER must be an alpine/socat image pinned by sha256 digest")
+desktop_script = (root / "tests/e2e/native/docker-desktop.sh").read_text(encoding="utf-8")
+for pinned in ("94e4ccec4a035b7dcdf67cfff0520d4b46ee873ae04b155abc0d22b333cc90ad", "2668273f82b342a058a28f9ab53ea7bddde10bb6d51307ce2ec54c2d36459744", "/244584/", 'PIN="4.97.0 (244584)"'):
+    need(pinned in desktop_script, f"docker-desktop.sh must pin {pinned}")
+
 # The Windows lifecycle step is the only run of the real SCM exit-75 case (a managed firewall pushed settings by a stand-in policy server, restarted
 # by the SCM) and of the ps1 upgrade rollback (a binary that validates and dies at start): it must run service-lifecycle-run.mjs once, system scope and
 # system directories (a real Probation service), with the scratch directory the certificate and the stand-in program are written under.

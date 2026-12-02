@@ -147,8 +147,8 @@ export const laneAddr = () => process.env.NATIVE_LANE_ADDR ?? "10.254.77.1";
 
 /// Makes `laneAddr()` a local address: nothing to do when a socket can already bind it;
 /// otherwise `ip addr add` (Linux, root or sudo), `ifconfig lo0 alias` (macOS, sudo) or
-/// `netsh` on the loopback pseudo-interface (Windows). Only Linux has run here (macOS and
-/// Windows are authored). Returns the undo.
+/// `netsh` on the loopback pseudo-interface (Windows). The native-client lanes run on all three OSes;
+/// the evidence does not record which assignment branch each lane took. See evidence/slice-31.md. Returns the undo.
 async function ensureLaneAddress() {
   const addr = laneAddr();
   const bindable = () => new Promise((resolve) => { const s = net.createServer(); s.once("error", () => resolve(false)); s.listen(0, addr, () => s.close(() => resolve(true))); });

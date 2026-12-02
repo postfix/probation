@@ -1,0 +1,17 @@
+# The container of the systemd-in-container Docker Engine lane (tests/e2e/native/systemd-engine.sh): Ubuntu 24.04 (pinned by digest, linux/amd64)
+# with systemd as PID 1. The pinned Docker Engine is installed into it at run time by docker-engine.sh (its archive is checked against a
+# recorded sha256 there), and runs as a root daemon in a transient systemd unit of this container.
+FROM docker.io/library/ubuntu:24.04@sha256:b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install --yes --no-install-recommends systemd systemd-sysv dbus sudo curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && systemctl mask getty.target console-getty.service systemd-logind.service systemd-resolved.service systemd-timesyncd.service apt-daily.timer apt-daily-upgrade.timer
+# overlay2 is demanded by name, so a host that cannot give it fails the daemon instead of falling back to vfs. The daemon makes no bridge and
+# touches no iptables: it shares the runner's network namespace (the lane runs the container with --network=host so that the firewall on the
+# runner's loopback is the daemon's route) and must not change the runner's networking.
+RUN mkdir -p /etc/docker \
+ && printf '%s\n' '{"storage-driver": "overlay2", "bridge": "none", "iptables": false, "ip6tables": false}' > /etc/docker/daemon.json
+STOPSIGNAL SIGRTMIN+3
+VOLUME ["/var/lib/docker"]
+CMD ["/sbin/init"]

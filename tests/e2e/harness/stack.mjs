@@ -21,6 +21,24 @@ export function gatewayLogProblem(text) {
     : null;
 }
 
+/// make-ca.sh issues 7-day certificates. A kept work directory is reused only while both certificates
+/// have at least this long left: twice the longest CI job (180 minutes), so no suite starts with a
+/// certificate that dies mid-run.
+export const CA_MIN_REMAINING_SECONDS = 6 * 3600;
+
+/// True when `openssl x509 -checkend` says the certificate expires within `seconds`, or cannot be read.
+export function certExpiresWithin(file, seconds) {
+  return spawnSync(process.env.OPENSSL ?? "openssl", ["x509", "-checkend", String(seconds), "-noout", "-in", file], { stdio: "ignore" }).status !== 0;
+}
+
+/// Why the kept CA must be made again, or null when it can be reused.
+export function caFixtureStaleReason({ exists, stamp, sourceHash, expiring }) {
+  if (!exists) return "ca.pem is missing";
+  if (stamp !== sourceHash) return "make-ca.sh changed";
+  if (expiring) return "a certificate expires within the margin";
+  return null;
+}
+
 const CORE = ["postgres", "gateway", "mail", "bridge"];
 const CLIENTS = ["client-npm", "client-pip", "client-uv", "client-twine", "client-ruby", "client-cargo", "client-go", "client-nuget", "client-maven", "client-conan", "client-oci"];
 const NIGHTLY_CLIENTS = [
@@ -235,8 +253,15 @@ export class Stack {
     const caScript = join(ROOT, "tests/e2e/fixtures/make-ca.sh");
     const stamp = join(this.work, "ca", "fixture-source.sha256");
     const sourceHash = createHash("sha256").update(readFileSync(caScript)).digest("hex");
-    if (!existsSync(join(this.work, "ca", "ca.pem"))
-        || !existsSync(stamp) || readFileSync(stamp, "utf8").trim() !== sourceHash) {
+    const caPem = join(this.work, "ca", "ca.pem");
+    const exists = existsSync(caPem);
+    const stale = caFixtureStaleReason({
+      exists,
+      stamp: existsSync(stamp) ? readFileSync(stamp, "utf8").trim() : null,
+      sourceHash,
+      expiring: exists && [caPem, join(this.work, "tls", "cert.pem")].some((f) => certExpiresWithin(f, CA_MIN_REMAINING_SECONDS)),
+    });
+    if (stale) {
       const made = spawnSync("bash", [caScript, this.work], { stdio: "inherit" });
       expect(made.status === 0, "make-ca.sh failed");
       writeFileSync(stamp, `${sourceHash}\n`);

@@ -496,8 +496,9 @@ pub struct FirewallRow {
 }
 
 /// Every registered firewall, live ones first, by name, with its health (C69):
-/// unhealthy after 3 × its reported period with no check-in, or when it reports npm,
-/// PyPI or OSV unreachable.
+/// unhealthy after 3 × its reported period with no check-in, or when it reports any of
+/// the nine families' upstreams (npm, PyPI, RubyGems, Cargo, Go, NuGet, Maven, Conan, OCI) or OSV
+/// unreachable.
 pub async fn firewalls(pool: &PgPool) -> Result<Vec<FirewallRow>, sqlx::Error> {
     type Row = (i32, String, bool, Option<i64>, Option<serde_json::Value>);
     let rows: Vec<Row> = sqlx::query_as(
@@ -542,9 +543,18 @@ fn health(retired: bool, since: Option<i64>, report: Option<&FirewallReport>) ->
         return (false, "Unhealthy: missed 3 check-ins".to_owned());
     }
     let upstreams = report.status.upstreams;
+    // The seven newer families are absent from an older firewall's report: unknown, not failing.
+    let newer = |reach: Option<Reachability>| reach.unwrap_or(Reachability::Ok);
     let down: Vec<&str> = [
         (upstreams.npm, "npm"),
         (upstreams.pypi, "PyPI"),
+        (newer(upstreams.rubygems), "RubyGems"),
+        (newer(upstreams.cargo), "Cargo"),
+        (newer(upstreams.go), "Go"),
+        (newer(upstreams.nuget), "NuGet"),
+        (newer(upstreams.maven), "Maven"),
+        (newer(upstreams.conan), "Conan"),
+        (newer(upstreams.oci), "OCI"),
         (upstreams.osv, "OSV"),
     ]
     .into_iter()
@@ -650,4 +660,91 @@ pub async fn rollouts(pool: &PgPool) -> Result<Vec<RolloutRow>, sqlx::Error> {
         });
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+    use probation_policy::api::{ReportStatus, Upstreams};
+
+    fn report(upstreams: Upstreams) -> FirewallReport {
+        FirewallReport {
+            settings_revision: 0,
+            last_apply_error: None,
+            status: ReportStatus { upstreams },
+            effective_period_seconds: 60,
+            version: "1".to_owned(),
+            failed_revision: None,
+            osv: None,
+        }
+    }
+
+    fn all_ok() -> Upstreams {
+        Upstreams {
+            npm: Reachability::Ok,
+            pypi: Reachability::Ok,
+            osv: Reachability::Ok,
+            rubygems: Some(Reachability::Ok),
+            cargo: Some(Reachability::Ok),
+            go: Some(Reachability::Ok),
+            nuget: Some(Reachability::Ok),
+            maven: Some(Reachability::Ok),
+            conan: Some(Reachability::Ok),
+            oci: Some(Reachability::Ok),
+        }
+    }
+
+    fn text(upstreams: Upstreams) -> (bool, String) {
+        health(false, Some(1), Some(&report(upstreams)))
+    }
+
+    #[test]
+    fn each_newer_family_unreachable_is_named_unhealthy() {
+        let down = Some(Reachability::Unreachable);
+        let cases: [(&str, fn(&mut Upstreams, Option<Reachability>)); 7] = [
+            ("RubyGems", |u, r| u.rubygems = r),
+            ("Cargo", |u, r| u.cargo = r),
+            ("Go", |u, r| u.go = r),
+            ("NuGet", |u, r| u.nuget = r),
+            ("Maven", |u, r| u.maven = r),
+            ("Conan", |u, r| u.conan = r),
+            ("OCI", |u, r| u.oci = r),
+        ];
+        for (name, set) in cases {
+            let mut upstreams = all_ok();
+            set(&mut upstreams, down);
+            assert_eq!(
+                text(upstreams),
+                (false, format!("Unhealthy: cannot reach {name}")),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn several_down_are_listed_in_one_text() {
+        let mut upstreams = all_ok();
+        upstreams.pypi = Reachability::Unreachable;
+        upstreams.maven = Some(Reachability::Unreachable);
+        upstreams.osv = Reachability::Unreachable;
+        assert_eq!(
+            text(upstreams),
+            (false, "Unhealthy: cannot reach PyPI, Maven, OSV".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_older_report_without_the_newer_fields_is_healthy() {
+        let upstreams = Upstreams {
+            rubygems: None,
+            cargo: None,
+            go: None,
+            nuget: None,
+            maven: None,
+            conan: None,
+            oci: None,
+            ..all_ok()
+        };
+        assert_eq!(text(upstreams), (true, "Healthy".to_owned()));
+    }
 }

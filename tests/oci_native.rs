@@ -8,6 +8,11 @@
 //! the daemon must be Docker Engine exactly 29.9.2 (not a podman front end), or the lane fails. The CI job that sets it installs
 //! the pinned engine (tests/e2e/native/docker-engine.sh, `.github/workflows/native-service.yml`). `docker pull 127.0.0.1:<port>/..`
 //! reaches the firewall over plain HTTP because the engine treats loopback registries as insecure by default.
+//!
+//! Docker Desktop lanes (macOS and Windows hosted runners, tests/e2e/native/docker-desktop.sh): `PROBATION_OCI_ENGINE=desktop` selects
+//! the same tests against Docker Desktop 4.97.0 (244584). The daemon is in a Linux VM, so one forwarder container per host port
+//! (`PROBATION_OCI_DESKTOP_FORWARDER`, an image of socat) listens on the VM's loopback and dials the host through
+//! `host.docker.internal`; the route is printed as `DOCKER DESKTOP ROUTE`.
 
 mod common;
 
@@ -30,8 +35,101 @@ const DAY: i64 = 86_400;
 /// The pinned Docker Engine of the native OCI lane (03-program-design.md, "Exact native test baseline").
 const DOCKER_ENGINE: &str = "29.9.2";
 
+/// The pinned Docker Desktop of the Desktop lanes, as `docker version` names the server platform.
+const DESKTOP_PLATFORM: &str = "Docker Desktop 4.97.0 (244584)";
+
+fn desktop_mode() -> bool {
+    std::env::var("PROBATION_OCI_ENGINE").is_ok_and(|value| value == "desktop")
+}
+
 fn docker_mode() -> bool {
-    std::env::var("PROBATION_OCI_ENGINE").is_ok_and(|value| value == "docker")
+    desktop_mode() || std::env::var("PROBATION_OCI_ENGINE").is_ok_and(|value| value == "docker")
+}
+
+/// The port of `http://host:port` or `host:port`.
+fn forward_port(address: &str) -> u16 {
+    address
+        .rsplit(':')
+        .next()
+        .and_then(|port| port.trim_end_matches('/').parse().ok())
+        .unwrap_or_else(|| panic!("no port in {address:?}"))
+}
+
+/// `docker run` arguments of the forwarder for one host port: in the VM's network namespace (`--network host`), listening on its
+/// loopback only, dialling the same port on the runner through `host.docker.internal`.
+fn forward_run_args(image: &str, name: &str, port: u16) -> Vec<String> {
+    [
+        "run",
+        "--detach",
+        "--rm",
+        "--name",
+        name,
+        "--network",
+        "host",
+        "--add-host",
+        "host.docker.internal:host-gateway",
+        image,
+        &format!("TCP-LISTEN:{port},fork,reuseaddr,bind=127.0.0.1"),
+        &format!("TCP:host.docker.internal:{port}"),
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+/// The forwarders of a Desktop lane; removed when the lane ends. Empty outside Desktop mode.
+#[derive(Default)]
+struct DesktopForward(Vec<String>);
+
+impl DesktopForward {
+    fn start(addresses: &[(&str, String)]) -> DesktopForward {
+        let mut forward = DesktopForward::default();
+        if !desktop_mode() {
+            return forward;
+        }
+        let image = std::env::var("PROBATION_OCI_DESKTOP_FORWARDER").expect(
+            "PROBATION_OCI_ENGINE=desktop needs PROBATION_OCI_DESKTOP_FORWARDER (a socat image)",
+        );
+        for (what, address) in addresses {
+            let port = forward_port(address);
+            let name = format!("probation-fwd-{port}");
+            let started = std::process::Command::new("docker")
+                .args(forward_run_args(&image, &name, port))
+                .output()
+                .expect("docker runs");
+            assert!(
+                started.status.success(),
+                "the forwarder for {what} did not start: {}",
+                String::from_utf8_lossy(&started.stderr)
+            );
+            forward.0.push(name.clone());
+            // Bounded wait inside the container until the forwarder listens on the VM's loopback.
+            let ready = std::process::Command::new("docker")
+                .args(["exec", &name, "sh", "-c"])
+                .arg(format!(
+                    "for i in $(seq 1 30); do nc -z 127.0.0.1 {port} && exit 0; sleep 1; done; exit 1"
+                ))
+                .output()
+                .expect("docker runs");
+            assert!(
+                ready.status.success(),
+                "the forwarder for {what} never listened on 127.0.0.1:{port} in the VM"
+            );
+            eprintln!(
+                "DOCKER DESKTOP ROUTE: daemon 127.0.0.1:{port} -> forwarder {name} (VM host network) -> host.docker.internal:{port} -> {what}"
+            );
+        }
+        forward
+    }
+}
+
+impl Drop for DesktopForward {
+    fn drop(&mut self) {
+        for name in &self.0 {
+            let _ = std::process::Command::new("docker")
+                .args(["rm", "--force", name])
+                .output();
+        }
+    }
 }
 
 /// `docker version` fields of the daemon this lane would use, or why there is none.
@@ -48,6 +146,16 @@ fn docker_server(format: &str) -> Result<String, String> {
 
 /// Docker mode: the daemon is Docker Engine at the pinned version, or the lane FAILS. Podman mode: skip loudly without podman.
 fn engine_ready() -> bool {
+    if desktop_mode() {
+        let platform = docker_server("{{.Server.Platform.Name}}").unwrap_or_else(|err| {
+            panic!("PROBATION_OCI_ENGINE=desktop but no Docker Desktop daemon answers: {err}")
+        });
+        assert_eq!(
+            platform, DESKTOP_PLATFORM,
+            "the pinned Docker Desktop is {DESKTOP_PLATFORM}; this daemon is {platform}"
+        );
+        return true;
+    }
     if docker_mode() {
         let version = docker_server("{{.Server.Version}}").unwrap_or_else(|err| {
             panic!("PROBATION_OCI_ENGINE=docker but no Docker Engine daemon answers: {err}")
@@ -265,6 +373,7 @@ struct Lane {
     _cleanup: Cleanup,
     scratch: tempfile::TempDir,
     old: String,
+    _forward: DesktopForward,
 }
 
 async fn lane() -> Lane {
@@ -327,6 +436,11 @@ async fn lane_with(blocked: &str) -> Lane {
     let clock = TestClock::at_rfc3339(NOW);
     let firewall =
         TestServer::start_with_upstream(config, clock.shared(), transport, origins).await;
+    let forward = DesktopForward::start(&[
+        ("the firewall", firewall.local_addr().to_string()),
+        ("the registry origin", registry_url.clone()),
+        ("the storage host", storage_url.clone()),
+    ]);
     // The engine's storage lives on disk beside the project, never in the RAM-backed temp directory.
     let base = scratch_base(std::env::var_os("PROBATION_OCI_RUNROOT"));
     std::fs::create_dir_all(&base).unwrap();
@@ -340,6 +454,7 @@ async fn lane_with(blocked: &str) -> Lane {
         _cleanup,
         scratch,
         old: digests[0].clone(),
+        _forward: forward,
     }
 }
 
@@ -611,6 +726,12 @@ fn the_docker_lane_runs_against_the_pinned_engine_daemon() {
         return;
     }
     assert!(engine_ready());
+    if desktop_mode() {
+        let record = docker_server("platform {{.Server.Platform.Name}}, engine {{.Server.Version}}, api {{.Server.APIVersion}}, os/arch {{.Server.Os}}/{{.Server.Arch}}").expect("the daemon answers");
+        eprintln!("DOCKER DESKTOP WITNESS: {record}");
+        assert!(record.contains(DESKTOP_PLATFORM), "{record}");
+        return;
+    }
     let record = docker_server("version {{.Server.Version}}, api {{.Server.APIVersion}}, platform {{.Server.Platform.Name}}, os/arch {{.Server.Os}}/{{.Server.Arch}}").expect("the daemon answers");
     eprintln!("DOCKER ENGINE WITNESS: {record}");
     assert!(
@@ -634,5 +755,32 @@ fn the_engine_storage_base_honours_a_short_override_and_keeps_the_default() {
     assert!(
         scratch_base(Some("".into())).ends_with(".probation-scratch/native-oci"),
         "an empty override is no override"
+    );
+}
+
+/// Docker Desktop's daemon runs in a Linux VM, so `127.0.0.1:<port>` in a pull reference is the VM's loopback, not the runner's. The Desktop
+/// lane starts one forwarder per host port inside the VM's network namespace: it listens on the VM's loopback (where the engine's
+/// loopback-is-insecure default applies) and dials the same port on the host through `host.docker.internal`.
+#[test]
+fn the_desktop_forwarder_listens_on_the_vm_loopback_and_dials_the_host_port() {
+    assert_eq!(forward_port("http://127.0.0.1:41234"), 41234);
+    assert_eq!(forward_port("127.0.0.1:8080"), 8080);
+    let args = forward_run_args("alpine/socat@sha256:abc", "probation-fwd-41234", 41234);
+    assert_eq!(
+        args,
+        [
+            "run",
+            "--detach",
+            "--rm",
+            "--name",
+            "probation-fwd-41234",
+            "--network",
+            "host",
+            "--add-host",
+            "host.docker.internal:host-gateway",
+            "alpine/socat@sha256:abc",
+            "TCP-LISTEN:41234,fork,reuseaddr,bind=127.0.0.1",
+            "TCP:host.docker.internal:41234",
+        ]
     );
 }

@@ -512,6 +512,29 @@ service_mutations = {
     "native-service: the credential-reads allowance used outside tools": swap("      - name: Install and start the pinned Docker Engine\n", "      - name: Windows and macOS credential-reads folder checks\n        if: ${{ !cancelled() }}\n"),
     "native-service: the credential-reads step runs nothing (echo ok) (security-5-3)": swap("cargo test --locked --lib --test credential_temp -- credential_temp key_acl --nocapture --test-threads=1 2>&1 | tee \"$RUNNER_TEMP/credential-temp.log\"", "echo ok"),
     "native-service: the Windows credential-reads pass count lowered (security-5-3)": swap('[ "$n" -ge 6 ]', '[ "$n" -ge 0 ]'),
+    # Drift D12 / D35: the systemd-in-container Docker Engine lane.
+    "native-service: the systemd lane's container step dropped (renamed)": swap('      - name: Boot the systemd container and install the pinned Docker Engine in it\n', "      - name: Boot\n"),
+    "native-service: the systemd lane's container step skipped by an if": swap('      - name: Boot the systemd container and install the pinned Docker Engine in it\n', '      - name: Boot the systemd container and install the pinned Docker Engine in it\n        if: false\\n'),
+    "native-service: the systemd lane runs on another runner image": swap("  docker-engine-systemd:\n    runs-on: ubuntu-24.04\n", "  docker-engine-systemd:\n    runs-on: ubuntu-22.04\n"),
+    "native-service: the systemd lane job removed (a second Docker lane stands in)": swap("  docker-engine-systemd:\n    runs-on: ubuntu-24.04\n", "  docker-engine-systemd-gone:\n    runs-on: ubuntu-24.04\n"),
+    "native-service: the systemd witness no longer requires overlay2": swap("engine $PIN_DOCKER_ENGINE, storage overlay2, rootless", "engine $PIN_DOCKER_ENGINE, storage [a-z0-9]*, rootless"),
+    "native-service: the systemd witness no longer requires a root (non-rootless) daemon": swap("storage overlay2, rootless false, route", "storage overlay2, rootless [a-z]*, route"),
+    "native-service: the systemd witness no longer requires the host-network route": swap("rootless false, route host-network loopback$", "rootless false, route [a-z -]*$"),
+    "native-service: the systemd witness no longer requires PID 1 to be systemd": swap("pid1 systemd, engine $PIN_DOCKER_ENGINE, storage overlay2", "pid1 [a-z]*, engine $PIN_DOCKER_ENGINE, storage overlay2"),
+    "native-service: the systemd witness accepts any engine version": swap("pid1 systemd, engine $PIN_DOCKER_ENGINE, storage overlay2", "pid1 systemd, engine [0-9.]*, storage overlay2"),
+    "native-service: the systemd witness is only logged (its grep removed)": swap('          grep -q "^SYSTEMD ENGINE WITNESS: systemd [0-9]*, pid1 systemd, engine $PIN_DOCKER_ENGINE, storage overlay2, rootless false, route host-network loopback$" "$RUNNER_TEMP/systemd-engine-witness.log"\n', ""),
+    "native-service: the systemd witness hides a failure (|| true)": swap('          grep -q "^SYSTEMD ENGINE WITNESS: systemd [0-9]*, pid1 systemd, engine $PIN_DOCKER_ENGINE, storage overlay2, rootless false, route host-network loopback$" "$RUNNER_TEMP/systemd-engine-witness.log"\n', '          grep -q "^SYSTEMD ENGINE WITNESS: systemd [0-9]*, pid1 systemd, engine $PIN_DOCKER_ENGINE, storage overlay2, rootless false, route host-network loopback$" "$RUNNER_TEMP/systemd-engine-witness.log" || true\n'),
+    "native-service: the systemd witness step skipped by always()": swap("      - name: Witness the systemd container's daemon (systemd version, overlay2, root, route)\n", "      - name: Witness the systemd container's daemon (systemd version, overlay2, root, route)\n        if: always()\\n"),
+    "native-service: the systemd witness step dropped (renamed)": swap("      - name: Witness the systemd container's daemon (systemd version, overlay2, root, route)\n", "      - name: Witness\n"),
+    "native-service: the systemd witness step continues on error": swap("      - name: Witness the systemd container's daemon (systemd version, overlay2, root, route)\n", "      - name: Witness the systemd container's daemon (systemd version, overlay2, root, route)\n        continue-on-error: true\\n"),
+    "native-service: the systemd oci step without its SKIPPED gate": swap('          if grep -q "SKIPPED" "$RUNNER_TEMP/systemd-engine-oci.log"; then echo "the systemd Docker lane did NOT run"; exit 1; fi\n', ""),
+    "native-service: the systemd oci step lowers the pass count": swap('"^test result: ok. 6 passed" "$RUNNER_TEMP/systemd-engine-oci.log"', '"^test result: ok." "$RUNNER_TEMP/systemd-engine-oci.log"'),
+    "native-service: the systemd oci step no longer demands the engine witness": swap('          grep -q "DOCKER ENGINE WITNESS: version $PIN_DOCKER_ENGINE" "$RUNNER_TEMP/systemd-engine-oci.log"\n', ""),
+    "native-service: the systemd oci step runs without PROBATION_OCI_ENGINE=docker (podman stands in)": swap("        env:\n          PROBATION_OCI_ENGINE: docker\n        run: |\n          cargo test --locked --test oci_native -- --nocapture --test-threads=1 2>&1 | tee \"$RUNNER_TEMP/systemd-engine-oci.log\"", "        run: |\n          cargo test --locked --test oci_native -- --nocapture --test-threads=1 2>&1 | tee \"$RUNNER_TEMP/systemd-engine-oci.log\""),
+    "native-service: the systemd oci step no longer records the admission result": swap('          echo "SYSTEMD ENGINE ADMISSION: the daemon of the systemd container pulled through the firewall, 6 oci_native tests passed"\n', ""),
+    "native-service: the systemd oci step dropped (renamed)": swap('      - name: Docker Engine daemon pull through the firewall (systemd container daemon)\n', "      - name: Pull\n"),
+    "native-service: the systemd oci step runs before the witness": swap("      - name: Witness the systemd container's daemon (systemd version, overlay2, root, route)\n", "      - name: Docker Engine daemon pull (systemd container daemon)\n        run: true\n      - name: Witness the systemd container's daemon (systemd version, overlay2, root, route)\n"),
+    "native-service: a second systemd oci step in the plain docker-engine job": swap("      - name: Install and start the pinned Docker Engine\n", '      - name: Docker Engine daemon pull through the firewall (systemd container daemon)\n'),
     # W1 missing-test sweep: the four hosted-only lanes.
     "native-service: the live Go lane never skips loudly (SKIPPED gate removed)": swap('if grep -q "SKIPPED" "$RUNNER_TEMP/go-live.log"; then echo "the live Go lane did NOT run"; grep "SKIPPED" "$RUNNER_TEMP/go-live.log"; exit 1; fi\n', ''),
     "native-service: the live Go lane passes without the test having run (pass count removed)": swap('            grep -q "^test result: ok. 1 passed" "$RUNNER_TEMP/go-live.log"\n', '            true\n'),
@@ -583,6 +606,40 @@ with tempfile.TemporaryDirectory(dir=scratch) as d:
     if r.returncode == 0:
         failed.append("the plain x64-windows-static triplet (RC1-2)")
         print("BYPASS (checker passed): the plain x64-windows-static triplet")
+# Drift D12 / D39: the Docker Desktop lanes, per job.
+for _job, _runner, _label in (("docker-desktop-macos", "macos-26", "macOS"), ("docker-desktop-windows", "windows-2025", "Windows")):
+    _up = f"      - name: Install and start Docker Desktop ({_label})\n"
+    _wit = f"      - name: Witness Docker Desktop ({_label})\n"
+    _oci = f"      - name: Docker Desktop daemon pull through the firewall ({_label})\n"
+    _log = '"$RUNNER_TEMP/docker-desktop-oci.log"'
+    _route = lambda what: f'          grep -q "DOCKER DESKTOP ROUTE: daemon 127.0.0.1:[0-9]* -> forwarder .* -> host.docker.internal:[0-9]* -> {what}$" {_log}\n'
+    service_mutations.update({
+        f"native-service: {_job} runs on a self-hosted runner": swap(f"  {_job}:\n    runs-on: {_runner}\n", f"  {_job}:\n    runs-on: self-hosted\n"),
+        f"native-service: {_job} runs on another hosted image": swap(f"  {_job}:\n    runs-on: {_runner}\n", f"  {_job}:\n    runs-on: ubuntu-24.04\n"),
+        f"native-service: {_job} removed": swap(f"  {_job}:\n    runs-on: {_runner}\n", f"  {_job}-gone:\n    runs-on: {_runner}\n"),
+        f"native-service: {_job} install step renamed": swap(_up, "      - name: Install\n"),
+        f"native-service: {_job} install step skipped by an if": swap(_up, _up + "        if: false\n"),
+        f"native-service: {_job} install step continues on error": swap(_up, _up + "        continue-on-error: true\n"),
+        f"native-service: {_job} witness step renamed": swap(_wit, "      - name: Witness\n"),
+        f"native-service: {_job} witness is only logged (its grep removed)": swap(f'          grep -q "^DOCKER DESKTOP WITNESS: $PIN_DOCKER_DESKTOP, runner {_label} " "$RUNNER_TEMP/docker-desktop-witness.log"\n', ""),
+        f"native-service: {_job} witness accepts any Desktop version": swap(f'DOCKER DESKTOP WITNESS: $PIN_DOCKER_DESKTOP, runner {_label} ', f'DOCKER DESKTOP WITNESS: Docker Desktop [0-9.]* ([0-9]*), runner {_label} '),
+        f"native-service: {_job} witness hides a failure (|| true)": swap(f'"$RUNNER_TEMP/docker-desktop-witness.log"\n        env' if False else _wit + "        run: |\n          tests/e2e/native/docker-desktop.sh witness 2>&1 | tee", _wit + "        run: |\n          tests/e2e/native/docker-desktop.sh witness 2>&1 || true | tee"),
+        f"native-service: {_job} oci step renamed": swap(_oci, "      - name: Pull\n"),
+        f"native-service: {_job} oci step runs before the witness": swap(_wit, f"      - name: Docker Desktop pull ({_label})\n        run: true\n" + _wit),
+        f"native-service: {_job} oci step without its SKIPPED gate": swap('          if grep -q "SKIPPED" "$RUNNER_TEMP/docker-desktop-oci.log"; then echo "the Docker Desktop lane did NOT run"; exit 1; fi\n', ""),
+        f"native-service: {_job} oci step lowers the pass count": swap('"^test result: ok. 6 passed" ' + _log, '"^test result: ok." ' + _log),
+        f"native-service: {_job} oci step no longer demands the Desktop witness": swap(f'          grep -q "DOCKER DESKTOP WITNESS: platform $PIN_DOCKER_DESKTOP," {_log}\n', ""),
+        f"native-service: {_job} oci step no longer demands the firewall route": swap(_route("the firewall"), ""),
+        f"native-service: {_job} oci step no longer demands the registry route": swap(_route("the registry origin"), ""),
+        f"native-service: {_job} oci step no longer demands the storage route": swap(_route("the storage host"), ""),
+        f"native-service: {_job} oci step no longer records the admission result": swap('          echo "DOCKER DESKTOP ADMISSION: the daemon of $PIN_DOCKER_DESKTOP pulled through the firewall, 6 oci_native tests passed"\n', ""),
+        f"native-service: {_job} oci step uses the plain docker engine mode": swap(_oci + "        env:\n          PROBATION_OCI_ENGINE: desktop\n", _oci + "        env:\n          PROBATION_OCI_ENGINE: docker\n"),
+        f"native-service: {_job} oci step without the forwarder image": swap(_oci + "        env:\n          PROBATION_OCI_ENGINE: desktop\n          PROBATION_OCI_DESKTOP_FORWARDER: ${{ env.PIN_DESKTOP_FORWARDER }}\n", _oci + "        env:\n          PROBATION_OCI_ENGINE: desktop\n"),
+    })
+service_mutations.update({
+    "native-service: the Desktop pin names another build": swap('PIN_DOCKER_DESKTOP: "Docker Desktop 4.97.0 (244584)"', 'PIN_DOCKER_DESKTOP: "Docker Desktop 4.97.0 (244585)"'),
+    "native-service: the Desktop forwarder image is a mutable tag": swap("PIN_DESKTOP_FORWARDER: alpine/socat@sha256:c95c67c1b4860a195bb2ea1351cb8388e1ec1bf4636633ccac7e0d19661ed5fe", "PIN_DESKTOP_FORWARDER: alpine/socat:latest"),
+})
 code, out = check_service(good_service)
 assert code == 0, f"the known-good native-service.yml must pass: {out}"
 for name, text in service_mutations.items():

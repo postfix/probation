@@ -352,7 +352,14 @@ impl ServicePolicy {
             }
             let floor = self.floor.lock().map_err(|_| ServicePolicyError)?.clone();
             super::order_guards::activation_order(&reply, &self.deny, floor.as_ref())
-                .inspect_err(|_| tracing::warn!("the policy snapshot was not activated: it failed the activation order checks (revision floor, own listener, control-plane or loopback targets)"))?;
+                .inspect_err(|_| {
+                    if floor.as_ref().is_some_and(|floor| !floor.admits(&reply)) {
+                        // LS-F8: the operator's way out of a floor the server fell below.
+                        tracing::warn!("the policy snapshot was not activated: its revision is below the revision floor this enforcer remembers; after a server restore or rollback run `probation reset-revision-floor --config <this enforcer's config file>` on this host");
+                    } else {
+                        tracing::warn!("the policy snapshot was not activated: it failed the activation order checks (revision floor, own listener, control-plane or loopback targets)");
+                    }
+                })?;
             check_hostnames(&reply, &self.deny).await
                 .inspect_err(|_| tracing::warn!("the policy snapshot was not activated: a registry hostname resolves to a refused address"))?;
             Ok((reply, unavailable, skipped))
