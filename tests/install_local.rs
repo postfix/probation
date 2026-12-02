@@ -310,11 +310,14 @@ fn an_abort_after_the_ownership_hand_over_restores_it_and_hits_no_unbound_variab
 /// The systemd branch (scripts/install-local.sh, "Installing the systemd service"): it reads and writes the real
 /// /etc/systemd/system/probation.service, so it runs only as root on a host whose init is systemd (the service-linux job of
 /// native-service.yml runs it so) and says SKIPPED anywhere else. `systemctl` and `sudo` are stand-ins: no service is started and the
-/// host's units are not reloaded, and `useradd`, `chown` and `chgrp` change nothing; everything else (the unit, the install record, the adopted copy) is the real file.
+/// host's units are not reloaded, and `useradd`, `chown`, `chgrp` and `runuser` change nothing (the stand-in `useradd` creates no account, so `runuser -u ACCOUNT`
+/// just runs the command); everything else (the unit, the install record, the adopted copy) is the real file. The script writes the machine's
+/// real /etc/environment (it has no option for another path), so the test saves it first and puts it back.
 mod systemd_branch {
     use super::*;
 
     const UNIT: &str = "/etc/systemd/system/probation.service";
+    const ENVIRONMENT: &str = "/etc/environment";
     const LEGACY: &str = "[Unit]\nDescription=Probation package firewall\n\n[Service]\nExecStart=/usr/local/bin/probation serve --config /etc/probation/config.toml\n";
     const FOREIGN: &str = "[Unit]\nDescription=Somebody's own probation unit\n\n[Service]\nExecStart=/opt/other/probation\n";
 
@@ -322,9 +325,15 @@ mod systemd_branch {
     struct Host {
         machine: Machine,
         calls: PathBuf,
+        /// /etc/environment as it was before the run (None: it did not exist).
+        environment: Option<Vec<u8>>,
     }
     impl Drop for Host {
         fn drop(&mut self) {
+            let _ = match &self.environment {
+                Some(saved) => std::fs::write(ENVIRONMENT, saved),
+                None => std::fs::remove_file(ENVIRONMENT),
+            };
             let _ = std::fs::remove_file(UNIT);
             for dir in ["/etc/systemd/system", "/etc/systemd"] {
                 for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -370,6 +379,8 @@ mod systemd_branch {
             ("systemctl", format!("echo \"$@\" >> {}", calls.display())),
             // The host gets no new account and no file changes owner: only the unit, the record and the adopted copy are under test.
             ("useradd", "exit 0".to_owned()),
+            // `runuser -u ACCOUNT -- cmd` (check-config as the service account) runs cmd as the caller, for the same reason as sudo.
+            ("runuser", "shift 3\nexec \"$@\"".to_owned()),
             ("chown", "exit 0".to_owned()),
             ("chgrp", "exit 0".to_owned()),
         ] {
@@ -377,7 +388,11 @@ mod systemd_branch {
             std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755))
                 .unwrap();
         }
-        Some(Host { machine, calls })
+        Some(Host {
+            machine,
+            calls,
+            environment: std::fs::read(ENVIRONMENT).ok(),
+        })
     }
 
     /// The script with the service branch on (no `--no-service`, no start).
