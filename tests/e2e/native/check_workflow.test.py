@@ -878,8 +878,8 @@ with tempfile.TemporaryDirectory(dir=scratch) as d:
                        "the canary result ignored": wrap("        return 1\n    missed", "        pass\n    missed"),
                        "main always returns 0": wrap('finding(s)")\n        return 1', 'finding(s)")\n        return 0'),
                        "the exit status dropped": wrap("sys.exit(main())", "main()"),
-                       "SKIP_ON widened (F9)": wrap('"rendezvous-cli.test.mjs"}}', '"rendezvous-cli.test.mjs", "stack.test.mjs", "pf.test.mjs"}}'),
-                       "SKIP_ON on another platform (F9)": wrap('SKIP_ON = {"win32"', 'SKIP_ON = {"linux": {"stack.test.mjs"}, "win32"'),
+                       "SKIP_ON widened (F9)": wrap('"rendezvous-cli.test.mjs", "systemd-engine.test.py"}', '"rendezvous-cli.test.mjs", "systemd-engine.test.py", "stack.test.mjs", "pf.test.mjs"}'),
+                       "SKIP_ON on another platform (F9)": wrap('SKIP_ON = {\n    "win32"', 'SKIP_ON = {"linux": {"stack.test.mjs"},\n    "win32"'),
                        "findings reset before aggregation (F9)": wrap("        failures += findings\n", "        findings = []\n        failures += findings\n"),
                        "findings reassigned after run_one (F9)": wrap("        print(f\"{'ok  '", "        findings = findings[:0]\n        print(f\"{'ok  '"),
                        "the registry not read": wrap('(directory / "expected-asserts.json").read_text(encoding="utf-8")', '"{}"')}.items():

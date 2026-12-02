@@ -43,6 +43,17 @@ env:
   PIN_DESKTOP_FORWARDER: alpine/socat@sha256:c95c67c1b4860a195bb2ea1351cb8388e1ec1bf4636633ccac7e0d19661ed5fe
 
 jobs:
+  desktop-intel-capability:
+    runs-on: macos-26-intel
+    timeout-minutes: 5
+    steps:
+      - name: Probe Intel hosted runner virtualization for D39
+        run: |
+          sw_vers
+          uname -sm
+          sysctl kern.hv_support hw.model
+          test "$(sysctl -n kern.hv_support)" = 1
+
   service-linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 90

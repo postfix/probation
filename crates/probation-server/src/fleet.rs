@@ -700,8 +700,10 @@ mod health_tests {
 
     #[test]
     fn each_newer_family_unreachable_is_named_unhealthy() {
+        type UpstreamSetter = fn(&mut Upstreams, Option<Reachability>);
+
         let down = Some(Reachability::Unreachable);
-        let cases: [(&str, fn(&mut Upstreams, Option<Reachability>)); 7] = [
+        let cases: [(&str, UpstreamSetter); 7] = [
             ("RubyGems", |u, r| u.rubygems = r),
             ("Cargo", |u, r| u.cargo = r),
             ("Go", |u, r| u.go = r),

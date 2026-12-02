@@ -10,7 +10,10 @@ for _stream in (sys.stdout, sys.stderr):
     _stream.reconfigure(errors="backslashreplace")  # a console that cannot show a character (cp1252) must not crash the script
 
 here = pathlib.Path(__file__).resolve().parent
-SKIP_ON = {"win32": {"clients.test.mjs", "rendezvous-cli.test.mjs"}}  # their fakes are POSIX shell scripts
+SKIP_ON = {
+    "win32": {"clients.test.mjs", "rendezvous-cli.test.mjs", "systemd-engine.test.py"},
+    "darwin": {"systemd-engine.test.py"},
+}  # POSIX client fakes and the Linux-only systemd bootstrap fixture
 BAD_LINE = re.compile(r"^(BYPASS|CRASH|FAIL)\b")
 
 

@@ -31,9 +31,24 @@ case "${1:-}" in
     sudo podman run --detach --name "$NAME" --privileged --systemd=always --network=host --cgroupns=host --security-opt label=disable \
       --volume "$SOCKDIR:/srv/docker-host" --volume "$NAME-lib:/var/lib/docker" \
       --volume "$here/docker-engine.sh:/usr/local/bin/docker-engine.sh:ro" "$IMAGE"
-    state="$(timeout 180 sudo podman exec "$NAME" systemctl is-system-running --wait || true)"
-    echo "systemd state in the container: $state"
-    case "$state" in running|degraded) ;; *) fail "systemd did not finish booting in the container (state: ${state:-none})" ;; esac
+    # Detached creation can return before systemd's bus socket exists; --wait alone does not wait for that socket.
+    if ! timeout 180 bash -c '
+      while [ "$(sudo podman inspect --format "{{.State.Running}}" "$1")" = true ]; do
+        state="$(sudo podman exec "$1" systemctl is-system-running 2>/dev/null || true)"
+        echo "systemd state in the container: ${state:-bus unavailable}"
+        case "$state" in
+          running|degraded) exit 0 ;;
+          initializing|starting|"") sleep 1 ;;
+          *) exit 1 ;;
+        esac
+      done
+      exit 1
+    ' _ "$NAME"; then
+      timeout 10 sudo podman inspect "$NAME" >&2 || true
+      timeout 10 sudo podman logs --tail 100 "$NAME" >&2 || true
+      timeout 10 sudo podman exec "$NAME" journalctl --boot --no-pager --lines=100 >&2 || true
+      fail "systemd did not finish booting in the container within 180 seconds (or the container stopped); see diagnostics above"
+    fi
     sudo podman exec --env DOCKER_ENGINE_SOCKET=/srv/docker-host/docker.sock --env "DOCKER_ENGINE_GROUP=$(id -g)" "$NAME" /usr/local/bin/docker-engine.sh install
     [ -S "$SOCKDIR/docker.sock" ] || fail "the daemon's socket did not appear at $SOCKDIR/docker.sock"
     echo "DOCKER_HOST=unix://$SOCKDIR/docker.sock" >> "${GITHUB_ENV:-/dev/null}"
