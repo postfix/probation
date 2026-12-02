@@ -704,6 +704,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
           $wslUrl = 'https://github.com/microsoft/WSL/releases/download/2.6.3/wsl.2.6.3.0.arm64.msi'
           $wslHash = '0f0d05de80e6fff17c160bb5f1aee19776ff1350f518067b0b06c0bb105e27cd'
           $desktopUrl = 'https://desktop.docker.com/win/main/arm64/244584/Docker%20Desktop%20Installer.exe'
@@ -750,17 +751,36 @@ jobs:
             Start-Process $desktopExe
             $docker = Join-Path $env:ProgramFiles 'Docker\Docker\resources\bin\docker.exe'
             $deadline = [Math]::Min(600, [Math]::Max(1, 900 - [int]$started.Elapsed.TotalSeconds))
+            $pollEnd = $started.Elapsed.TotalSeconds + $deadline
             $ready = $false
-            for ($i = 0; $i -lt $deadline; $i++) {
-              & $docker info --format '{{.OSType}} {{.Architecture}} {{.KernelVersion}}' 2>$null
-              if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+            $lastInfoExit = $null
+            $lastInfoFacts = ''
+            $lastVersionExit = $null
+            $lastVersionFacts = ''
+            while ($started.Elapsed.TotalSeconds -lt $pollEnd) {
+              $infoOutput = @(& $docker info --format '{{.OSType}} {{.Architecture}} {{.KernelVersion}}' 2>&1)
+              $lastInfoExit = $LASTEXITCODE
+              $lastInfoFacts = ($infoOutput | Out-String).Trim()
+              $versionOutput = @(& $docker version --format '{{.Server.Os}} {{.Server.Arch}} {{.Server.Version}}' 2>&1)
+              $lastVersionExit = $LASTEXITCODE
+              $lastVersionFacts = ($versionOutput | Out-String).Trim()
+              $versionMatch = [regex]::Match($lastVersionFacts, '^linux (arm64|aarch64) (\d+\.\d+\.\d+\S*)$')
+              if ($lastInfoExit -eq 0 -and [regex]::IsMatch($lastInfoFacts, '^linux (arm64|aarch64) \S+$') -and
+                  $lastVersionExit -eq 0 -and $versionMatch.Success -and $started.Elapsed.TotalSeconds -lt $pollEnd) {
+                $facts = $lastInfoFacts
+                $engine = $versionMatch.Groups[2].Value
+                $ready = $true
+                break
+              }
               Start-Sleep -Seconds 1
             }
-            if (-not $ready) { throw "Linux daemon not ready within $deadline seconds." }
-            $engine = & $docker version --format '{{.Server.Version}}'
-            if ($LASTEXITCODE -ne 0) { throw 'Docker server version query failed.' }
-            $facts = & $docker info --format '{{.OSType}} {{.Architecture}} {{.KernelVersion}}'
-            if ($LASTEXITCODE -ne 0 -or $facts -notmatch '^linux (arm64|aarch64) ') { throw "Unexpected Linux daemon facts: $facts" }
+            if (-not $ready) {
+              $lastInfoFacts = if ($lastInfoFacts.Length -gt 2000) { $lastInfoFacts.Substring(0, 2000) } else { $lastInfoFacts }
+              $lastVersionFacts = if ($lastVersionFacts.Length -gt 2000) { $lastVersionFacts.Substring(0, 2000) } else { $lastVersionFacts }
+              Write-Output "Last docker info exit $lastInfoExit; output: $lastInfoFacts"
+              Write-Output "Last docker version exit $lastVersionExit; output: $lastVersionFacts"
+              throw "Linux ARM64 daemon facts and server version not ready within $deadline seconds."
+            }
             Write-Output "DOCKER DESKTOP STARTUP DIAGNOSTIC: Desktop 4.97.0 (244584), engine $engine, $facts"
             Write-Output 'This proves startup only; no OCI firewall acceptance was attempted.'
           } catch {
@@ -769,13 +789,49 @@ jobs:
             Get-Service com.docker.service -ErrorAction SilentlyContinue | Select-Object Name, Status, StartType
             Write-Output 'Selective Docker Desktop backend logs:'
             Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Docker\log') -Recurse -File -ErrorAction SilentlyContinue |
-              Where-Object { $_.Name -match 'backend|wsl|host' } | Select-Object -First 8 | ForEach-Object {
+              Where-Object { $_.Name -match 'backend|wsl|host' } |
+              Sort-Object @{ Expression = { if ($_.Name -match 'com\.docker\.backend') { 1 } else { 0 } }; Descending = $true }, @{ Expression = 'LastWriteTime'; Descending = $true } |
+              Select-Object -First 8 | ForEach-Object {
                 Write-Output "--- $($_.FullName) ---"
+                $firstMatches = Select-String -LiteralPath $_.FullName -Pattern '(?i)error|fatal|panic|fail|wsl|hcs|virtualiz|0x[0-9a-f]+' -ErrorAction SilentlyContinue | Select-Object -First 40
+                if ($firstMatches) {
+                  Write-Output 'First matching backend diagnostics (up to 40 lines):'
+                  $firstMatches | ForEach-Object {
+                    $matchLine = "$($_.LineNumber): $($_.Line)"
+                    if ($matchLine.Length -gt 2000) { $matchLine = $matchLine.Substring(0, 2000) }
+                    Write-Output $matchLine
+                  }
+                }
+                Write-Output 'Recent backend log tail (up to 40 lines):'
                 Get-Content $_.FullName -Tail 40 -ErrorAction SilentlyContinue
               }
             Write-Output 'WSL status after failure:'
-            & wsl.exe --status
-            Write-Output "wsl --status exit code: $LASTEXITCODE"
+            $wslStatusOutput = @(& wsl.exe --status 2>&1)
+            $wslStatusExit = $LASTEXITCODE
+            $wslStatusText = ($wslStatusOutput | Out-String).Trim()
+            if ($wslStatusText.Length -gt 2000) { $wslStatusText = $wslStatusText.Substring(0, 2000) }
+            Write-Output "wsl --status exit code: $wslStatusExit; output: $wslStatusText"
+            Write-Output 'WSL distributions (verbose):'
+            $wslVerboseOutput = @(& wsl.exe --list --verbose 2>&1)
+            $wslVerboseExit = $LASTEXITCODE
+            $wslVerboseText = ($wslVerboseOutput | Out-String).Trim()
+            if ($wslVerboseText.Length -gt 2000) { $wslVerboseText = $wslVerboseText.Substring(0, 2000) }
+            Write-Output "wsl --list --verbose exit code: $wslVerboseExit; output: $wslVerboseText"
+            $wslNamesOutput = @(& wsl.exe --list --quiet 2>&1)
+            $wslNamesExit = $LASTEXITCODE
+            $wslNames = (($wslNamesOutput | Out-String) -replace "`0", '') -split "`r?`n" | ForEach-Object { $_.Trim() }
+            if ($wslNamesExit -ne 0) {
+              Write-Output 'distro listing failed; presence unknown'
+            } elseif ($wslNames -contains 'docker-desktop') {
+              Write-Output 'Existing docker-desktop distro found; attempting bounded diagnostic uname only.'
+              $wslProbeOutput = @(& wsl.exe -d docker-desktop -- uname -a 2>&1)
+              $wslProbeExit = $LASTEXITCODE
+              $wslProbeText = ($wslProbeOutput | Out-String).Trim()
+              if ($wslProbeText.Length -gt 2000) { $wslProbeText = $wslProbeText.Substring(0, 2000) }
+              Write-Output "wsl -d docker-desktop -- uname -a exit code: $wslProbeExit; output: $wslProbeText"
+            } else {
+              Write-Output 'docker-desktop absent; VM execution probe not attempted'
+            }
             exit 1
           }
 

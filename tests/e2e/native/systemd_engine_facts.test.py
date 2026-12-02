@@ -70,16 +70,31 @@ script = pathlib.Path(os.environ.get("SYSTEMD_ENGINE_SCRIPT", here / "systemd-en
 with tempfile.TemporaryDirectory(dir=os.environ.get("NATIVE_TEST_SCRATCH")) as d:
     bin_dir = pathlib.Path(d) / "bin"
     bin_dir.mkdir()
+    original_tools = {}
+    tool_env = {}
     for tool in ("dirname", "uname", "true", "sudo"):  # everything `up` needs before it looks for podman, except podman
         if tool == "uname":
             fake = bin_dir / tool
-            fake.write_text('#!/bin/sh\ncase "${1:-}" in -s) echo Linux;; -m) echo x86_64;; *) echo Linux;; esac\n', encoding="utf-8")
+            fake.write_text('#!/bin/sh\ncase "${1:-}" in -s) echo Linux;; -m) echo x86_64;; *) echo Linux;; esac\n', encoding="utf-8", newline="\n")
             fake.chmod(0o755)
             continue
         found = shutil.which(tool)
         if found and tool != "sudo":
-            (bin_dir / tool).symlink_to(found)
-    env = {"PATH": str(bin_dir), "RUNNER_TEMP": d}
+            original_tools[tool] = pathlib.Path(found).as_posix()
+            variable = f"NATIVE_TEST_ORIGINAL_{tool.upper()}"
+            tool_env[variable] = original_tools[tool]
+            wrapper = bin_dir / tool
+            wrapper.write_text(f'#!/bin/sh\nexec "${variable}" "$@"\n', encoding="utf-8", newline="\n")
+            wrapper.chmod(0o755)
+    env = {**os.environ, **tool_env, "PATH": str(bin_dir), "RUNNER_TEMP": d}
+
+    def dirname_diagnostic(fixture_env):
+        path_arg = str(script)
+        wrapper = subprocess.run([shutil.which("bash"), "-c", 'dirname "$1"', "probe", path_arg],
+                                 capture_output=True, encoding="utf-8", errors="replace", env=fixture_env)
+        original = subprocess.run([original_tools["dirname"], path_arg], capture_output=True, encoding="utf-8", errors="replace", env=fixture_env)
+        return (f"dirname wrapper exit={wrapper.returncode} stdout={wrapper.stdout!r} stderr={wrapper.stderr!r}; "
+                f"original exit={original.returncode} stdout={original.stdout!r} stderr={original.stderr!r}")
 
     def lane(*args, env=env):
         global checks
@@ -87,11 +102,16 @@ with tempfile.TemporaryDirectory(dir=os.environ.get("NATIVE_TEST_SCRATCH")) as d
         return subprocess.run([shutil.which("bash"), str(script), *args], capture_output=True, encoding="utf-8", errors="replace", env=env)
 
     r = lane()
-    assert r.returncode == 2 and "usage" in r.stderr, (r.returncode, r.stderr)
-    r = lane("up", env={"PATH": str(bin_dir)})
-    assert r.returncode == 1 and "RUNNER_TEMP" in r.stderr, (r.returncode, r.stderr)
+    if r.returncode != 2 or "usage" not in r.stderr:
+        raise AssertionError((r.returncode, r.stderr, dirname_diagnostic(env)))
+    missing_runner_temp = dict(env)
+    missing_runner_temp.pop("RUNNER_TEMP", None)
+    r = lane("up", env=missing_runner_temp)
+    if r.returncode != 1 or "RUNNER_TEMP" not in r.stderr:
+        raise AssertionError((r.returncode, r.stderr, dirname_diagnostic(missing_runner_temp)))
     r = lane("up")
-    assert r.returncode == 1 and "podman is required and missing" in r.stderr, (r.returncode, r.stderr)
+    if r.returncode != 1 or "podman is required and missing" not in r.stderr:
+        raise AssertionError((r.returncode, r.stderr, dirname_diagnostic(env)))
     assert not (pathlib.Path(d) / "systemd-engine").exists(), "a refused run creates nothing"
     checks += 6
 print(f"systemd_engine_facts.test: {checks} checks")

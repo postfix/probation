@@ -71,7 +71,7 @@ with tempfile.TemporaryDirectory(dir=os.environ.get("NATIVE_TEST_SCRATCH")) as d
     platform_bin = pathlib.Path(d) / "platform-bin"
     platform_bin.mkdir()
     fake_uname = platform_bin / "uname"
-    fake_uname.write_text('#!/bin/sh\ncase "${1:-}" in -s) echo Linux;; -m) echo "${FAKE_UNAME_ARCH:-x86_64}";; *) echo Linux;; esac\n', encoding="utf-8")
+    fake_uname.write_text('#!/bin/sh\ncase "${1:-}" in -s) echo Linux;; -m) echo "${FAKE_UNAME_ARCH:-x86_64}";; *) echo Linux;; esac\n', encoding="utf-8", newline="\n")
     fake_uname.chmod(0o755)
     linux_path = os.pathsep.join((str(platform_bin), os.environ["PATH"]))
 
@@ -106,9 +106,25 @@ with tempfile.TemporaryDirectory(dir=os.environ.get("NATIVE_TEST_SCRATCH")) as d
     assert r.returncode == 0, r.stderr
     bare = pathlib.Path(d) / "bin"
     bare.mkdir()
+    fixture_env = {**os.environ, "PATH": str(bare)}
+    original_tools = {}
     for tool in ("dirname", "uname", "cat"):
-        (bare / tool).symlink_to(shutil.which(tool))
-    r = subprocess.run([bash, str(script), "witness"], capture_output=True, encoding="utf-8", errors="replace", env={"PATH": str(bare)})
-    assert r.returncode == 1 and "docker is required" in r.stderr, (r.returncode, r.stderr)
+        original = shutil.which(tool)
+        if not original:
+            raise RuntimeError(f"native test prerequisite is missing: {tool}")
+        original_tools[tool] = pathlib.Path(original).as_posix()
+        variable = f"NATIVE_TEST_ORIGINAL_{tool.upper()}"
+        fixture_env[variable] = original_tools[tool]
+        wrapper = bare / tool
+        wrapper.write_text(f'#!/bin/sh\nexec "${variable}" "$@"\n', encoding="utf-8", newline="\n")
+        wrapper.chmod(0o755)
+    r = subprocess.run([bash, str(script), "witness"], capture_output=True, encoding="utf-8", errors="replace", env=fixture_env)
+    if r.returncode != 1 or "docker is required" not in r.stderr:
+        path_arg = str(script)
+        wrapper = subprocess.run([bash, "-c", 'dirname "$1"', "probe", path_arg], capture_output=True, encoding="utf-8", errors="replace", env=fixture_env)
+        original = subprocess.run([original_tools["dirname"], path_arg], capture_output=True, encoding="utf-8", errors="replace", env=fixture_env)
+        diagnostic = (f"dirname wrapper exit={wrapper.returncode} stdout={wrapper.stdout!r} stderr={wrapper.stderr!r}; "
+                      f"original exit={original.returncode} stdout={original.stdout!r} stderr={original.stderr!r}")
+        raise AssertionError((r.returncode, r.stderr, diagnostic))
     checks += 7
 print(f"docker_desktop_facts.test: {checks} checks")
