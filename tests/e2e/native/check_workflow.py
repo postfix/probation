@@ -803,9 +803,10 @@ try {
     Sort-Object @{ Expression = { if ($_.Name -match 'com\.docker\.backend') { 1 } else { 0 } }; Descending = $true }, @{ Expression = 'LastWriteTime'; Descending = $true } |
     Select-Object -First 8 | ForEach-Object {
       Write-Output "--- $($_.FullName) ---"
-      $firstMatches = Select-String -LiteralPath $_.FullName -Pattern '(?i)error|fatal|panic|fail|wsl|hcs|virtualiz|0x[0-9a-f]+' -ErrorAction SilentlyContinue | Select-Object -First 40
+      # Routine WSL metadata can crowd out explicit provisioning failures in this bounded selector.
+      $firstMatches = Select-String -LiteralPath $_.FullName -Pattern '(?i)\[(E|F)\]|\b(error|fatal|panic|fail|failed|failure)\b|0x[0-9a-f]+' -ErrorAction SilentlyContinue | Select-Object -First 120
       if ($firstMatches) {
-        Write-Output 'First matching backend diagnostics (up to 40 lines):'
+        Write-Output 'First matching backend error records (up to 120):'
         $firstMatches | ForEach-Object {
           $matchLine = "$($_.LineNumber): $($_.Line)"
           if ($matchLine.Length -gt 2000) { $matchLine = $matchLine.Substring(0, 2000) }
