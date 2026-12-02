@@ -306,3 +306,185 @@ fn an_abort_after_the_ownership_hand_over_restores_it_and_hits_no_unbound_variab
         "and the trap handed the policy back to root and the state to the service account: {calls}"
     );
 }
+
+/// The systemd branch (scripts/install-local.sh, "Installing the systemd service"): it reads and writes the real
+/// /etc/systemd/system/probation.service, so it runs only as root on a host whose init is systemd (the service-linux job of
+/// native-service.yml runs it so) and says SKIPPED anywhere else. `systemctl` and `sudo` are stand-ins: no service is started and the
+/// host's units are not reloaded, and `useradd`, `chown` and `chgrp` change nothing; everything else (the unit, the install record, the adopted copy) is the real file.
+mod systemd_branch {
+    use super::*;
+
+    const UNIT: &str = "/etc/systemd/system/probation.service";
+    const LEGACY: &str = "[Unit]\nDescription=Probation package firewall\n\n[Service]\nExecStart=/usr/local/bin/probation serve --config /etc/probation/config.toml\n";
+    const FOREIGN: &str = "[Unit]\nDescription=Somebody's own probation unit\n\n[Service]\nExecStart=/opt/other/probation\n";
+
+    /// Removes what a run on the host leaves: the unit, its adopted copies and the journal drop-in.
+    struct Host {
+        machine: Machine,
+        calls: PathBuf,
+    }
+    impl Drop for Host {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(UNIT);
+            for dir in ["/etc/systemd/system", "/etc/systemd"] {
+                for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("probation.service.legacy-")
+                        || name.starts_with("journald@probation.conf")
+                    {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+
+    fn host(what: &str) -> Option<Host> {
+        let root = Command::new("id")
+            .arg("-u")
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0");
+        if !root
+            || !std::path::Path::new("/run/systemd/system").is_dir()
+            || std::path::Path::new(UNIT).exists()
+        {
+            eprintln!(
+                "SKIPPED: {what} needs root on a systemd host with no {UNIT}; the install-local.sh systemd branch did NOT run"
+            );
+            return None;
+        }
+        // The service account reads the config directory, so it lives under a directory every account can enter.
+        let dir = tempfile::Builder::new()
+            .prefix("probation-il-")
+            .tempdir_in("/var/tmp")
+            .expect("a directory under /var/tmp");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let machine = Machine { dir };
+        let bin = machine.path("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(BINARY, bin.join("probation")).unwrap();
+        let calls = machine.path("systemctl.log");
+        for (name, body) in [
+            // `sudo -u ACCOUNT cmd` runs cmd as the caller: the stand-in account does not exist.
+            ("sudo", "[ \"$1\" = -u ] && shift 2\nexec \"$@\"".to_owned()),
+            ("systemctl", format!("echo \"$@\" >> {}", calls.display())),
+            // The host gets no new account and no file changes owner: only the unit, the record and the adopted copy are under test.
+            ("useradd", "exit 0".to_owned()),
+            ("chown", "exit 0".to_owned()),
+            ("chgrp", "exit 0".to_owned()),
+        ] {
+            std::fs::write(bin.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        Some(Host { machine, calls })
+    }
+
+    /// The script with the service branch on (no `--no-service`, no start).
+    fn run(host: &Host) -> std::process::Output {
+        let machine = &host.machine;
+        let path = format!(
+            "{}:{}",
+            machine.path("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        Command::new("bash")
+            .arg(SCRIPT)
+            .args([
+                "--self-signed",
+                "--host",
+                "localhost",
+                "--listen-port",
+                "18443",
+            ])
+            .args(["--etc-dir", machine.path("etc").to_str().unwrap()])
+            .args(["--data-dir", machine.path("data").to_str().unwrap()])
+            .args(["--npmrc", machine.path("npmrc").to_str().unwrap()])
+            .args(["--pip-conf", machine.path("pip.conf").to_str().unwrap()])
+            .env("PATH", path)
+            .env("HOME", machine.path("home"))
+            .env_remove("SUDO_USER")
+            .output()
+            .expect("bash runs")
+    }
+
+    fn text(out: &std::process::Output) -> String {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    fn adopted_copies() -> Vec<String> {
+        std::fs::read_dir("/etc/systemd/system")
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("probation.service.legacy-"))
+            .collect()
+    }
+
+    /// A unit an older install-local.sh wrote (its description, no ExecStartPre) is adopted: kept as `.legacy-<stamp>` and replaced
+    /// through install-service.sh, which leaves its install record and the one sandboxed unit.
+    #[test]
+    fn a_legacy_unit_is_adopted_and_installed_through_install_service() {
+        let Some(host) = host("a planted legacy unit") else {
+            return;
+        };
+        std::fs::write(UNIT, LEGACY).unwrap();
+        let out = run(&host);
+        let said = text(&out);
+        assert!(out.status.success(), "{said}");
+        assert!(
+            said.contains("Adopting the unit an older install-local.sh wrote"),
+            "{said}"
+        );
+        let copies = adopted_copies();
+        assert_eq!(copies.len(), 1, "one adopted copy: {copies:?}");
+        assert_eq!(
+            std::fs::read_to_string(format!("/etc/systemd/system/{}", copies[0])).unwrap(),
+            LEGACY,
+            "the adopted copy is the old unit, unchanged"
+        );
+        let unit = std::fs::read_to_string(UNIT).unwrap();
+        assert!(
+            unit.contains("ExecStartPre=") && unit != LEGACY,
+            "the unit is install-service.sh's: {unit}"
+        );
+        assert!(
+            host.machine
+                .path("etc/.service-install-probation")
+                .is_file(),
+            "install-service.sh wrote its install record"
+        );
+    }
+
+    /// A unit of somebody else's (another description) is left exactly as it is: exit 1, nothing adopted, nothing installed.
+    #[test]
+    fn a_foreign_unit_is_left_untouched_and_the_install_refuses() {
+        let Some(host) = host("a planted foreign unit") else {
+            return;
+        };
+        std::fs::write(UNIT, FOREIGN).unwrap();
+        let out = run(&host);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{said}");
+        assert!(
+            said.contains("is not this installer's: leaving it exactly as it is"),
+            "{said}"
+        );
+        assert_eq!(std::fs::read_to_string(UNIT).unwrap(), FOREIGN);
+        assert!(adopted_copies().is_empty(), "nothing was adopted");
+        assert!(
+            !host.machine.path("etc/.service-install-probation").exists(),
+            "install-service.sh never ran"
+        );
+        assert!(
+            std::fs::read_to_string(&host.calls)
+                .unwrap_or_default()
+                .is_empty(),
+            "the service manager was not touched"
+        );
+    }
+}

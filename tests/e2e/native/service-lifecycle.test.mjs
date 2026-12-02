@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { commands, failurePolicyProblems, installVerifyFlags, noStartFlag, parseLaunchctl, parseScQuery, serviceSid } from "./service-lifecycle.mjs";
+import { commands, failurePolicyProblems, installVerifyFlags, managedConfigText, noStartFlag, parseLaunchctl, parseScQuery, serviceSid, SETTINGS_PUSH } from "./service-lifecycle.mjs";
+import { startPolicyFake } from "./policy-fake.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const dirs = { config: "/c", data: "/d", log: "/l", bin: "/b" };
@@ -255,4 +256,46 @@ for (const target of ['"system/$LABEL"', '"gui/$UID_NOW/$LABEL"']) {
 }
 // Step 9 on darwin reinstalls WITHOUT --no-start (the product path that must enable and bootstrap after an uninstall) and starts nothing itself.
 assert.ok(/platform === "darwin" \? \[\] : \[noStartFlag\(platform\)\]/.test(reinstall), "step 9 on darwin reinstalls without --no-start");
+
+// SCM exit 75 (02-design-and-slices.md, platform lifecycle): on Windows the lane runs the REAL thing, not an equivalence note. The installed
+// service becomes a managed firewall of a stand-in policy server, receives a settings push and must be restarted by the SCM.
+assert.ok(!/same SCM failure path as the crash step/.test(lifecycle) && !/covered by E2E-settings-push/.test(lifecycle), "the Windows exit-75 step no longer claims equivalence with the crash step");
+const winSettings = lifecycle.slice(lifecycle.indexOf("async function windowsSettingsRestart"), lifecycle.indexOf("async function windowsUpgradeRollback"));
+assert.ok(winSettings.includes("fake.push(SETTINGS_PUSH)") && winSettings.includes("the SCM to restart the service after exit 75") && winSettings.includes("mainPid() !== before"), "the Windows lane pushes settings and waits for the SCM's restart under a new pid");
+assert.ok(winSettings.includes("report.settings_revision === SETTINGS_PUSH.revision") && winSettings.includes('readFileSync(overlay, "utf8") === SETTINGS_PUSH.toml'), "the restarted firewall must report the pushed revision and the overlay must hold the push");
+assert.ok(winSettings.indexOf("writeFileSync(configFile, original)") > winSettings.indexOf("finally") && winSettings.includes("tls.remove()") && winSettings.includes("await fake.close()"), "the standalone config is restored and the certificate removed in finally");
+assert.ok(/Import-Certificate[^`]*LocalMachine\\\\Root/.test(lifecycle) && /New-SelfSignedCertificate[^"]*AddHours\(3\)/.test(lifecycle), "the policy server's certificate is trusted by the host and lives three hours");
+assert.ok(lifecycle.indexOf("exit75({ ...ctx") < lifecycle.indexOf("windowsUpgradeRollback({ ...ctx") && lifecycle.indexOf("windowsUpgradeRollback({ ...ctx") < lifecycle.indexOf("// 8. Upgrade with the same binary"), "the rollback case runs after the exit-75 step and before the plain upgrade");
+// The push must be one the firewall accepts (a key a settings push may set) and the config edit must keep the TOML valid: top-level key first, the table last.
+assert.deepEqual(SETTINGS_PUSH, { revision: 1, toml: "max_active_requests = 64\n" });
+const sample = readFileSync(join(here, "../../../config.sample.toml"), "utf8");
+const managed = managedConfigText(sample, { url: "https://127.0.0.1:9", tokenFile: "C:\\ProgramData\\Probation\\config\\policy.token", syncSeconds: 3 });
+assert.ok(managed.startsWith("sync_interval_seconds = 3\n"), "the sync interval is a top-level key, so it goes first");
+assert.ok(managed.endsWith("\n[management]\nurl = \"https://127.0.0.1:9\"\ntoken_file = 'C:\\ProgramData\\Probation\\config\\policy.token'\n"), "the [management] table is last, the Windows path a TOML literal string");
+assert.equal(managed.slice("sync_interval_seconds = 3\n".length, managed.indexOf("\n[management]\n")).replace(/\n+$/, ""), sample.replace(/\n+$/, ""), "the rest of the config is untouched");
+assert.throws(() => managedConfigText(managed, { url: "https://x", tokenFile: "t", syncSeconds: 3 }), /already managed/, "a config that is already managed is refused, not edited twice");
+// The stand-in policy server: the firewall's one question, answered with the pending push until its revision is reported.
+{
+  const fake = await startPolicyFake({ token: "tok" });
+  const ask = (headers, path = "/api/v1/sync/changes", revision = 0) => fetch(`${fake.url}${path}`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify({ since: 0, report: { settings_revision: revision, failed_revision: null, last_apply_error: null }, activity: [], activity_dropped: [] }) });
+  try {
+    assert.equal((await ask({})).status, 401, "no bearer token: 401, the firewall reads it as retired");
+    assert.equal((await ask({ authorization: "Bearer other" })).status, 401);
+    assert.equal(fake.refused.length, 2, "the refused authorizations are recorded");
+    assert.equal((await ask({ authorization: "Bearer tok" }, "/api/v1/sync/lookup")).status, 404, "nothing but the sync call is answered");
+    const first = await (await ask({ authorization: "Bearer tok" })).json();
+    assert.deepEqual(first, { revision: 1, changed_keys: [], changed_layers: [], changed_places: [], changed_limits: [], network_lock: [], settings: null, reset: false, retired: false }, "before a push the answer changes nothing");
+    fake.push(SETTINGS_PUSH);
+    assert.deepEqual((await (await ask({ authorization: "Bearer tok" })).json()).settings, SETTINGS_PUSH, "the pending push is attached while the firewall reports another revision");
+    assert.equal((await (await ask({ authorization: "Bearer tok" }, "/api/v1/sync/changes", 1)).json()).settings, null, "and withdrawn once it reports the pushed revision");
+    assert.deepEqual(fake.reports.map((report) => report.settings_revision), [0, 0, 1], "every check-in is recorded");
+  } finally {
+    await fake.close();
+  }
+}
+// Upgrade rollback on Windows: the case's expected text is the installer's own, and it is exercised only on a runner.
+assert.ok(ps1.includes("Say 'The upgrade failed: restoring the previous files'") && lifecycle.includes('"The upgrade failed: restoring the previous files"'), "the lane expects the installer's rollback text");
+const rollback = lifecycle.slice(lifecycle.indexOf("async function windowsUpgradeRollback"), lifecycle.indexOf("/// The whole of Part 1 for one host"));
+assert.ok(rollback.includes('bad.upgrade(["-NoVerify"])') && rollback.includes("sha256(installed) === before") && rollback.includes('waitFor("the previous service running again"'), "the rollback case upgrades to the stand-in, compares the binary byte for byte and waits for the previous service");
+assert.ok(/a\[0\] == "check-config"\) \? 0 : 1/.test(rollback), "the stand-in accepts check-config and dies for anything else");
 console.log("service-lifecycle.test: ok");

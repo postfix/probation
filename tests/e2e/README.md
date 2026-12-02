@@ -20,12 +20,20 @@ and openssl. `tests/e2e/signup_to_install.sh` runs the release witness alone.
 | Variable | Default | |
 |---|---|---|
 | `E2E_WORK` | `target/e2e` | generated CA, configs and tokens. Keep it on disk, not under `/tmp`. |
-| `E2E_OUT` | `$E2E_WORK/out` | `junit.xml`, plus `logs/<scenario>/` for each failure: every container's log, the fakes' request log, the mail index |
-| `E2E_SKIP_BUILD=1` / `--skip-build` | | use the images already built |
-| `E2E_PREBUILT=1` | | the two product images are built already (CI builds them with the Actions cache); build only the clients |
-| `E2E_KEEP=1` / `--keep` | | leave the stack running afterwards |
+| `E2E_OUT` | `$E2E_WORK/out` | `junit.xml` and `harness-events.json` (stack bring-up retries, resent requests, removed DNS records; `harness/run.mjs` `writeHarnessEvents`), plus `logs/<scenario>/` for each failure (`logs/setup/` when the bring-up fails): the log of every service in `Stack.services`, `ps.txt`, the fakes' request log, the mail index |
+| `E2E_SKIP_BUILD` / `--skip-build` | | use the images already built |
+| `E2E_PREBUILT` | | the two product images are built already (CI builds them with the Actions cache); build only the clients |
+| `E2E_KEEP` / `--keep` | | leave the stack running afterwards |
 | `E2E_BRIDGE_PORT` | `18128` | the one published port (see below) |
-| `E2E_NET`, `E2E_PROJECT` | `11.220.0`, `probation-e2e` | to run two stacks at once |
+| `E2E_NET`, `E2E_PROJECT` | `11.220.0`, `probation-e2e` | the `e2e` subnet prefix and the compose project, for a second stack (see below) |
+| `E2E_ENGINE` | `podman` when `E2E_COMPOSE_CMD` starts with `podman`, else `docker` | the engine CLI the harness calls directly |
+| `E2E_RESOLVER` | `<net>.1` on podman, `127.0.0.11` on docker | the DNS server the gateway's nginx asks (`harness/stack.mjs` `resolverFor`) |
+| `E2E_FIREWALL_IMAGE`, `E2E_SERVER_IMAGE` | `localhost/probation:e2e`, `localhost/probation-server:e2e` | the product images compose runs |
+
+The switches (`E2E_SKIP_BUILD`, `E2E_PREBUILT`, `E2E_KEEP`) are on for any non-empty
+value, `0` included. A second stack at the same time also needs its own `E2E_BRIDGE_PORT`
+and `E2E_WORK`; the `private` network's subnet `10.77.0.0/24` is fixed in `compose.yml`
+and not parameterised.
 
 ## The stack
 
@@ -35,30 +43,39 @@ and openssl. `tests/e2e/signup_to_install.sh` runs the release witness alone.
 |---|---|---|
 | `postgres` | Postgres 16 | `postgres` |
 | `server` | management server and portal, plain HTTP | behind the gateway |
-| `gateway` | nginx, terminates TLS (the documented topology) | `portal.e2e.test`, `sync.e2e.test`, `fw1.e2e.test`, `fw2.e2e.test`, `fw-standalone.e2e.test` |
+| `gateway` | nginx (`compose/gateway-nginx.conf`): terminates TLS for the portal and sync names and hands the real peer to the server over PROXY protocol; package TLS for `fw1`, `fw2` and `fw-standalone` is routed by SNI and passed through unchanged to the firewall, which terminates it | `portal.e2e.test`, `sync.e2e.test`, `fw1.e2e.test`, `fw2.e2e.test`, `fw-standalone.e2e.test`, on `e2e` and on `clients` |
 | `firewall-1`, `firewall-2` | managed firewalls, sync interval 10 s | via the gateway |
 | `firewall-standalone` | no `[management]`; producer file in `$E2E_WORK/producer/blocklist.json` | via the gateway |
-| `fakes` | `fixtures/fakes/`: npm, PyPI, RubyGems (`rubygems.org`: compact index, tuple indexes, quick gemspecs, real `.gem` archives, the paged `timeframe_versions` API), Go (`proxy.golang.org`: `@v/list`, `@latest`, `.info`, `.mod` and real module `.zip` files with case-encoded paths; `sum.golang.org`: the checksum database reads), Cargo (`index.crates.io`: `config.json` and the sparse index with `pubtime`; `static.crates.io`: real `.crate` archives), NuGet (`api.nuget.org`: service index, flat container, gzip registration with linked pages, vulnerability database, repository signatures; `azuresearch-usnc.nuget.org`: search and autocomplete; `www.nuget.org`: the publish endpoints, recording every write), OSV, range API, OIDC IdP | `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org`, `api.osv.dev`, `api.pwnedpasswords.com`, `accounts.google.com`, `idp.e2e.test`; control API `http://fakes.e2e.test:8080` |
+| `fakes` | `fixtures/fakes/` (host map: `main.mjs` `hosts`): npm, a second npm registry, PyPI, RubyGems (`rubygems.org`: compact index, tuple indexes, quick gemspecs, real `.gem` archives, the paged `timeframe_versions` API), Go (`proxy.golang.org`: `@v/list`, `@latest`, `.info`, `.mod` and real module `.zip` files with case-encoded paths; `sum.golang.org`: the checksum database reads), Cargo (`index.crates.io`: `config.json` and the sparse index with `pubtime`; `static.crates.io`: real `.crate` archives; `crates.io`: publish, yank, owners and search), NuGet (`api.nuget.org`: service index, flat container, gzip registration with linked pages, vulnerability database, repository signatures; `azuresearch-usnc.nuget.org`: search and autocomplete; `www.nuget.org`: the publish endpoints, recording every write), Maven Central (`maven.mjs`: metadata, POM, JAR and sources with `Last-Modified`, checksum sidecars, plugin metadata, archetype catalog, a recording deploy endpoint), ConanCenter v2 (`conan.mjs`: the real files of `fixtures/conan`, uploads, revision ageing), OCI (`oci.mjs`: a Docker Hub with registry, token service and blob storage, `mcr.microsoft.com` foreign layers and `ghcr.io` as a second registry, serving the real images of `fixtures/oci`), certificate issuers with OCSP (`issuer.mjs`), a SIEM collector (`siem.mjs`), OSV, range API, OIDC IdP | `registry.npmjs.org`, `registry-b.e2e.test`, `pypi.org`, `files.pythonhosted.org`, `rubygems.org`, `index.crates.io`, `static.crates.io`, `crates.io`, `proxy.golang.org`, `sum.golang.org`, `api.nuget.org`, `azuresearch-usnc.nuget.org`, `www.nuget.org`, `repo.maven.apache.org`, `center2.conan.io`, `registry-1.docker.io`, `auth.docker.io`, `production.cloudfront.docker.com`, `mcr.microsoft.com`, `ghcr.io`, `ocsp-a.e2e.test`, `ocsp-b.e2e.test`, `api.osv.dev`, `api.pwnedpasswords.com`, `accounts.google.com`, `idp.e2e.test`; on `private`: `private-registry.e2e.test`, `private-ocsp.e2e.test` (10.77.0.2); control API `http://fakes.e2e.test:8080` (endpoints listed at the top of `main.mjs`) |
 | `mail` | mailpit, STARTTLS required | `mail.e2e.test` (SMTP 1025, API 8025) |
 | `bridge` | `fixtures/bridge.mjs`, the host's CONNECT proxy into the network | `127.0.0.1:$E2E_BRIDGE_PORT` |
-| `client-*` | pinned client containers (`sleep infinity`); `client-ruby` is Ruby 3.3 with RubyGems 3.5 and Bundler 2.5; `client-cargo` is Rust with Cargo 1.96.0; `client-go` is Go 1.26.0; `client-nuget` is the .NET SDK 8.0.416 (NuGet 6.11) | |
+| `client-*` | pinned client containers (`sleep infinity`) on the `clients` network only; `client-ruby` is Ruby 3.3 with RubyGems 3.5 and Bundler 2.5; `client-cargo` is Rust with Cargo 1.96.0; `client-go` is Go 1.26.0; `client-nuget` is the .NET SDK 8.0.416 (NuGet 6.11); `client-twine` is twine 7.0.0; `client-maven` is Maven 3.9.16 on Java 21 with its plugins pre-seeded and checked against `maven-image-seed.sha256`; `client-conan` is Conan 2.21.0; `client-oci` is skopeo and jq; `client-native` (all pinned clients and the native-lane runtime, `NET_ADMIN`, `pypi.org` mapped to 10.254.77.1) is built and started only by `scenarios/publishing-native-linux.mjs` | |
 
 How the stack stays offline and still tests the shipped binary (D1):
 
-- Everything except the bridge is on `e2e`, an `internal` network, so it has no route out.
-  Its subnet `11.220.0.0/24` is ordinary public unicast. The firewall's origin guard
+- Everything except the bridge is only on `internal` networks, so it has no route out: the
+  services on `e2e`, the client containers on `clients` (which reach the firewalls and the
+  portal through the gateway's aliases there), and `server`, `firewall-1` and `fakes` also
+  on `private` (10.77.0.0/24). The bridge is on `e2e` (`.11`) and on `edge`. The gateway is
+  `.10` and the server `.12` on `e2e`. The `e2e` subnet `11.220.0.0/24` is ordinary public unicast. The firewall's origin guard
   (`src/upstream/resolver.rs::is_public`) and the server's guard therefore accept it.
   It is not in any range the guard refuses: RFC 1918, 100.64/10, 198.18/15, the
   documentation ranges, 0/8, 240/4 and so on. It shadows nothing the stack needs, and
   nothing a CI host reaches: no service the stack or CI uses lives in 11.220.0.0/24.
 - The fakes hold the real hostnames as network aliases. `fixtures/make-ca.sh` makes a CA
-  per run and one certificate for every name. Only the test stack trusts the CA:
+  and one certificate for every name, valid for 7 days. The harness keeps them in
+  `$E2E_WORK/ca` and makes new ones only when `ca.pem` is missing or `make-ca.sh` changed
+  (its SHA-256 is stamped in `ca/fixture-source.sha256`); expiry is not checked, so delete
+  `$E2E_WORK/ca` when a kept work dir is older than 7 days. A new fake hostname goes into
+  the compose aliases, the `names` of `make-ca.sh` and the `hosts` map of
+  `fixtures/fakes/main.mjs`. Only the test stack trusts the CA:
   `SSL_CERT_FILE=/e2e/ca/ca.pem`. Both binaries verify TLS through rustls-native-certs,
   which honours `SSL_CERT_FILE` and `SSL_CERT_DIR`. So no system root is trusted either,
   and a request that leaked to the real internet would fail.
 - The host reaches the stack only through the bridge. The harness's HTTP client and
   Chromium both tunnel through it. Every service then has the same name, port and
-  certificate from the host as from inside. The bridge opens tunnels only to addresses
+  certificate from the host as from inside. Chromium does not have the e2e CA, so its
+  contexts are opened with `ignoreHTTPSErrors` and do not verify the certificate. The bridge opens tunnels only to addresses
   on `e2e`.
 
 The canary suite adds `compose/canary.yml`. The fakes are not started. The server and
@@ -68,8 +85,8 @@ Clients (D2), in `compose/clients/`:
 
 | Suite | Services |
 |---|---|
-| PR and up | `client-npm` (npm 12.2.1 on Node 24), `client-pip` (pip 26.2.2 on Python 3.15) |
-| nightly, release | `client-npm10` (Node 22), `client-npm11` (Node 24), `client-js` (pnpm 12.15.0, yarn 1.22.22), `client-yarn-berry` (yarn 4.18.1), `client-bun` (bun 1.4.4), `client-pip-previous` (pip 26.1.2), `client-uv` (uv 0.13.5), `client-poetry` (poetry 2.5.1) |
+| every suite (`CLIENTS` in `harness/stack.mjs`) | `client-npm` (npm 11.21.1 on Node 24), `client-pip` (pip 26.2.2 on Python 3.15), `client-uv` (uv 0.13.5), `client-twine`, `client-ruby`, `client-cargo`, `client-go`, `client-nuget`, `client-maven`, `client-conan`, `client-oci` |
+| nightly, release | `client-npm10` (Node 22), `client-npm11` (the npm of Node 24), `client-js` (pnpm 12.15.0, yarn 1.22.22), `client-yarn-berry` (yarn 4.18.1), `client-bun` (bun 1.4.4, pulled, not built), `client-pip-previous` (pip 26.1.2), `client-poetry` (poetry 2.5.1) |
 
 Each client trusts the e2e CA (`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `PIP_CERT`,
 `REQUESTS_CA_BUNDLE`).
@@ -92,7 +109,8 @@ throttle) count people, not the one host every harness request comes from. A
 scenario that wants one address for several requests passes it:
 `new h.Portal(undefined, "10.200.0.7")`.
 
-Between scenarios the fakes go back to their seed state and the mail sink is emptied.
+Between scenarios the fakes go back to their seed state (not in the canary suite) and the
+mail sink is emptied.
 The database is not reset. Each scenario makes its own accounts, orgs, keys and package
 names (`h.unique()`), so scenarios share one stack and run in any order. A scenario that
 breaks the stack (outages, restore, upgrade, disk full) sets `stack: "own"` and gets a
@@ -106,8 +124,10 @@ One file per scenario in `scenarios/`:
 export const meta = {
   id: "E2E-002",
   title: "npm block, refuse and unblock on two firewalls",
-  suites: ["pr", "nightly", "release"], // any of pr, nightly, release, canary
-  // stack: "own",                       // only if it breaks the stack
+  suites: ["pr", "nightly", "release"], // any of the suites run.mjs accepts (SUITES); [] runs only with --only
+  // stack: "own",                       // only if it breaks the stack; such scenarios run last
+  // clientHost: "native",               // refuses to run without --client-host native
+  // native: { npm: 1, pip: 1 },         // required in a native run: the least calls per client
 };
 
 export default async function (h) {
@@ -128,8 +148,12 @@ OSV enforcement sets that policy first: the platform layer as `h.operator`, or t
 own layer. The standalone firewall has `osv_mode = "enforce"` and the sample's 24-hour
 cooldown from its config file.
 
-A thrown error fails the scenario. Wait for a condition with a deadline (`h.waitFor`),
-never for a fixed time. There are no automatic retries.
+A thrown error fails the scenario, and so does a gateway log line that shows nginx ran
+out of connections (`harness/run.mjs`, checked after every scenario). Wait for a condition
+with a deadline (`h.waitFor(what, check, {timeout = 60000, every = 500})`), never for a
+fixed time. A scenario is never retried. The harness itself retries only a stack bring-up
+that failed in the container engine (up to 3 times) and resends an idempotent request that
+hit a stale kept-alive connection; both are counted in `harness-events.json`.
 
 What `h` offers (`harness/helpers.mjs`):
 
@@ -139,17 +163,27 @@ What `h` offers (`harness/helpers.mjs`):
 | `h.enableTotp(who)` | turns the authenticator on and signs in again with a code; `who.auth.code()` gives fresh codes |
 | `h.createKey(portal, name)` | `{key, npmrc, pipConf}` as the keys page shows them |
 | `h.policyPath(portal)`, `h.editPolicy(portal, fields)` | the policy page and one form post (`action: add_block`, ...) |
-| `h.activity(portal)` | the `/activity` rows |
-| `h.browser()` | a Playwright Chromium context (D3), with `browserSignUp`, `browserSignIn`, `browserCreateKey` |
-| `h.npm(args, {npmrc, client})`, `h.pip(args, {pipConf, client})`, `h.client(service, script, {files})` | a command in a client container, in a fresh directory; `{status, stdout, stderr}` |
-| `h.mail.latest(to)`, `h.mail.link(to, /path/)`, `h.mail.purge()` | mail from the sink |
-| `h.fakes.publishNpm`, `publishPypi`, `osvFlag`, `osvQueries`, `faults`, `requests`, `leakPassword`, `oidcNext`, `oidcRotate` | set the fakes' state (`fixtures/fakes/main.mjs` documents the fault modes) |
-| `h.request(url, {method, headers, body})` | any HTTP call into the stack, by its own names |
-| `h.stack.sql(statement)`, `h.backdate(table, column, interval, where)` | SQL as the owner; back-dating plus `h.restart("server")` drives the 30-day and 15-minute timers (D10) |
-| `h.restart`, `h.stop`, `h.start`, `h.postgresDown`, `h.postgresUp`, `h.firewallReady("fw1")` | service control |
-| `h.operator`, `h.bootstrap`, `h.firewalls`, `h.syncInterval`, `h.unique()` | |
+| `h.editPolicy(portal, fields, path)` | `path` is optional |
+| `h.activity(portal)` | the `/activity` rows, `[{at, key, ecosystem, package, result, rule, layer}]` |
+| `h.decisions(service, since)` | the firewall's "request decided" log fields since a time |
+| `h.browser()` | a Playwright Chromium context (D3) with the portal as `baseURL` and an address of its own; `h.browserSignUp(page, ...)`, `h.browserSignIn(page, ...)` and `h.browserCreateKey(page, name)` drive a page of it |
+| `h.npm(args, {npmrc, client, packageJson, files})`, `h.pip(args, {pipConf, client, files})`, `h.client(service, script, {files, dir})` | a command in a client container, in a fresh directory; `{status, stdout, stderr}`. There are no per-tool helpers for the other families: scenarios call `h.client("client-ruby" \| "client-cargo" \| "client-go" \| "client-nuget" \| "client-maven" \| "client-conan" \| "client-oci" \| "client-uv" \| "client-twine" \| ..., script)`. `h.client` throws under `--client-host native` |
+| `h.mail.latest(to, {timeout = 65000, subject})`, `h.mail.link(to, /path/)`, `h.mail.purge()` | mail from the sink |
+| `h.fakes.publishNpm`, `publishNpmB`, `publishPypi`, `osvFlag`, `osvQueries`, `faults`, `requests`, `reset`, `leakPassword`, `oidcNext`, `oidcRotate` | set the fakes' state (`fault` modes: `fixtures/fakes/main.mjs` header, plus `json`, `redirect`, `oversize` and `omit-revision` in its fault handler). `osvFlag` answers 400 to an ecosystem not spelled as OSV spells it; `ids: []` clears a flag |
+| `h.fakes.publishRubygems`, `publishCargo`, `cargoIndex`, `publishGo`, `goSumdb`, `publishNuGet`, `nugetVulnerability`, `publishMaven`, `mavenPlugin`, `publishConan`, `conanAge`, `publishOci`, `publishOciForeign`, `moveOci`, `ociSeen`, `ociTokens`, and `rubygemsWrites`, `cargoWrites`, `nugetWrites`, `mavenWrites`, `conanWrites`, `ociWrites` | the other families' fakes; `*Writes` read what a write reached |
+| `h.fakes.issueEnterprise`, `revokeEnterprise`, `enterpriseStatusMode` | the enterprise certificate issuers and their OCSP answers |
+| `h.request(url, {method, headers, body, timeout})` | any HTTP call into the stack, by its own names; `{status, headers, body, bytes, json()}` |
+| `h.stack.sql(statement)`, `h.stack.exec(service, argv, {input, check})`, `h.backdate(table, column, interval, where)` | SQL as the owner, a command in a service; back-dating plus `h.restart("server")` drives the 30-day and 15-minute timers (D10) |
+| `h.restart` (recreates the container), `h.stop`, `h.start`, `h.postgresDown`, `h.postgresUp`, `h.firewallReady("fw1")` | service control |
+| `h.operator`, `h.operatorEmail`, `h.bootstrap`, `h.firewalls` (`fw1`, `fw2`, `standalone`), `h.portalUrl`, `h.syncInterval`, `h.suite`, `h.caFile`, `h.clientHost`, `h.unique()` | |
+| `h.log`, `h.expect`, `h.waitFor`, `h.sleep`, `h.Portal`, `h.Authenticator`, `h.totp`, `h.close()` | |
 
-The deployment and operations scenarios (E2E-005 to E2E-010) also use
+Other harness modules scenarios import: `harness/people.mjs` (`Needs`, invitations and
+membership steps), `harness/portal-steps.mjs`, `harness/issuer-setup.mjs` and
+`harness/service-setup.mjs`.
+
+The deployment and operations scenarios (E2E-005 to E2E-010), and several portal and
+publishing scenarios, also use
 `harness/ops.mjs` (`const o = ops(h)`): the engine itself (`o.inspect`, `o.state`,
 `o.exits`, `o.logs`), one-off server commands (`o.server(["admin", ...])`), SQL as the
 app role (`o.sqlAs`), a fresh database (`o.freshDatabase`), commands in the background
@@ -160,12 +194,17 @@ config, token, image, volume, ...})`, removed by `o.removeExtras()`).
 the scenario go on; `o.settle()` fails it at the end. The log collector a firewall can
 ship to is `https://fakes.e2e.test/siem`; its batches are at
 `http://fakes.e2e.test:8080/siem/batches`. E2E-010 takes the previous release from
-`E2E_PREV_FIREWALL_IMAGE` and `E2E_PREV_SERVER_IMAGE`, or builds it from `E2E_PREV_REF`
-(default: the newest `v*` tag before HEAD, so the checkout needs its tags);
+`E2E_PREV_FIREWALL_IMAGE` (and then `E2E_PREV_SERVER_IMAGE`), or builds both from
+`E2E_PREV_REF` (default: the highest `v*` tag merged into HEAD, not on HEAD itself, so
+the checkout needs its tags; the server image only when that ref has
+`crates/probation-server/Dockerfile`);
 `E2E_BUILD_CPUSET` pins that build to some CPUs.
 
-The fakes' seed catalogue (`fixtures/fakes/npm.mjs`, `pypi.mjs`) is all older than 200
-days.
+The fakes' seed catalogue (`fixtures/fakes/npm.mjs`, `pypi.mjs`) is 200 days old or
+older (npm `e2e-left` 2.0.0 is exactly 200 days old at each reset). The other families
+each seed one 400-day-old package: RubyGems `e2e-seed` 1.0.0, Cargo `e2e-seed` 1.0.0, Go
+`example.com/e2e/seed` v1.0.0, NuGet `e2e.seed` 1.0.0, Maven `org.e2e:seed` 1.0, Conan
+`seed/1.0`; the OCI fake seeds `library/alpine:latest`.
 
 - npm: `e2e-left` 1.0.0, 1.1.0 and 2.0.0; `e2e-right` 1.0.0, which depends on
   `e2e-left ^1.0.0`; `@e2e/scoped` 1.0.0 and 1.0.1; `e2e-many` 1.0.0 to 1.59.0.
@@ -174,7 +213,8 @@ days.
   `h.fakes.publishNpm({name, version, ageSeconds: 3600})`.
 - The sdists name `flit_core` as their build backend, and the fakes do not serve it. An
   sdist-only install needs the backend published, or `--no-build-isolation` in an image
-  that has it.
+  that has it, or an sdist published with `publishPypi({..., backend: "intree"})`, which
+  builds with no build requirement.
 
 ## Accessibility walk (D11)
 
@@ -194,8 +234,8 @@ port of `crates/probation-policy`'s merge and edit check
 (`node tests/e2e/harness/pbt-model.mjs` runs its self-check).
 
 **PBT-model** (`fc.commands`, `fc.asyncModelRun`). Each run starts from a fixed cast
-(`cast` in `pbt.mjs`): two organisations, a group, members, a personal account and their
-keys. Then random commands follow: sign-up with the confirmation mail, sign-in and
+(`cast` in `pbt.mjs`): two organisations, a group, members (two org admins with an
+authenticator), personal accounts and their keys, and a 6-hour platform freeze. Then random commands follow: sign-up with the confirmation mail, sign-in and
 sign-out, the authenticator on and off, groups, invitations accepted or ignored, roles,
 moving and removing members, leave requests approved or refused, keys and service keys
 and their revocation, blocks (package, version, file), exceptions, freezes and switches,
@@ -215,7 +255,7 @@ third of the time, by anyone, so refusals are tested too. After every command:
 
 `CheckFirewall`, and the end of each run, ask fw1 or fw2 for a sample of keys what the
 model's effective policy says: blocked, held, allowed, or 401 for a key that no longer
-works, within one sync interval. The sample includes npm and PyPI versions flagged
+works, within one sync interval plus 5 s. The sample includes npm and PyPI versions flagged
 `MAL-*` by the fake OSV service, under randomly edited On, Log only and Off settings.
 axe checks a sample of the pages the run reached.
 
@@ -233,8 +273,11 @@ in Chromium's DOM). Without its CSRF token, or with another session's, every for
 answers 403 and writes nothing. Fleet settings push and rollout controls get the CSRF
 check; E2E-007 exercises their valid state transitions.
 
-A failure is shrunk to a minimal case. Its message, also the JUnit failure message,
-starts with the seed and the path, and lists the command sequence. Replay it:
+A failure is shrunk to a minimal case, except in `pr`, where shrinking is off and the run
+ends at the first failure. The JUnit failure message is the first line, "PBT failure,
+seed N path P after K shrinks: ..."; the command sequence follows in the failure body.
+PBT-forms reports "minimal case: form = value" instead and has no replay. Replay a
+PBT-model failure:
 
 ```sh
 E2E_PBT_SEED=… E2E_PBT_PATH=… E2E_PBT_REPLAY='…' node tests/e2e/harness/run.mjs --only PBT-model --suite pbt
@@ -248,35 +291,44 @@ E2E_PBT_SEED=… E2E_PBT_PATH=… E2E_PBT_REPLAY='…' node tests/e2e/harness/ru
 | `E2E_PBT_MAX_SHRINKS` | 0 | 40 | 200 | |
 | `E2E_PBT_FIREWALL_SAMPLE` | 1 | 3 | 4 | key and version pairs per firewall check |
 | `E2E_PBT_AXE_SAMPLE` | 1 | 1 | 2 | pages per run |
-| `E2E_PBT_FORM_RUNS` | | 400 | 4000 | values PBT-forms tries |
-| `E2E_PBT_DOM_SAMPLE` | | 10 | 40 | stored HTML values checked in Chromium |
+| `E2E_PBT_FORM_RUNS` | 40 | 400 | 4000 | values PBT-forms tries |
+| `E2E_PBT_DOM_SAMPLE` | 2 | 10 | 40 | stored HTML values checked in Chromium |
 | `E2E_PBT_SEED` | 20261054 | random | random | |
 
 Also `E2E_PBT_PATH`, `E2E_PBT_REPLAY`, `E2E_PBT_PEOPLE` (8), `E2E_PBT_MAIL` and
-`E2E_PBT_VERBOSE=1` (every command and its answer). A check that waits on a known
-product fix is logged as "needs F…" and fails the scenario at its end, as `Needs` does.
+`E2E_PBT_VERBOSE=1` (every command and its answer). Another suite (for example
+`--only PBT-model --suite nightly`) uses the `pbt` values. A check that waits on a known
+product fix is logged as "EXPECTED FAILURE, needs <tag>" and fails the scenario at its
+end, as `Needs` does.
 A product defect a run finds becomes a fixed sequence in `scenarios/pbt-regressions.mjs`.
 
 ## Native client host and the cluster probe (slice 29)
 
 `--client-host native` runs the pinned package clients (`native/pins.json`) on the host
-instead of in the client containers; `h.npm`/`h.pip` switch at that one seam
-(`harness/client-host.mjs`) and reach the stack through the bridge's CONNECT proxy
-(`E2E_BRIDGE_HOST`, default 127.0.0.1) with the e2e CA at `h.caFile`. It needs
-`NATIVE_PLATFORM` (`linux-x64`, `darwin-arm64`, `win32-x64`) and exactly the pinned tools;
-anything else exits 1 before a container exists. It never skips and never falls back to
+instead of in the client containers; `h.npm`/`h.pip` switch in `harness/helpers.mjs` to
+the native implementation of `harness/client-host.mjs` (`h.clientHost`) and reach the
+stack through the bridge's CONNECT proxy (`E2E_BRIDGE_HOST`, default 127.0.0.1, port
+`E2E_BRIDGE_PORT`) with the e2e CA at `h.caFile`. Each call gets its own HOME and
+USERPROFILE, an empty `NO_PROXY` and a 300 s timeout; native pip runs `NATIVE_PYTHON`
+(default `python`). It needs `NATIVE_PLATFORM` equal to the host's
+`<platform>-<arch>` and one of the pinned runners (`linux-x64`, `darwin-arm64`,
+`win32-x64`), and exactly the pinned tools; anything else exits 1 before a container
+exists (not checked under `--list`). It never skips and never falls back to
 containers: a scenario that declares `clientHost: "native"` refuses to run without the flag,
 a scenario without `meta.native` refuses to run with it, and the run fails unless every
 selected scenario ran and used each declared client (`meta.native = {npm: n, pip: n}`) at
 least n times; `h.client` (a client container) throws under the flag, scenarios without `meta.native`
-are rejected when the run is selected, and each JUnit testcase carries `client-host` and `<tool>-calls`
+are rejected when the run is selected, and each JUnit testcase carries `client-host` (`native` or `container`) and `<tool>-calls`
 properties. `node tests/e2e/native/client-host.test.mjs` checks these rules (it is in the native
 test list, `native/expected-asserts.json`, run by `native/run_tests.py`).
 
-A native runner on another machine than the stack needs the bridge reachable: publish it with
-`E2E_BRIDGE_BIND=<the Linux host's address>` (default `127.0.0.1`, unchanged) and run the runner with
-`E2E_BRIDGE_HOST=<that address>`. The bridge only tunnels to the e2e network, but a non-loopback bind
-exposes that tunnel to the network segment: bind a private interface only.
+`E2E_BRIDGE_BIND=<address>` (default `127.0.0.1`) publishes the bridge on another address,
+and `E2E_BRIDGE_HOST` points the native clients at it. That is only half of a native runner
+on another machine than the stack: `run.mjs` always starts the stack on its own host, the
+harness's own HTTP client always uses `127.0.0.1` (`harness/net.mjs` `configure`), and
+`h.caFile` is the local work dir. No workflow sets either variable. The bridge only tunnels
+to the e2e network, but a non-loopback bind exposes that tunnel to the network segment:
+bind a private interface only.
 
 - `E2E-service-native-smoke`: native npm and pip install through the shared service with no
   login, and a blocklisted npm package is refused with the service's 403 and a blocklisted PyPI package shows no versions. `--client-host native --only E2E-service-native-smoke`.
@@ -313,18 +365,82 @@ stay stopped past the restart delay), restart on the same state, crash restart, 
 uninstall (`native/service-lifecycle.mjs`), then runs the pinned native npm and pip through the shared service. `PROBATION_BIN` names the
 built binary (default `target/debug/probation`); `E2E_SERVICE_SCOPE=system|user` picks the scope (default: system as root or on Windows, else
 user); `E2E_SERVICE_DIRS=system` uses the platform's own locations (a disposable runner VM) instead of directories under the work dir. A
-developer host runs it with `systemd --user` under a unique unit name that is removed afterwards. The macOS and Windows runner lanes run
-`node tests/e2e/native/service-lifecycle-run.mjs` (no container stack). `.github/workflows/native-service.yml` holds the CI jobs.
+developer host runs it with `systemd --user` under a unique unit name that is removed afterwards (on Windows the service is always named
+`Probation`). The scenario's port is `18000 + pid % 1000`. The macOS and Windows runner lanes run
+`node tests/e2e/native/service-lifecycle-run.mjs` (no container stack, no npm or pip; port `E2E_SERVICE_PORT`, default 18080): they install
+the attested release package named by `E2E_SERVICE_PACKAGE`, checked against `E2E_SERVICE_SIGNER_WORKFLOW` and `E2E_SERVICE_SOURCE_DIGEST`
+(40 hex digits), instead of `PROBATION_BIN`. `.github/workflows/native-service.yml` holds the CI jobs; its Linux job runs
+`--only E2E-service-native --client-host native`. The installers' own checks (staging directory, ACLs, the Windows bin-directory fallback)
+are pinned by `native/install-service-ps1.test.mjs` and `native/service-lifecycle.test.mjs` in the native test list.
 
 ## The native publishing lane's registry address
 
-`E2E-publishing-native-linux` and the `native` job of `native-clients.yml` run the Node registry fakes next to the real `probation` binary. The
-service refuses a registry target in 127.0.0.0/8 whatever private CIDR the registry names (LS-F9, an absolute denylist), so the fakes listen on a
-private lane address, `10.254.77.1` (`NATIVE_LANE_ADDR`), that `native/stack.mjs` assigns to the loopback INTERFACE (`ip addr add ... dev lo` on
-Linux, needing root or `sudo -n`, in the container `CAP_NET_ADMIN`; `ifconfig lo0 alias` on macOS and `netsh` on the loopback pseudo-interface on
-Windows, both authored and not executed). Each registry is approved as one exact /32 of that address; the address is an IP SAN of the run's
-certificate (`fixtures/make-ca.sh`), `pypi.org` is mapped to it, and nothing leaves the machine. It must not lie in a subnet the compose stack uses
-(`compose.yml` has `10.77.0.0/24`).
+`E2E-publishing-native-linux` and the `native-clients` job ("native <platform>") of `native-clients.yml` (`native/publishing.mjs`) run the
+Node registry fakes next to the real `probation` binary. The service refuses a registry target in 127.0.0.0/8 whatever private CIDR the
+registry names (LS-F9, an absolute denylist), so the fakes listen on a private lane address, `10.254.77.1` (`NATIVE_LANE_ADDR`), that
+`native/stack.mjs` assigns to the loopback INTERFACE when it cannot already be bound (`ip addr add ... dev lo` on Linux, needing root or
+`sudo -n`, in the container `CAP_NET_ADMIN`; `ifconfig lo0 alias` on macOS; `netsh` on the loopback pseudo-interface on Windows). The macOS and
+Windows lanes have passed on hosted runners (`docs/plans/package-firewall-mvp-lf-v2/evidence/slice-31.md`). Setting `NATIVE_LANE_ADDR` to an
+existing local non-loopback address skips the assignment. Each registry is approved as one exact /32 of that address; the address is an IP SAN
+of the run's certificate (`fixtures/make-ca.sh` reads `NATIVE_LANE_ADDR`), and `pypi.org` is mapped to it: in the container by `extra_hosts`,
+on a host in the system hosts file, which is written only in CI (`GITHUB_ACTIONS`) or with `NATIVE_E2E_MAP_HOSTS=1`; otherwise the run fails unless `pypi.org` already
+resolves to the lane address.
+Nothing leaves the machine. It must not lie in a subnet the compose stack uses: the `e2e` network (`${E2E_NET}.0/24`, default
+`11.220.0.0/24`) and `private` (`10.77.0.0/24`).
+
+## The native publishing remote lane (`E2E-publishing-native-remote`)
+
+The native jobs of `native-clients.yml` also reach the REAL Linux policy server. Its `real-server` job starts
+`run.mjs --only E2E-publishing-native-remote` (suites `[]`, own stack, so only by id): the real stack, with only the policy snapshot exposed
+to the internet through a pinned cloudflared (`native/tunnel.json`: 2026.10.7 `cloudflared-linux-amd64` and its sha256;
+`native/cloudflared.mjs fetch` downloads it from the fixed URL, follows redirects only to github.com or `*.githubusercontent.com`, checks the
+digest before the file is named or made executable, and writes `CLOUDFLARED` to `$GITHUB_ENV`).
+
+| Variable | Default | |
+|---|---|---|
+| `E2E_REMOTE_DIR` | required | `handshake.json` (mode 0600), `release`, `result.json`, `cloudflared.pid` |
+| `CLOUDFLARED` | | the verified cloudflared binary |
+| `NATIVE_REMOTE_EXPECT` | `linux-x64,darwin-arm64,win32-x64` | the job labels that must have reached the server |
+| `NATIVE_REMOTE_DEADLINE_S` | 3600 | the hard deadline of the whole wait |
+| `E2E_TUNNEL=stub` | | no tunnel: the proxy's own http address stands in (local checks only) |
+| `CLOUDFLARE_TUNNEL_TOKEN` (secret), `NATIVE_TUNNEL_HOSTNAME` (variable) | unset: a quick tunnel | both set: the named tunnel (D33); one alone, or `NATIVE_TUNNEL_HOSTNAME` not a bare lowercase DNS name, fails before the stack is built |
+
+- Snapshot proxy (`native/snapshot-proxy.mjs`): listens on 127.0.0.1 (a random port for a quick tunnel, 8787 for a named one) and serves only
+  `GET /api/v1/policy/snapshot` (else 404). It accepts the run's throwaway key or a listed label's job key, compared in constant time (else
+  401), and forwards only the throwaway key upstream (an upstream error is 502). Unauthenticated requests are logged up to 10,000, then counted.
+- Quick tunnel: `cloudflared tunnel --url http://127.0.0.1:<port>`, 90 s per launch, retried only on exit 1 with "quick tunnel provisioning
+  failed with status 429" (waits 20, 40, 80, 160, 300, 300, 300 s).
+- Named tunnel: `takeNamedTunnel()` reads the token once and deletes `CLOUDFLARE_TUNNEL_TOKEN` from the harness environment before the stack
+  starts, so no child inherits it; cloudflared gets it only as `TUNNEL_TOKEN`, never in argv, and it is shown as `***` in the output tail. It is
+  ready on "Registered tunnel connection" at `https://<hostname>`, with no 429 retry. The tunnel's only route in the Cloudflare dashboard must be
+  `<hostname>` to `http://localhost:8787` plus the catch-all 404; nothing in this repository checks the routes. Named-tunnel runs share the
+  concurrency group `native-real-server-tunnel` and queue, never cancel. Only the `real-server` job holds the secret; `release.yml` passes it
+  by name, never `inherit`.
+- Each launch keeps one output tail per stream (the last 41 lines, at most 8 KiB each).
+- Rendezvous (`native/rendezvous.mjs`), through run artifacts `native-handshake-<attempt>` and `native-done-<label>-<attempt>`: the native
+  job's key is `prb_` + the first 32 characters of HMAC-SHA256(throwaway key, label). A handshake is refused unless its URL is exactly
+  `https://<NATIVE_TUNNEL_HOSTNAME>` (named) or matches `https://<name>.trycloudflare.com` (quick) and its key matches `prb_` + 32
+  alphanumerics. Commands: `client-wait` (50 min, writes `service.key` and `probe.key`), `client-probe` (needs `NATIVE_PROBE_KEY_FILE`),
+  `done`, `server-wait-ready` (fails when the harness process dies), `server-ensure-handshake` (writes a failed handshake so native jobs fail
+  fast), `server-wait-done`, `server-release` (requires `result.json` with `ok`), `server-teardown`.
+- The scenario passes only if `remoteSnapshotFindings` (`native/assertions.mjs`) finds the server job's own `linux-server` probe served,
+  a labelled probe from each expected label from a `Cf-Connecting-Ip` other than the server's, and an unlabelled request with each label's
+  job key from outside the server job (the native `probation` itself).
+- Locally: `E2E_TUNNEL=stub`, and `node tests/e2e/native/remote-sim.mjs <dir> [labels] [--skip-label X] [--no-native-request]` plays the
+  native jobs and writes `release`.
+
+`native-clients.yml` runs nightly (`23 4 * * *`), on `workflow_dispatch`, and from `release.yml`'s `native` job, which the `release` job
+needs. Its jobs: `native-clients` (matrix `linux-x64`, `darwin-arm64`, `win32-x64`, 100 min), `linux-managed` (120 min; the container
+harness for E2E-service-policy, E2E-publishing-npm-read, E2E-publishing-npm-actions, E2E-publishing-python-service,
+E2E-publishing-full-matrix and E2E-publishing-native-linux) and `real-server` (120 min). `native/check_workflow.py` pins the workflow's
+shape (concurrency, waits, the secret hand-off, `takeNamedTunnel`), with its tests in `native/check_workflow.test.py`.
+
+## Host network checks
+
+Before every browser launch or context, `settleHostNetwork` (`harness/stack.mjs`) waits up to 10 s until `ip -6 addr show tentative
+-dadfailed` is empty, and otherwise throws "harness setup: host network did not settle"; without a working `ip` it returns at once. Each
+wait is recorded as `hostNetworkSettles` in `harness-events.json`. A browser `ERR_NETWORK_CHANGED` writes `logs/<scenario>/ip-addr.txt`.
+`node --test tests/e2e/harness/*.test.mjs` (run by `rust.yml`) covers these and the gateway-log check.
 
 ## Suites
 
@@ -332,9 +448,10 @@ certificate (`fixtures/make-ca.sh`), `pypi.org` is mapped to it, and nothing lea
 |---|---|---|---|
 | `pr` | every pull request (`.github/workflows/e2e.yml`, 20 min) | PR clients | the merge |
 | `nightly` | nightly on main (90 min) | all | opens an issue |
-| `canary` | nightly, live registries (`canary.yml`) | PR clients | nothing; opens an issue |
-| `release` | on a tag (`release.yml`, 2 h), before anything is published | all | the release and the image push (D7) |
-| `release-native` | the native service lifecycle and the pinned native clients, with `--client-host native` (`native-service.yml` runs it on each operating system) | native | the release (through `native-service`) |
+| `canary` | nightly, live registries (the `canary` job of `e2e.yml`, 30 min) | PR clients | nothing; `report` opens an issue |
+| `release` | on a tag (`release.yml` job `e2e`, 180 min), before anything is published | all | the release and the image push (D7) |
+| `release-native` | the native service lifecycle and the pinned native clients, with `--client-host native`. No workflow runs the whole suite: `native-service.yml` runs `E2E-service-native` by id on Linux and the lifecycle alone (`service-lifecycle-run.mjs`) on macOS and Windows; `E2E-service-native-smoke` runs only by hand | native | the release (through `native-service`) |
+| (`native-clients.yml`) | nightly and from `release.yml` job `native`; see the remote lane above | native and container | the release |
 | `release-cluster` | the shared service behind a pinned containerd node (`cluster.yml` job `e2e-service-cluster`; needs `containerd`, `ctr` and `crictl` on the host) | container runtime | nothing automatically: the release runbook (docs/operations.md section 22) names it |
 | `pbt` | nightly, a job and stacks of its own (30 min) | PR clients | opens an issue |
 | `pbt-weekly` | Sundays (150 min) | PR clients | opens an issue |
@@ -342,11 +459,15 @@ certificate (`fixtures/make-ca.sh`), `pypi.org` is mapped to it, and nothing lea
 ### Image builds in CI
 
 Both Dockerfiles build in stages through cargo-chef. One layer holds the compiled
-dependencies, and only a change to `Cargo.toml` or `Cargo.lock` invalidates it. A second
+dependencies, and only a change to `Cargo.toml`, `Cargo.lock` or `rust-toolchain.toml`
+invalidates it. A second
 layer compiles this workspace's own crates. The runtime stage is unchanged. `e2e.yml`
 builds both images with buildx and the GitHub Actions cache (`mode=max`, one scope per
 image), then runs the harness with `E2E_PREBUILT=1`. The release gate builds without a
-cache, so nothing a branch wrote into the cache can reach a published image.
+cache, so nothing a branch wrote into the cache can reach a published image: its
+`build-images` job runs a plain `docker build` and records each image ID
+(`sha256:<64 hex>`), the `e2e` job loads the images by artifact id and checks the IDs
+before and after the suite, and the `images` job pushes by those recorded IDs.
 
 Measured locally with 16 cores (`podman build --no-cache`):
 

@@ -399,7 +399,7 @@ BACKGROUND = re.compile(r"(?<![&>|<])&(?![&>])")
 RELEASE_JOB_PERMS = {"tag-guard": None, "test": None, "build-images": {"contents": "read"}, "e2e": None, "native": {"contents": "read", "actions": "read"},
                      "native-service": ATTEST_PERMS, "codeql": {"contents": "read", "security-events": "write"}, "build": None, "build-windows": None,
                      "release": {"contents": "write", "id-token": "write"}, "attest": ATTEST_PERMS, "publish-release": {"contents": "write"}, "publish": None,
-                     "images": {"contents": "read", "packages": "write"}}
+                     "install-published": {"contents": "read", "attestations": "read"}, "images": {"contents": "read", "packages": "write"}}
 need(set(release) == set(RELEASE_JOB_PERMS), f"release.yml must have exactly the jobs {sorted(RELEASE_JOB_PERMS)}, found {sorted(release)}: a new job could build and push what e2e never tested (security-6-1)")
 for job_name, perms_ in RELEASE_JOB_PERMS.items():
     need(same((release.get(job_name) or {}).get("permissions"), perms_), f"release.yml job {job_name} must have permissions exactly {perms_!r} (security-6-3)")
@@ -436,6 +436,28 @@ for job_name, job in release.items():
     if sensitive:
         chain = needed(job_name)
         need({"native", "e2e"} <= chain, f"release.yml job {job_name} writes, publishes or uses secrets or an environment, so it must transitively need native and e2e (it needs {sorted(chain)})")
+
+# Finish sweep, item 4 (D25, D30): install-published installs the PUBLISHED package on each OS with the full verification, refuses one flipped byte,
+# and runs only after a real tag published the release. Its hosted run is authored, not executed, until a real v*.*.* tag.
+published_install_path = option("--published-install", root / "tests/e2e/native/published-install.py")
+ip = release.get("install-published") or {}
+ip_needs = [ip.get("needs")] if isinstance(ip.get("needs"), str) else (ip.get("needs") or [])
+need({"tag-guard", "publish-release"} <= set(ip_needs), f"release.yml job install-published must need tag-guard and publish-release (it runs only after a real tag published the release; D25, D30), found {ip_needs}")
+ip_matrix = ((ip.get("strategy") or {}).get("matrix") or {}).get("include") or []
+need(sorted(str(m.get("os")) for m in ip_matrix) == ["macos-latest", "ubuntu-latest", "windows-latest"] and ip.get("runs-on") == "${{ matrix.os }}", f"release.yml job install-published must run on exactly ubuntu-latest, macos-latest and windows-latest, found {ip_matrix}")
+ip_text = json.dumps(ip)
+need(not re.search(r"--dev-package|-DevPackage|-NoVerify|--no-verify|--allow-unverified", ip_text, re.I), "release.yml job install-published must not pass --dev-package, -DevPackage, -NoVerify, --no-verify or --allow-unverified: the full verification must run")
+need(not re.search(r"gh\s+release\s+(create|upload|edit|delete)|gh\s+api|cosign\s+sign|attest-build-provenance|git\s+push|docker\s+push|cargo\s+publish|id-token|secrets\.", ip_text), "release.yml job install-published must publish, sign, attest and push nothing")
+ip_runs = [str(st.get("run", "")) for st in ip.get("steps") or []]
+need(any(re.search(r"gh release download\b", r) for r in ip_runs) and any("tests/e2e/native/published-install.py" in r for r in ip_runs), "release.yml job install-published must download the published release (gh release download) and run tests/e2e/native/published-install.py")
+need(any(str(st.get("uses", "")).startswith("sigstore/cosign-installer@") for st in ip.get("steps") or []), "release.yml job install-published must install cosign (a release package refuses without it)")
+# The flipped-byte refusal and the proof that the verification ran live in the script the job runs.
+ip_script = published_install_path.read_text(encoding="utf-8") if published_install_path.is_file() else ""
+for fragment_, why_ in (("flip_one_byte(flipped)", "flips one byte of the copy"), ("bad = run(flipped, refused_root)", "installs the flipped copy"), ("assert bad.returncode != 0", "requires the flipped copy to be refused"),
+                        ('"does not verify" in bad.stdout', "requires the refusal to come from the attestation or signature check"), ("assert not any(refused_root.iterdir())", "requires that the refused copy wrote nothing"),
+                        ("assert good.returncode == 0", "requires the genuine package to install"), ('"Verified the attestation", "Verified the cosign signature"', "requires both verifications to have run"),
+                        ('FORBIDDEN = ("--dev-package", "-DevPackage", "-NoVerify", "--no-verify", "--allow-unverified")', "refuses to run an installer given a verification bypass")):
+    need(fragment_ in ip_script, f"tests/e2e/native/published-install.py must contain `{fragment_}` ({why_})")
 
 # Slice 25: native-service.yml gates the release (release.yml's native-service job calls it), so it is held to the same rules as the
 # workflows above: SHA-pinned actions, read-only token, callable only by release.yml or by hand, and no step whose failure can be
@@ -537,6 +559,78 @@ fi
 '''
 credential_runs = [str(step.get("run", "")) for step in tools_steps if step.get("name") == CREDENTIAL_STEP]
 need(credential_runs == [CREDENTIAL_RUN], f"native-service.yml `{CREDENTIAL_STEP}` must run exactly the credential_temp/key_acl tests with their pass counts (Windows 6, macOS 16)")
+
+# Missing-test sweep (W1): four lanes that run only on a hosted runner. Each step is pinned whole (name, shell, env, body), once, in its job:
+# a gutted body, a dropped SKIPPED gate, a lowered pass count or a second copy elsewhere keeps the job green, so each fails here.
+def lane_steps(job_name):
+    return ((service.get("jobs") or {}).get(job_name) or {}).get("steps") or []
+
+
+def pin_lane(job_name, step_name, run, *, extra=None, after=None, why):
+    """Exactly one step called `step_name` in `job_name`, with exactly `run` and no keys besides name, run and `extra` (its shell and env);
+    with `after`, directly after the step of that name."""
+    steps = lane_steps(job_name)
+    at = [i for i, st in enumerate(steps) if st.get("name") == step_name]
+    anywhere = sum(1 for other in (service.get("jobs") or {}) for st in lane_steps(other) if st.get("name") == step_name)
+    need(len(at) == 1 and anywhere == 1, f"native-service.yml must have exactly one `{step_name}` step, in job {job_name} ({why})")
+    if len(at) != 1:
+        return
+    step = steps[at[0]]
+    need(str(step.get("run", "")) == run, f"native-service.yml `{step_name}` must run exactly its pinned body ({why})")
+    need({k: v for k, v in step.items() if k not in ("name", "run")} == (extra or {}), f"native-service.yml `{step_name}` may carry only {sorted(extra or {})} besides name and run: no `if`, no continue-on-error ({why})")
+    if after:
+        need(at[0] > 0 and steps[at[0] - 1].get("name") == after, f"native-service.yml `{step_name}` must come directly after `{after}` ({why})")
+
+
+LIVE_GO_STEP = "Live Go checksum database through the firewall (linux-x64)"
+LIVE_GO_RUN = """if [ "$RUNNER_OS" = Linux ]; then
+  cargo test --locked --test go_native -- --ignored live_go_verifies_the_real_checksum_database_through_the_firewall --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/go-live.log"
+  if grep -q "SKIPPED" "$RUNNER_TEMP/go-live.log"; then echo "the live Go lane did NOT run"; grep "SKIPPED" "$RUNNER_TEMP/go-live.log"; exit 1; fi
+  grep -q "^test result: ok. 1 passed" "$RUNNER_TEMP/go-live.log"
+else
+  echo "the live Go checksum database lane runs on linux-x64 only"
+fi
+"""
+pin_lane("tools", LIVE_GO_STEP, LIVE_GO_RUN, extra={"shell": "bash", "env": {"TMPDIR": "${{ runner.temp }}", "TEMP": "${{ runner.temp }}", "TMP": "${{ runner.temp }}"}},
+         why="the real checksum database is an ignored test that only this step runs")
+need(any(st.get("name") == LIVE_GO_STEP for st in lane_steps("tools")) and [i for i, st in enumerate(lane_steps("tools")) if st.get("name") == LIVE_GO_STEP][0] > [i for i, st in enumerate(lane_steps("tools")) if st.get("name") == "Native Cargo, Go, NuGet and RubyGems clients against the firewall"][0],
+     "native-service.yml `" + LIVE_GO_STEP + "` must come after the native clients step")
+
+INSTALL_LOCAL_STEP = "install-local.sh systemd branch as root (legacy unit adopted, foreign unit untouched)"
+INSTALL_LOCAL_RUN = """exe=$(cargo test --locked --test install_local --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.name == "install_local" and .executable != null) | .executable')
+sudo -E env "PATH=$PATH" "$exe" systemd_branch --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/install-local.log"
+if grep -q "SKIPPED" "$RUNNER_TEMP/install-local.log"; then echo "the install-local.sh systemd branch did NOT run"; grep "SKIPPED" "$RUNNER_TEMP/install-local.log"; exit 1; fi
+grep -q "^test result: ok. 2 passed" "$RUNNER_TEMP/install-local.log"
+"""
+pin_lane("service-linux", INSTALL_LOCAL_STEP, INSTALL_LOCAL_RUN, after="Native lifecycle and native package tools (system scope, systemd)",
+         why="the legacy-unit adoption and the foreign-unit refusal of scripts/install-local.sh run as root only here")
+
+USER_MANAGER_STEP = "systemd user manager for the upgrade rollback tests"
+USER_MANAGER_RUN = """sudo loginctl enable-linger "$USER"
+echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+timeout 60 bash -c 'until XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user is-active default.target; do sleep 1; done'
+"""
+pin_lane("service-linux", USER_MANAGER_STEP, USER_MANAGER_RUN, after=INSTALL_LOCAL_STEP, why="a hosted runner has no systemd --user manager until lingering starts one")
+ROLLBACK_STEP = "Upgrade rollback against the real user manager (validates, then dies at start)"
+ROLLBACK_RUN = """cargo test --locked --test service_scripts -- an_upgrade_to_a_binary_that_validates_but_does_not_start_is_rolled_back --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/rollback.log"
+if grep -q "SKIPPED" "$RUNNER_TEMP/rollback.log"; then echo "the rollback test did NOT run"; grep "SKIPPED" "$RUNNER_TEMP/rollback.log"; exit 1; fi
+grep -q "^test result: ok. 1 passed" "$RUNNER_TEMP/rollback.log"
+"""
+pin_lane("service-linux", ROLLBACK_STEP, ROLLBACK_RUN, after=USER_MANAGER_STEP, why="the test prints SKIPPED without a user manager, which would pass a plain `cargo test`")
+LIFECYCLE_STEP = "Native lifecycle tests with no skipped lane"
+LIFECYCLE_RUN = """cargo test --locked --test native_lifecycle -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-lifecycle.log"
+if grep -q "SKIPPED" "$RUNNER_TEMP/native-lifecycle.log"; then echo "a native lifecycle test did NOT run"; grep "SKIPPED" "$RUNNER_TEMP/native-lifecycle.log"; exit 1; fi
+grep -q "^test result: ok. " "$RUNNER_TEMP/native-lifecycle.log"
+"""
+pin_lane("service-linux", LIFECYCLE_STEP, LIFECYCLE_RUN, after=ROLLBACK_STEP, why="tests/native_lifecycle.rs prints SKIPPED where it cannot run")
+# The Windows lifecycle step is the only run of the real SCM exit-75 case (a managed firewall pushed settings by a stand-in policy server, restarted
+# by the SCM) and of the ps1 upgrade rollback (a binary that validates and dies at start): it must run service-lifecycle-run.mjs once, system scope and
+# system directories (a real Probation service), with the scratch directory the certificate and the stand-in program are written under.
+win_runs = [st for st in lane_steps("service-windows") if "service-lifecycle-run.mjs" in str(st.get("run", ""))]
+need(len(win_runs) == 1 and all((win_runs[0].get("env") or {}).get(k) == v for k, v in (("E2E_SERVICE_SCOPE", "system"), ("E2E_SERVICE_DIRS", "system"), ("NATIVE_TEST_SCRATCH", "${{ runner.temp }}"))),
+     "native-service.yml job service-windows must run service-lifecycle-run.mjs once with E2E_SERVICE_SCOPE and E2E_SERVICE_DIRS system and NATIVE_TEST_SCRATCH ${{ runner.temp }} (the SCM exit-75 and upgrade-rollback cases write there)")
+need(len(win_runs) == 1 and "E2E_SERVICE_PACKAGE" in str(win_runs[0].get("run", "")) and (service.get("jobs") or {}).get("service-windows", {}).get("runs-on") == "windows-2025",
+     "native-service.yml job service-windows must run the lifecycle from the package on windows-2025")
 
 # Slice 30 review: the seeded Maven plugin repository is compared with the committed manifest right after the seed step, on a cache hit and a
 # miss alike (no `if`), so a poisoned cache or a changed mirror fails the job instead of feeding the Maven lane.
@@ -941,6 +1035,12 @@ def cjob_text(name):
 need("check_kubernetes.py" in cjob_text("static") and "kubeconform -strict" in cjob_text("static") and "kubectl kustomize" in cjob_text("static"), "cluster.yml static: check_kubernetes.py, kubectl kustomize and kubeconform -strict are required")
 need("kernel.apparmor_restrict_unprivileged_userns=0" in cjob_text("netns") and "cargo test --locked --test cluster_peer -- --include-ignored" in cjob_text("netns"), "cluster.yml netns: the sysctl step and the ignored cluster_peer test are required")
 explicit_toolchain("cluster.yml", cwf)
+# Finish sweep, item 6: the two userns tests of tests/service_scripts.rs are #[ignore]d, so no scheduled run executed them. netns runs them
+# right after the sysctl step that lets an unprivileged user namespace exist, by exact name.
+USERNS_TESTS = "cargo test --locked --test service_scripts -- --include-ignored a_sticky_tmpdir_of_another_user_is_not_used_userns a_noexec_tmpdir_does_not_refuse_install_or_upgrade_userns"
+netns_runs = [str(st.get("run", "")) for st in (cjobs.get("netns") or {}).get("steps", [])]
+need(USERNS_TESTS in netns_runs and netns_runs.index(USERNS_TESTS) > min([i for i, r_ in enumerate(netns_runs) if "kernel.apparmor_restrict_unprivileged_userns=0" in r_] or [len(netns_runs)]), f"cluster.yml netns: a step after the sysctl step must run exactly `{USERNS_TESTS}`")
+need(all(f"fn {name_}()" in (root / "tests/service_scripts.rs").read_text(encoding="utf-8") for name_ in USERNS_TESTS.split()[-2:]), "cluster.yml netns: both userns test names must exist in tests/service_scripts.rs")
 need("run.mjs --only E2E-service-cluster-probe --only E2E-service-cluster" in cjob_text("e2e-service-cluster"), "cluster.yml e2e-service-cluster: both scenarios are required")
 need("run-kind-lane.sh" in cjob_text("kind") and "run-kind-lane.sh" in cjob_text("cri-node"), "cluster.yml kind and cri-node: both run tests/e2e/cluster/run-kind-lane.sh")
 # Slice 30 review: the kind job runs both CNIs, and the Cilium CLI it installs is checked against a pinned sha256 before it is extracted.

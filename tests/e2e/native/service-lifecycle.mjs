@@ -9,6 +9,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync,
 import { homedir, tmpdir } from "node:os";
 import net from "node:net";
 import { dirname, join } from "node:path";
+import { startPolicyFake } from "./policy-fake.mjs";
 import { fileURLToPath } from "node:url";
 
 /// install-service.ps1 declares `[switch]$NoStart`; the POSIX installer takes `--no-start`.
@@ -275,6 +276,9 @@ export async function exercise(ctx) {
   // 7. Settings restart (exit 75): the supervisor's reaction to a failure exit.
   const exit75 = ctx.exit75;
   if (exit75) note("exit75", await exit75({ ...ctx, commands: c, run, must, mainPid, serviceUp, plistFile }));
+  // 7b. Windows: an upgrade to a binary that validates and then dies at start is rolled back (the POSIX equivalent is tests/service_scripts.rs,
+  // run against a real systemd --user manager by native-service.yml).
+  if (platform === "win32" && ctx.upgradeRollback !== false) note("upgrade rollback", await windowsUpgradeRollback({ ...ctx, commands: c, run, expect, serviceUp, listen }));
 
   // 8. Upgrade with the same binary keeps config, blocklist and data; then uninstall keeps them and removes the definition.
   must(c.stop, "stop before upgrade");
@@ -363,10 +367,25 @@ export function systemDirs(platform) {
 }
 
 
-/// Settings restart as the supervisor sees it: the process ends with 75. The real binary ends with 75 only after a settings push
-/// from a policy server (tests/managed_sync.rs, E2E-settings-push); here the supervisor's reaction to exactly that exit status
-/// is exercised on the real installed definition with a stand-in that exits 75.
-export async function exit75Hook({ platform, scope, name, commands: c, run, must, expect, serviceUp, port, plistFile }) {
+/// The standalone config of a lane, made managed: the sync interval (a top-level key, so it goes above every table) and a
+/// `[management]` table that names the policy server and the file holding its token. A managed firewall asks that server what changed
+/// every `syncSeconds` and applies a settings push by writing the overlay and exiting 75 (C105).
+export const managedConfigText = (text, { url, tokenFile, syncSeconds }) => {
+  if (/^\s*\[management\]/m.test(text) || /^\s*sync_interval_seconds\s*=/m.test(text)) throw new Error("the config is already managed or sets its own sync interval");
+  // TOML literal strings (single quotes) take a Windows path without escaping
+  return `sync_interval_seconds = ${syncSeconds}\n${text.endsWith("\n") ? text : `${text}\n`}\n[management]\nurl = "${url}"\ntoken_file = '${tokenFile}'\n`;
+};
+
+/// The settings push the lane sends: a valid overlay (a key a push may set, tests/managed_sync.rs t_settings_push).
+export const SETTINGS_PUSH = { revision: 1, toml: "max_active_requests = 64\n" };
+
+/// Settings restart as the supervisor sees it: the process ends with 75. On systemd and launchd the supervisor's reaction to exactly that
+/// exit status is exercised on the real installed definition with a stand-in that exits 75. On Windows the real thing runs: the installed
+/// service is made a managed firewall of a stand-in policy server (policy-fake.mjs, under a certificate this host trusts), the server
+/// pushes settings, and the real binary writes the overlay and exits 75 without reporting Stopped, which only the SCM's own failure
+/// action can answer.
+export async function exit75Hook(ctxArgs) {
+  const { platform, scope, name, commands: c, run, must, expect, serviceUp, port, plistFile } = ctxArgs;
   if (platform === "linux") {
     const dropIn = scope === "user" ? join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "systemd/user", `${name}.service.d`) : `/etc/systemd/system/${name}.service.d`;
     mkdirSync(dropIn, { recursive: true });
@@ -406,9 +425,108 @@ export async function exit75Hook({ platform, scope, name, commands: c, run, must
     await waitFor("the real binary listening again", 30_000, serviceUp);
     return "launchd restarted the job after status 75 (runs >= 2, last exit code 75), then the real definition came back";
   }
-  // Windows: the SCM answers a process that ends WITHOUT reporting Stopped (what exit 75 and any fatal error do, src/lifecycle.rs)
-  // exactly as it answers a killed process; that path is the crash step above, and the operator stop stayed stopped.
-  return "same SCM failure path as the crash step (process ends without Stopped -> restart action); the real exit-75 push needs a policy server and is covered by E2E-settings-push";
+  // Windows: the real thing (below).
+  return windowsSettingsRestart(ctxArgs);
+}
+
+/// Windows: a certificate for 127.0.0.1 and localhost that this host trusts (LocalMachine\Root), and the PFX the stand-in policy server serves
+/// it from. The firewall's TLS verifier is the platform's, so no environment variable could stand in for the trust store. The self-signed
+/// certificate is an end entity (not a CA) and lives three hours; `remove` takes it out of both stores.
+function windowsTrustedCertificate({ run, scratch }) {
+  const pfx = join(scratch, "policy-fake.pfx");
+  const cer = join(scratch, "policy-fake.cer");
+  const passphrase = createHash("sha256").update(`${process.pid}-${Date.now()}`).digest("hex");
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "$cert = New-SelfSignedCertificate -Subject 'CN=probation-policy-fake' -TextExtension @('2.5.29.17={text}DNS=localhost&IPAddress=127.0.0.1') -KeyAlgorithm RSA -KeyLength 2048 -KeyExportPolicy Exportable -CertStoreLocation Cert:\\LocalMachine\\My -NotAfter (Get-Date).AddHours(3)",
+    `$pw = ConvertTo-SecureString -String '${passphrase}' -AsPlainText -Force`,
+    `Export-PfxCertificate -Cert $cert -FilePath '${pfx}' -Password $pw | Out-Null`,
+    `Export-Certificate -Cert $cert -FilePath '${cer}' | Out-Null`,
+    `Import-Certificate -FilePath '${cer}' -CertStoreLocation Cert:\\LocalMachine\\Root | Out-Null`,
+    "$cert.Thumbprint",
+  ].join("; ");
+  const made = run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]);
+  const thumbprint = made.stdout.trim().split(/\s+/).pop();
+  if (made.status !== 0 || !/^[0-9A-F]{40}$/i.test(thumbprint ?? "")) throw new Error(`cannot make the policy server's certificate: ${made.status}: ${made.stdout}${made.stderr}`);
+  return {
+    pfx: readFileSync(pfx),
+    passphrase,
+    remove() {
+      run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", `Remove-Item -LiteralPath 'Cert:\\LocalMachine\\Root\\${thumbprint}', 'Cert:\\LocalMachine\\My\\${thumbprint}' -ErrorAction SilentlyContinue`]);
+      rmSync(pfx, { force: true });
+      rmSync(cer, { force: true });
+    },
+  };
+}
+
+/// Windows (02-design-and-slices.md, platform lifecycle: exit75): the installed service becomes a managed firewall of a stand-in policy
+/// server, which then pushes settings. The real binary writes the overlay and ends with status 75 WITHOUT reporting Stopped, which the SCM
+/// counts as a failure and answers with the restart action the installer configured; the restarted service must serve again and report
+/// the pushed settings revision to the server. The standalone config is restored afterwards.
+async function windowsSettingsRestart({ dirs, commands: c, run, must, expect, mainPid, serviceUp, port, platform, name }) {
+  const scratch = process.env.NATIVE_TEST_SCRATCH ?? tmpdir();
+  const configFile = join(dirs.config, "config.toml");
+  const tokenFile = join(dirs.config, "policy.token");
+  const original = readFileSync(configFile);
+  const token = createHash("sha256").update(`token-${process.pid}-${Date.now()}`).digest("hex");
+  const tls = windowsTrustedCertificate({ run, scratch });
+  const fake = await startPolicyFake({ token, tls: { pfx: tls.pfx, passphrase: tls.passphrase } });
+  try {
+    must(c.stop, "stop before the managed config");
+    writeFileSync(tokenFile, `${token}\n`);
+    writeFileSync(configFile, managedConfigText(original.toString("utf8"), { url: fake.url, tokenFile, syncSeconds: 3 }));
+    must(c.start, "start as a managed firewall");
+    await waitFor("the managed service listening", 60_000, serviceUp);
+    await waitFor("the managed firewall's first check-in with the stand-in policy server", 60_000, () => fake.reports.length > 0);
+    expect(fake.refused.length === 0, `the policy server refused the firewall's token: ${fake.refused}`);
+    expect(fake.reports[0].settings_revision === 0, `before any push the firewall reports settings revision 0, got ${fake.reports[0].settings_revision}`);
+    const before = mainPid();
+    expect(before > 0, "the managed service has a process");
+    fake.push(SETTINGS_PUSH);
+    // The process ends (exit 75, no Stopped); the SCM's failure action restarts it (5 s on the first and second failure, 60 s on the third).
+    await waitFor("the SCM to restart the service after exit 75", 150_000, async () => (await serviceUp()) && mainPid() !== before);
+    await waitFor("the restarted firewall to report the pushed settings revision", 90_000, () => fake.reports.some((report) => report.settings_revision === SETTINGS_PUSH.revision));
+    expect(fake.reports.every((report) => report.failed_revision === null && report.last_apply_error === null), `a push was refused: ${JSON.stringify(fake.reports.filter((report) => report.last_apply_error))}`);
+    const overlay = join(dirs.data, "managed-settings.toml");
+    expect(existsSync(overlay) && readFileSync(overlay, "utf8") === SETTINGS_PUSH.toml, "the overlay holds exactly the pushed settings");
+    expect(await listening(port), "the restarted firewall serves again");
+  } finally {
+    run(c.stop);
+    writeFileSync(configFile, original);
+    rmSync(tokenFile, { force: true });
+    // what a managed firewall keeps in its data directory is not part of the standalone service's state
+    for (const entry of readdirSync(dirs.data)) if (entry.startsWith("managed-")) rmSync(join(dirs.data, entry), { recursive: true, force: true });
+    tls.remove();
+    await fake.close();
+  }
+  must(c.start, "start the standalone service again");
+  await waitFor("the standalone service listening again", 60_000, serviceUp);
+  return `the installed ${name} service, made a managed firewall of a stand-in policy server, received a settings push, ended with status 75 without Stopped, was restarted by the SCM (pid ${mainPid()}) and reported settings revision ${SETTINGS_PUSH.revision}; the overlay held the push`;
+}
+
+/// Windows: an upgrade to a binary that passes check-config and then dies at start is rolled back (install-service.ps1, upgrade): the
+/// previous binary is back byte for byte and the previous service runs again. The stand-in is a console program (built here with
+/// Add-Type) that accepts `check-config` and exits 1 for anything else, which is what the service host sees as a process that ended
+/// before it reported Running. It is not verified (-NoVerify): that is the installer's own check, tested elsewhere.
+async function windowsUpgradeRollback({ dirs, run, expect, serviceUp, platform, name, script, listen }) {
+  const scratch = process.env.NATIVE_TEST_SCRATCH ?? tmpdir();
+  const standIn = join(scratch, `stand-in-${process.pid}.exe`);
+  const built = run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+    `Add-Type -OutputAssembly '${standIn}' -OutputType ConsoleApplication -TypeDefinition 'public static class P { public static int Main(string[] a) { return (a.Length > 0 && a[0] == "check-config") ? 0 : 1; } }'`]);
+  expect(built.status === 0 && existsSync(standIn), `cannot build the stand-in program: ${built.status}: ${built.stdout}${built.stderr}`);
+  const installed = join(dirs.bin, "probation.exe");
+  const before = sha256(installed);
+  try {
+    const bad = commands({ platform, scope: "system", name, script, binary: standIn, dirs, listen });
+    const out = run(bad.upgrade(["-NoVerify"]));
+    const text = `${out.stdout}${out.stderr}`.replace(/\s+/g, " ");
+    expect(out.status !== 0 && text.includes("The upgrade failed: restoring the previous files"), `an upgrade to a binary that dies at start must fail and roll back, got ${out.status}: ${text.slice(-600)}`);
+    expect(sha256(installed) === before, "the previous binary is back, byte for byte");
+    await waitFor("the previous service running again", 90_000, serviceUp);
+  } finally {
+    rmSync(standIn, { force: true });
+  }
+  return "an upgrade to a binary that passes check-config and dies at start failed with the installer's rollback text, the previous probation.exe is byte-identical, and the previous service serves again";
 }
 
 

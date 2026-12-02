@@ -81,7 +81,7 @@ def rel_edit(job, old, new):
 good_rust = (root / ".github/workflows/rust.yml").read_text(encoding="utf-8")
 
 
-def check(text, release=None, rust=None):
+def check(text, release=None, rust=None, script=None):
     with tempfile.TemporaryDirectory(dir=scratch) as d:
         path = pathlib.Path(d) / "wf.yml"
         path.write_text(text, encoding="utf-8")
@@ -94,6 +94,10 @@ def check(text, release=None, rust=None):
             rs = pathlib.Path(d) / "rust.yml"
             rs.write_text(rust, encoding="utf-8")
             command += ["--rust", str(rs)]
+        if script is not None:
+            sc = pathlib.Path(d) / "published-install.py"
+            sc.write_text(script, encoding="utf-8")
+            command += ["--published-install", str(sc)]
         r = run_checker_in_process(command)
         return r.returncode, r.stdout + r.stderr
 
@@ -410,6 +414,21 @@ release_mutations = {
     "release.yml: the test job without the disk env (job 140995520151)": good_release.replace('    env:\n      CARGO_PROFILE_DEV_DEBUG: line-tables-only\n      CARGO_INCREMENTAL: "0"\n', "", 1),
     "release.yml: the test job does not free the runner's disk (job 140995520151)": good_release.replace("      - name: Free the runner's disk\n        run: |\n          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL\n          df -h /\n", "", 1),
     "release.yml: the runner's disk freed by a step that may be skipped (job 140995520151)": good_release.replace("      - name: Free the runner's disk\n", "      - name: Free the runner's disk\n        if: false\n", 1),
+    # Finish sweep item 4 (D25, D30): the published-package install job.
+    "install-published: no longer needs tag-guard (D30)": good_release.replace("  install-published:\n    needs: [publish-release, tag-guard]\n", "  install-published:\n    needs: [publish-release]\n", 1),
+    "install-published: no longer needs publish-release (it would install a draft)": good_release.replace("  install-published:\n    needs: [publish-release, tag-guard]\n", "  install-published:\n    needs: [tag-guard]\n", 1),
+    "install-published: passes --dev-package": good_release.replace('"$RUNNER_TEMP/work"\'', '"$RUNNER_TEMP/work" --dev-package\'', 1),
+    "install-published: passes -NoVerify": good_release.replace("          PYTHON: ${{ matrix.python }}\n", "          PYTHON: ${{ matrix.python }}\n          INSTALL_ARGS: -NoVerify\n", 1),
+    "install-published: the Windows leg dropped": good_release.replace("          - os: windows-latest\n            target: x86_64-pc-windows-msvc\n            ext: zip\n            python: python\n", "", 1),
+    "install-published: the macOS leg dropped": good_release.replace("          - os: macos-latest\n            target: aarch64-apple-darwin\n            ext: tar.gz\n            python: python3\n", "", 1),
+    "install-published: cosign not installed": rel_edit("install-published", "      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3\n", ""),
+    "install-published: the install script not run": good_release.replace("tests/e2e/native/published-install.py", "tests/e2e/native/other.py", 1),
+    "install-published: edits the release": good_release.replace("          PYTHON: ${{ matrix.python }}\n        run: '\"$PYTHON\"", "          PYTHON: ${{ matrix.python }}\n        run: gh release edit \"$REF_NAME\" --draft\n      - env:\n          PYTHON: ${{ matrix.python }}\n        run: '\"$PYTHON\"", 1),
+    "install-published: signs with cosign": good_release.replace("          PYTHON: ${{ matrix.python }}\n        run: '\"$PYTHON\"", "          PYTHON: ${{ matrix.python }}\n        run: cosign sign-blob --yes x\n      - env:\n          PYTHON: ${{ matrix.python }}\n        run: '\"$PYTHON\"", 1),
+    "install-published: id-token granted": good_release.replace("    permissions:\n      contents: read\n      attestations: read\n", "    permissions:\n      contents: read\n      attestations: read\n      id-token: write\n", 1),
+    "install-published: contents: write": good_release.replace("    permissions:\n      contents: read\n      attestations: read\n", "    permissions:\n      contents: write\n      attestations: read\n", 1),
+    "install-published: a job-level if": good_release.replace("  install-published:\n    needs: [publish-release, tag-guard]\n", "  install-published:\n    needs: [publish-release, tag-guard]\n    if: always()\n", 1),
+    "install-published: an unpinned action": good_release.replace("sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3\n      - name: Download", "sigstore/cosign-installer@v4\n      - name: Download", 1),
 }
 # rust.yml mutations (code-review-5-4): the same toolchain rule, run through --rust.
 rust_mutations = {
@@ -493,6 +512,25 @@ service_mutations = {
     "native-service: the credential-reads allowance used outside tools": swap("      - name: Install and start the pinned Docker Engine\n", "      - name: Windows and macOS credential-reads folder checks\n        if: ${{ !cancelled() }}\n"),
     "native-service: the credential-reads step runs nothing (echo ok) (security-5-3)": swap("cargo test --locked --lib --test credential_temp -- credential_temp key_acl --nocapture --test-threads=1 2>&1 | tee \"$RUNNER_TEMP/credential-temp.log\"", "echo ok"),
     "native-service: the Windows credential-reads pass count lowered (security-5-3)": swap('[ "$n" -ge 6 ]', '[ "$n" -ge 0 ]'),
+    # W1 missing-test sweep: the four hosted-only lanes.
+    "native-service: the live Go lane never skips loudly (SKIPPED gate removed)": swap('if grep -q "SKIPPED" "$RUNNER_TEMP/go-live.log"; then echo "the live Go lane did NOT run"; grep "SKIPPED" "$RUNNER_TEMP/go-live.log"; exit 1; fi\n', ''),
+    "native-service: the live Go lane passes without the test having run (pass count removed)": swap('            grep -q "^test result: ok. 1 passed" "$RUNNER_TEMP/go-live.log"\n', '            true\n'),
+    "native-service: the live Go lane runs the wrong test": swap("-- --ignored live_go_verifies_the_real_checksum_database_through_the_firewall", "-- live_go_verifies_the_real_checksum_database_through_the_firewall"),
+    "native-service: the live Go step dropped (renamed)": swap("      - name: Live Go checksum database through the firewall (linux-x64)\n", "      - name: Live Go\n"),
+    "native-service: the live Go step runs on every OS but is guarded by an if": swap("      - name: Live Go checksum database through the firewall (linux-x64)\n        shell: bash\n", "      - name: Live Go checksum database through the firewall (linux-x64)\n        if: ${{ !cancelled() }}\n        shell: bash\n"),
+    "native-service: install-local.sh systemd branch step dropped": swap("      - name: install-local.sh systemd branch as root (legacy unit adopted, foreign unit untouched)\n", "      - name: install-local\n"),
+    "native-service: install-local.sh systemd branch not run as root": swap('sudo -E env "PATH=$PATH" "$exe" systemd_branch', 'env "PATH=$PATH" "$exe" systemd_branch'),
+    "native-service: install-local.sh systemd branch SKIPPED gate removed": swap('if grep -q "SKIPPED" "$RUNNER_TEMP/install-local.log"; then echo "the install-local.sh systemd branch did NOT run"; grep "SKIPPED" "$RUNNER_TEMP/install-local.log"; exit 1; fi\n', ''),
+    "native-service: install-local.sh systemd branch lowers the pass count": swap('"^test result: ok. 2 passed" "$RUNNER_TEMP/install-local.log"', '"^test result: ok." "$RUNNER_TEMP/install-local.log"'),
+    "native-service: install-local.sh systemd branch runs one test only": swap("systemd_branch --nocapture", "systemd_branch::a_foreign_unit_is_left_untouched_and_the_install_refuses --nocapture"),
+    "native-service: the user manager step without lingering": swap('sudo loginctl enable-linger "$USER"\n', 'true\n'),
+    "native-service: the rollback test without its SKIPPED gate": swap('if grep -q "SKIPPED" "$RUNNER_TEMP/rollback.log"; then echo "the rollback test did NOT run"; grep "SKIPPED" "$RUNNER_TEMP/rollback.log"; exit 1; fi\n', ''),
+    "native-service: the rollback test runs a different test": swap("-- an_upgrade_to_a_binary_that_validates_but_does_not_start_is_rolled_back --nocapture", "-- an_upgrade --nocapture"),
+    "native-service: the rollback step runs before the user manager exists": swap("      - name: systemd user manager for the upgrade rollback tests\n", "      - name: systemd user manager\n"),
+    "native-service: the Windows lifecycle without its scratch directory (the exit-75 certificate and stand-in program)": good_service[:good_service.index("  service-windows:\n")] + good_service[good_service.index("  service-windows:\n"):].replace("          NATIVE_TEST_SCRATCH: ${{ runner.temp }}\n", "", 1),
+    "native-service: the Windows lifecycle at user scope": good_service[:good_service.index("  service-windows:\n")] + good_service[good_service.index("  service-windows:\n"):].replace("          E2E_SERVICE_SCOPE: system\n", "          E2E_SERVICE_SCOPE: user\n", 1),
+    "native-service: the native lifecycle tests without their SKIPPED gate": swap('if grep -q "SKIPPED" "$RUNNER_TEMP/native-lifecycle.log"; then echo "a native lifecycle test did NOT run"; grep "SKIPPED" "$RUNNER_TEMP/native-lifecycle.log"; exit 1; fi\n', ''),
+    "native-service: the rollback step moved out of service-linux": swap("      - name: Upgrade rollback against the real user manager (validates, then dies at start)\n", "      - name: Upgrade rollback against the real user manager (validates, then dies at start)\n        if: false\n"),
     "native-service: the macOS credential-reads pass count lowered (security-5-3)": swap('[ "$n" -ge 16 ]', '[ "$n" -ge 0 ]'),
     "native-service: the key_acl tests filtered out (security-5-3)": swap("-- credential_temp key_acl --nocapture", "-- credential_temp --nocapture"),
     "native-service: the credential-reads OS guard flipped (security-5-3)": swap('if [ "$RUNNER_OS" = Linux ]; then\n            echo "Linux runs these tests in rust.yml"', 'if [ "$RUNNER_OS" != Linux ]; then\n            echo "Linux runs these tests in rust.yml"'),
@@ -671,6 +709,26 @@ for name, release_text in release_mutations.items():
     elif "FAIL " not in out or "Traceback" in out:
         failed.append(name)
         print(f"CRASH (not a clean FAIL): {name}: {out[-300:]}")
+# Finish sweep item 4: the flipped-byte refusal and the proof that the verification ran live in published-install.py, which the checker reads.
+good_script = (here / "published-install.py").read_text(encoding="utf-8")
+script_mutations = {
+    "published-install.py: the byte is never flipped": good_script.replace("    flip_one_byte(flipped)\n", "", 1),
+    "published-install.py: the flipped copy may install": good_script.replace("    assert bad.returncode != 0, ", "    assert True, ", 1),
+    "published-install.py: the refusal need not come from the verification": good_script.replace('    assert "does not verify" in bad.stdout, "the flipped package was refused, but not by the attestation or signature check"\n', "", 1),
+    "published-install.py: the refused copy may leave files": good_script.replace("        assert not any(refused_root.iterdir()), f\"the refused package wrote {list(refused_root.rglob('*'))}\"\n", "", 1),
+    "published-install.py: the genuine package need not install": good_script.replace("    assert good.returncode == 0, ", "    assert True, ", 1),
+    "published-install.py: the verification need not have run": good_script.replace('("Verified the attestation", "Verified the cosign signature")', '()', 1),
+    "published-install.py: a verification bypass is allowed": good_script.replace('FORBIDDEN = ("--dev-package", "-DevPackage", "-NoVerify", "--no-verify", "--allow-unverified")', "FORBIDDEN = ()", 1),
+}
+for name, script_text in script_mutations.items():
+    assert script_text != good_script, f"{name}: mutation changed nothing"
+    code, out = check(good, script=script_text)
+    if code == 0:
+        failed.append(name)
+        print(f"BYPASS (checker passed): {name}")
+    elif "FAIL " not in out or "Traceback" in out:
+        failed.append(name)
+        print(f"CRASH (not a clean FAIL): {name}: {out[-300:]}")
 def run_checker(*extra):
     r = run_checker_in_process([str(checker), *extra])
     return r.returncode, r.stdout + r.stderr
@@ -830,6 +888,11 @@ with tempfile.TemporaryDirectory(dir=scratch) as d:
         "Cilium CLI checked after it is extracted (slice 30 review)": csub('          echo "$CILIUM_CLI_SHA256  $RUNNER_TEMP/cilium.tgz" | sha256sum --check\n          tar -xzf "$RUNNER_TEMP/cilium.tgz" -C "$RUNNER_TEMP/bin" cilium\n', '          tar -xzf "$RUNNER_TEMP/cilium.tgz" -C "$RUNNER_TEMP/bin" cilium\n          echo "$CILIUM_CLI_SHA256  $RUNNER_TEMP/cilium.tgz" | sha256sum --check\n'),
         "Cilium CLI sha256 left unpinned (slice 30 review)": csub("  CILIUM_CLI_SHA256: b987ad0d195310d3fc96553aa7bcd41d1e97b64713ecdfee3eb48dd27e1ec7d7\n", "  CILIUM_CLI_SHA256: latest\n"),
         "curl -k": csub('curl -fsSL -o "$RUNNER_TEMP/kubeconform.tgz"', 'curl -k -fsSL -o "$RUNNER_TEMP/kubeconform.tgz"'),
+        "the userns tests step removed (finish sweep item 6)": csub("      - run: cargo test --locked --test service_scripts -- --include-ignored a_sticky_tmpdir_of_another_user_is_not_used_userns a_noexec_tmpdir_does_not_refuse_install_or_upgrade_userns\n", ""),
+        "the userns tests without --include-ignored (they would be ignored, finish sweep item 6)": csub("service_scripts -- --include-ignored a_sticky", "service_scripts -- a_sticky"),
+        "one userns test dropped (finish sweep item 6)": csub(" a_noexec_tmpdir_does_not_refuse_install_or_upgrade_userns\n", "\n"),
+        "a userns test name misspelt, so it would match nothing (finish sweep item 6)": csub("a_sticky_tmpdir_of_another_user_is_not_used_userns", "a_sticky_tmpdir_of_another_user_is_not_used"),
+        "the userns tests before the sysctl step (finish sweep item 6)": csub("      - run: cargo test --locked --test service_scripts -- --include-ignored a_sticky_tmpdir_of_another_user_is_not_used_userns a_noexec_tmpdir_does_not_refuse_install_or_upgrade_userns\n", "").replace("      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0\n      - run: cargo test --locked --test cluster_peer", "      - run: cargo test --locked --test service_scripts -- --include-ignored a_sticky_tmpdir_of_another_user_is_not_used_userns a_noexec_tmpdir_does_not_refuse_install_or_upgrade_userns\n      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0\n      - run: cargo test --locked --test cluster_peer", 1),
     }
     for name, text in cluster_mutations.items():
         extra_checks.append(f"cluster.yml: {name}")
@@ -864,4 +927,4 @@ with tempfile.TemporaryDirectory(dir=scratch) as d:
         print(f"a real meta must be found: {out}")
 if failed:
     sys.exit(1)
-print(f"check_workflow.test: {len(mutations) + len(release_mutations) + len(probe_mutations) + len(extra_checks)} bypasses all fail, known-good passes")
+print(f"check_workflow.test: {len(mutations) + len(release_mutations) + len(script_mutations) + len(probe_mutations) + len(extra_checks)} bypasses all fail, known-good passes")

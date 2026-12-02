@@ -81,6 +81,34 @@ jobs:
         run: >
           sudo -E env "PATH=$PATH" "VIRTUAL_ENV=${VIRTUAL_ENV:-}"
           node tests/e2e/harness/run.mjs --only E2E-service-native --client-host native
+      # scripts/install-local.sh's systemd branch, as root, with `systemctl` and `sudo` stand-ins: a planted legacy unit is adopted
+      # (kept as probation.service.legacy-*) and installed through install-service.sh, a foreign unit is left untouched (exit 1).
+      # The tests say SKIPPED where they cannot run (not root, no systemd): a skipped test fails the job.
+      - name: install-local.sh systemd branch as root (legacy unit adopted, foreign unit untouched)
+        run: |
+          exe=$(cargo test --locked --test install_local --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.name == "install_local" and .executable != null) | .executable')
+          sudo -E env "PATH=$PATH" "$exe" systemd_branch --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/install-local.log"
+          if grep -q "SKIPPED" "$RUNNER_TEMP/install-local.log"; then echo "the install-local.sh systemd branch did NOT run"; grep "SKIPPED" "$RUNNER_TEMP/install-local.log"; exit 1; fi
+          grep -q "^test result: ok. 2 passed" "$RUNNER_TEMP/install-local.log"
+      # An upgrade to a binary that passes check-config and then dies at start is rolled back to the previous one, against a real
+      # systemd --user manager. The hosted runner has none until lingering starts one for the runner account.
+      - name: systemd user manager for the upgrade rollback tests
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          timeout 60 bash -c 'until XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user is-active default.target; do sleep 1; done'
+      - name: Upgrade rollback against the real user manager (validates, then dies at start)
+        run: |
+          cargo test --locked --test service_scripts -- an_upgrade_to_a_binary_that_validates_but_does_not_start_is_rolled_back --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/rollback.log"
+          if grep -q "SKIPPED" "$RUNNER_TEMP/rollback.log"; then echo "the rollback test did NOT run"; grep "SKIPPED" "$RUNNER_TEMP/rollback.log"; exit 1; fi
+          grep -q "^test result: ok. 1 passed" "$RUNNER_TEMP/rollback.log"
+      # tests/native_lifecycle.rs says SKIPPED when the host has no route to an outside address (the outside-host refusal check); on this
+      # runner it has one, so any SKIPPED is a lane that did not run.
+      - name: Native lifecycle tests with no skipped lane
+        run: |
+          cargo test --locked --test native_lifecycle -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-lifecycle.log"
+          if grep -q "SKIPPED" "$RUNNER_TEMP/native-lifecycle.log"; then echo "a native lifecycle test did NOT run"; grep "SKIPPED" "$RUNNER_TEMP/native-lifecycle.log"; exit 1; fi
+          grep -q "^test result: ok. " "$RUNNER_TEMP/native-lifecycle.log"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
@@ -433,6 +461,22 @@ jobs:
           cargo test --locked --test cargo_native --test go_native --test nuget_native --test rubygems_native -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/tools.log"
           if grep -q "SKIPPED" "$RUNNER_TEMP/tools.log"; then echo "a native lane did NOT run"; grep "SKIPPED" "$RUNNER_TEMP/tools.log"; exit 1; fi
           grep -c "^test .* ok$" "$RUNNER_TEMP/tools.log"
+      # The live Go checksum database (real proxy.golang.org and sum.golang.org through the firewall): an ignored test, so the step above
+      # never runs it. Linux only, where the lane is pinned; the other OSes say so and run nothing.
+      - name: Live Go checksum database through the firewall (linux-x64)
+        shell: bash
+        env:
+          TMPDIR: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            cargo test --locked --test go_native -- --ignored live_go_verifies_the_real_checksum_database_through_the_firewall --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/go-live.log"
+            if grep -q "SKIPPED" "$RUNNER_TEMP/go-live.log"; then echo "the live Go lane did NOT run"; grep "SKIPPED" "$RUNNER_TEMP/go-live.log"; exit 1; fi
+            grep -q "^test result: ok. 1 passed" "$RUNNER_TEMP/go-live.log"
+          else
+            echo "the live Go checksum database lane runs on linux-x64 only"
+          fi
       # The credential-reads folder checks on the platforms rust.yml (ubuntu only) does not run: Windows (handle pinning, reparse points,
       # owner and DACL) and macOS (the descriptor code with the named body-file fallback and the rustix `Dir` sweep). It runs even when the
       # step above failed (`!cancelled()`), so one failed lane never hides this evidence; the job still fails with that step.

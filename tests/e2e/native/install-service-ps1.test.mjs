@@ -497,6 +497,54 @@ $script:Rules = @((New-Rule $svc $modify), (New-Rule 'S-1-5-32-545' ([Security.A
     assert.ok(out.includes("planted.txt") && !out.includes("CASE-OK"), `${name}: the refusal names the file (${out})`);
   }
 
+  // RC2-1 (evidence/slice-25.md:174): the release-marker refusals, observed through the whole script. The package is the scratch directory
+  // (the script sits beside probation.exe, so the binary is the shipped one), with SHA256SUMS listing it. Unmarked: refused unless -DevPackage.
+  // Marked: a missing gh, cosign or bundle refuses unless -NoVerify. gh and cosign are fakes that succeed, so only the bundle is missing.
+  // POSIX-run: the fake icacls and the stubbed trust checks; win32-run: the real ones, and .cmd fakes for gh and cosign (hosted: pending (coordinator dispatch)).
+  {
+    reset();
+    const pkgBin = join(scratch, "probation.exe"); writeFileSync(pkgBin, "package bytes");
+    const sums = join(scratch, "SHA256SUMS"), marker = join(scratch, "RELEASE-PACKAGE");
+    writeFileSync(sums, `${createHash("sha256").update("package bytes").digest("hex")}  probation.exe\n`);
+    const root = join(scratch, "sysroot-marker"); mkdirSync(join(root, "Temp"), { recursive: true });
+    const stubs = posix ? `function Get-StageParentRisk { $null }\nfunction Assert-Trusted {}\nfunction Get-DaclViolation { $null }\n${NPD}` : "";
+    const fakes = join(scratch, "fakebin-verify"); mkdirSync(fakes);
+    for (const tool of ["gh", "cosign"]) {
+      if (posix) { writeFileSync(join(fakes, tool), "#!/bin/sh\nexit 0\n"); chmodSync(join(fakes, tool), 0o755); }
+      else writeFileSync(join(fakes, `${tool}.cmd`), "@exit /b 0\r\n");
+    }
+    const withFakes = `$env:PATH = '${fakes}${posix ? ":" : ";"}' + $env:PATH\n`;
+    const run = (name, extraArgs, { ok, phrase, fake }) => {
+      const dirs = ["cfg-m", "data-m", "log-m", "bin-m"].map((d) => join(scratch, d));
+      const out = runDriver(name, null, { ok, phrase, stubs, sysroot: root, extra: fake ? withFakes : "", fullArgs: ["install", "-ConfigDir", dirs[0], "-DataDir", dirs[1], "-LogDir", dirs[2], "-BinDir", dirs[3], "-Binary", pkgBin, ...extraArgs] });
+      return { out, dirs };
+    };
+    const nothingWritten = (name, dirs) => {
+      for (const d of dirs) assert.ok(!existsSync(d), `${name}: ${d} was not created`);
+      assert.deepEqual(readdirSync(join(root, "Temp")), [], `${name}: no stage is left in the system Temp`);
+    };
+    try {
+      // (a) no marker, no -DevPackage: refused before any directory, config or service record exists
+      let r = run("marker-missing", [], { ok: false, phrase: "has no RELEASE-PACKAGE marker, so it is not a release package and its provenance cannot be verified: pass -DevPackage to install a build you made yourself anyway" });
+      nothingWritten("marker-missing", r.dirs);
+      assert.ok(!r.out.includes("Installed service"), `marker-missing: no install went on (${r.out})`);
+      // the same package with -DevPackage gets past the marker, with the loud warning (the hosted-only tail is not asserted)
+      r = run("marker-dev-package", ["-DevPackage"], { ok: false, phrase: "is not marked as a release (-DevPackage): it is installed without a provenance guarantee", fake: true });
+      assert.ok(!r.out.includes("RELEASE-PACKAGE marker, so it is not"), `marker-dev-package: the marker refusal is gone (${r.out})`);
+      // (b) the marker but no cosign bundle: refused; -NoVerify proceeds with the DISABLED warning
+      writeFileSync(marker, "");
+      r = run("bundle-missing", [], { ok: false, phrase: "this is a release package and its cosign bundle is missing", fake: true });
+      assert.ok(r.out.includes("download probation-<version>-<target>.sigstore.json, or pass -NoVerify"), `bundle-missing: names the way out (${r.out})`);
+      nothingWritten("bundle-missing", r.dirs);
+      r = run("bundle-missing-noverify", ["-NoVerify"], { ok: false, phrase: "verification of", fake: true });
+      assert.ok(r.out.includes("is DISABLED (-NoVerify): its hashes, attestation and signature are NOT checked"), `bundle-missing-noverify: the DISABLED warning (${r.out})`);
+      assert.ok(!r.out.includes("cosign bundle is missing"), `bundle-missing-noverify: the bundle refusal is skipped (${r.out})`);
+    } finally {
+      for (const f of [sums, marker]) rmSync(f, { force: true });
+      for (const d of ["cfg-m", "data-m", "log-m", "bin-m", "fakebin-verify"]) rmSync(join(scratch, d), { recursive: true, force: true });
+    }
+  }
+
   // Windows only: the ACL effects of security-6-8 and security-6-10, with the real icacls and Get-Acl.
   if (!posix) {
     const owner = `icacls '${scratch}' /setowner *S-1-5-32-544 | Out-Null\n`;
