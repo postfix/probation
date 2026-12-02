@@ -46,6 +46,15 @@ const ARTIFACT_TOTAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 // stalled upstream write holds its permit up to 15 minutes. Add a body-progress watchdog if that matters.
 const UPLOAD_BODY_BYTES: u64 = 1 << 20;
 
+/// The total deadline for a request carrying a body of `len` bytes.
+fn body_total_timeout(len: u64) -> Duration {
+    if len > UPLOAD_BODY_BYTES {
+        ARTIFACT_TOTAL_TIMEOUT
+    } else {
+        METADATA_TOTAL_TIMEOUT
+    }
+}
+
 /// reqwest's custom redirect policy does not carry the default loop protection, so
 /// the chain length is bounded here.
 const MAX_REDIRECT_HOPS: usize = 5;
@@ -263,11 +272,7 @@ fn same_origin_policy(origins: OriginSet, archives: bool) -> redirect::Policy {
 #[async_trait]
 impl Transport for ReqwestTransport {
     async fn send_action(&self, req: ActionRequest) -> Result<ActionResponse, UpstreamError> {
-        let total = if req.body_len > UPLOAD_BODY_BYTES {
-            ARTIFACT_TOTAL_TIMEOUT
-        } else {
-            METADATA_TOTAL_TIMEOUT
-        };
+        let total = body_total_timeout(req.body_len);
         let (origins, client) = self.selected_within(
             Some(&req.origin),
             &req.private_cidrs,
@@ -333,20 +338,13 @@ impl Transport for ReqwestTransport {
     }
 
     async fn fetch_oci(&self, req: OciRequest) -> Result<OciResponse, UpstreamError> {
-        let long = req
-            .body
-            .as_ref()
-            .is_some_and(|(_, length)| *length > UPLOAD_BODY_BYTES);
+        let total = body_total_timeout(req.body.as_ref().map_or(0, |(_, length)| *length));
         let (origins, client) = self.selected_within(
             req.origin.as_ref(),
             &req.private_cidrs,
             false,
             false,
-            if long {
-                ARTIFACT_TOTAL_TIMEOUT
-            } else {
-                METADATA_TOTAL_TIMEOUT
-            },
+            total,
             None,
             false,
         )?;
@@ -778,4 +776,20 @@ pub fn refusal_in(err: &(dyn std::error::Error + 'static)) -> Option<UpstreamErr
         current = err.source();
     }
     None
+}
+
+#[cfg(test)]
+mod upload_timeout_tests {
+    use super::*;
+
+    /// A body over 1 MiB is an upload and gets the 15-minute lifetime; one at or under it keeps the 30-second metadata deadline.
+    #[test]
+    fn a_body_over_one_mib_gets_the_artifact_deadline() {
+        let mib = 1u64 << 20;
+        assert_eq!(body_total_timeout(0), METADATA_TOTAL_TIMEOUT);
+        assert_eq!(body_total_timeout(mib), METADATA_TOTAL_TIMEOUT);
+        assert_eq!(body_total_timeout(mib + 1), ARTIFACT_TOTAL_TIMEOUT);
+        assert_eq!(METADATA_TOTAL_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(ARTIFACT_TOTAL_TIMEOUT, Duration::from_secs(900));
+    }
 }

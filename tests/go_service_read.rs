@@ -659,3 +659,105 @@ async fn a_block_published_while_a_go_file_is_in_flight_wins() {
     assert_eq!(status, 403, "{body}");
     assert!(!body.contains("old snapshot"));
 }
+
+/// The process tables stay bounded: one cell per module (128), whatever the number of modules asked about.
+#[tokio::test]
+async fn the_process_tables_stay_bounded() {
+    let f = start(0, None).await;
+    for n in 0..200 {
+        f.registry.answer(
+            &format!("/open.example/m{n}/@v/v1.0.0.info"),
+            FakeAnswer::Body(info("v1.0.0", Some(OLD))),
+        );
+        f.registry.answer(
+            &format!("/open.example/m{n}/@v/v1.0.0.mod"),
+            FakeAnswer::Body(mod_text(&format!("open.example/m{n}"))),
+        );
+        assert_eq!(
+            f.server
+                .get(&format!("/go/open.example/m{n}/@v/v1.0.0.mod"))
+                .await
+                .status()
+                .as_u16(),
+            200
+        );
+    }
+    let [docs, versions] = probation::go_modules::serve::table_sizes(&f.server.app());
+    assert!(docs <= 128 && versions <= 8192, "{docs} {versions}");
+    f.server.shutdown().await;
+}
+
+/// A module with more dated versions than the table holds (8192) forgets them all and asks upstream again: the table
+/// clears, the next read of a forgotten version re-asks its `.info`, and the verdicts stay right (a young version is
+/// still refused, an old one still served).
+#[tokio::test]
+async fn crossing_the_version_table_bound_clears_it_and_the_next_read_asks_again() {
+    const VERSIONS: usize = 70;
+    let f = start(7 * 86_400, None).await;
+    let name = |n: usize| format!("v1.0.{n}");
+    let youngest = name(VERSIONS - 1);
+    f.registry.answer(
+        "/big.example/m/@v/list",
+        FakeAnswer::Body((0..VERSIONS).map(|n| format!("{}\n", name(n))).collect()),
+    );
+    for n in 0..VERSIONS {
+        let date = if n == VERSIONS - 1 {
+            "2026-04-05T12:00:00Z"
+        } else {
+            OLD
+        };
+        f.registry.answer(
+            &format!("/big.example/m/@v/{}.info", name(n)),
+            FakeAnswer::Body(info(&name(n), Some(date))),
+        );
+        f.registry.answer(
+            &format!("/big.example/m/@v/{}.mod", name(n)),
+            FakeAnswer::Body(mod_text("big.example/m")),
+        );
+    }
+    let list = || async { f.server.get("/go/big.example/m/@v/list").await };
+    // The first list dates the newest 64; the table then holds exactly them.
+    assert_eq!(list().await.status().as_u16(), 200);
+    let [_, held] = probation::go_modules::serve::table_sizes(&f.server.app());
+    assert_eq!(held, 64);
+    // Fill it to the bound with versions no list names.
+    probation::go_modules::serve::pad_version_table(&f.server.app(), "big.example/m", 8192 - 64);
+    let [_, held] = probation::go_modules::serve::table_sizes(&f.server.app());
+    assert_eq!(held, 8192);
+
+    // A version the table holds is not asked for again.
+    let held_version = name(VERSIONS - 2);
+    let mod_path = format!("/go/big.example/m/@v/{held_version}.mod");
+    let info_calls = || calls(&f, &format!("{held_version}.info"));
+    let before = info_calls();
+    assert_eq!(f.server.get(&mod_path).await.status().as_u16(), 200);
+    assert_eq!(info_calls(), before, "remembered: not asked");
+
+    // The next list dates the last 6 versions, which do not fit: the table clears and holds only them.
+    assert_eq!(list().await.status().as_u16(), 200);
+    let [_, held] = probation::go_modules::serve::table_sizes(&f.server.app());
+    assert_eq!(
+        held,
+        VERSIONS - 64,
+        "cleared, then filled with the new batch"
+    );
+
+    // The forgotten version is asked again, and the verdicts are still right.
+    assert_eq!(f.server.get(&mod_path).await.status().as_u16(), 200);
+    assert_eq!(info_calls(), before + 1, "forgotten: asked again");
+    let young = f
+        .server
+        .get(&format!("/go/big.example/m/@v/{youngest}.mod"))
+        .await;
+    assert_ne!(
+        young.status().as_u16(),
+        200,
+        "a young version stays refused"
+    );
+    let body = list().await.text().await.unwrap();
+    assert!(
+        body.lines().any(|v| v == held_version) && body.lines().all(|v| v != youngest),
+        "the list shows the old version and withholds the young one: {body}"
+    );
+    f.server.shutdown().await;
+}

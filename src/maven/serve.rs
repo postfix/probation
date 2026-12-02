@@ -172,6 +172,41 @@ pub fn table_sizes(app: &App) -> [usize; 3] {
     ]
 }
 
+/// Units remembered by the fullest artifact table, so a test can assert it stays bounded.
+pub fn unit_table_size(app: &App) -> usize {
+    lock(&app.maven.cells)
+        .values()
+        .map(|cell| lock(&cell.units).len())
+        .max()
+        .unwrap_or(0)
+}
+
+/// Test seam: pads the unit table of `name` (`groupId:artifactId`, in every registry) with `extra` entries no listing names, as
+/// if that many units had been dated, so a test crosses `MAX_UNITS` without thousands of upstream calls.
+#[cfg(feature = "test-support")]
+pub fn pad_unit_table(app: &App, name: &str, extra: usize) {
+    let checked = app.clock.now_monotonic();
+    let cells: Vec<Arc<Cell>> = lock(&app.maven.cells)
+        .iter()
+        .filter(|((_, _, cell_name), _)| cell_name == name)
+        .map(|(_, cell)| Arc::clone(cell))
+        .collect();
+    for cell in cells {
+        let mut units = lock(&cell.units);
+        let start = units.len();
+        for n in start..start + extra {
+            units.insert(
+                format!("pad{n}"),
+                Known {
+                    time: Dated::Undated,
+                    first_seen: None,
+                    checked,
+                },
+            );
+        }
+    }
+}
+
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()

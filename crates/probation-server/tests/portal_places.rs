@@ -31,10 +31,14 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> Fixture {
+        Fixture::start_with(config()).await
+    }
+
+    async fn start_with(config: PortalConfig) -> Fixture {
         let db = Db::fresh().await;
         let mail = Arc::new(FakeMail::default());
         let net = Arc::new(FakeNet::default());
-        let addr = serve(&db, mail.clone(), net.clone()).await;
+        let addr = serve(&db, mail.clone(), net.clone(), config).await;
         Fixture {
             db,
             addr,
@@ -130,10 +134,15 @@ fn config() -> PortalConfig {
     }
 }
 
-async fn serve(db: &Db, mail: Arc<FakeMail>, net: Arc<dyn Outbound>) -> SocketAddr {
+async fn serve(
+    db: &Db,
+    mail: Arc<FakeMail>,
+    net: Arc<dyn Outbound>,
+    config: PortalConfig,
+) -> SocketAddr {
     let portal = Portal::new(PortalDeps {
         pool: db.app.clone(),
-        config: config(),
+        config,
         outbound: net,
         mailer: Some(mail),
         secret_key: common::SECRET_KEY,
@@ -786,6 +795,38 @@ async fn t_portal_keys_create_once() {
     assert!(listed.has(&format!("…{last4}")), "{}", listed.body);
     assert!(!listed.has(&secret), "the key is never shown again");
     assert!(!listed.has(&secret[4..32]));
+}
+
+/// docs/management-server.md: with `[portal] firewall_url` unset the keys page shows a `FIREWALL` placeholder in the setup lines.
+#[tokio::test]
+async fn t_portal_keys_placeholder_without_firewall_url() {
+    let fx = Fixture::start_with(PortalConfig {
+        firewall_url: None,
+        ..config()
+    })
+    .await;
+    let _world = World::new(&fx).await;
+    let mut mia = fx.signed_in("mia@acme.test").await;
+    let created = mia
+        .submit("/keys", "/keys", &[("name", "work laptop")])
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    let secret = shown_key(&created);
+    assert!(
+        created.has(&format!(
+            "registry=https://FIREWALL/npm/\n//FIREWALL/npm/:_authToken={secret}"
+        )),
+        "the .npmrc lines: {}",
+        created.body
+    );
+    assert!(
+        created.has(&format!(
+            "index-url = https://key:{secret}@FIREWALL/pypi/simple/"
+        )),
+        "the pip.conf line: {}",
+        created.body
+    );
+    assert!(!created.has("fw.acme.test"), "no configured host appears");
 }
 
 /// The place each key named `name` sits in.

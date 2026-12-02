@@ -600,6 +600,87 @@ async fn the_process_tables_stay_bounded() {
     f.server.shutdown().await;
 }
 
+/// An artifact with more dated units than the table holds (16,384) forgets them all and asks upstream again: the table clears,
+/// the next read of a forgotten unit re-asks its POM, and the verdicts stay right (a young unit is still refused, an old one
+/// still served).
+#[tokio::test]
+async fn crossing_the_unit_table_bound_clears_it_and_the_next_read_asks_again() {
+    let f = start(7 * 86_400, None, None).await;
+    let versions: Vec<String> = (0..10).map(|n| format!("1.{n}")).collect();
+    let listed: Vec<&str> = versions.iter().map(String::as_str).collect();
+    f.registry.answer(
+        "/maven2/corp/a/maven-metadata.xml",
+        FakeAnswer::Body(metadata("corp", "a", "1.9", "1.9", &listed)),
+    );
+    // 1.9 is young, 1.10 (not listed) is old.
+    for (version, date) in versions
+        .iter()
+        .map(|v| (v.as_str(), if v == "1.9" { YOUNG } else { OLD }))
+        .chain([("1.10", OLD)])
+    {
+        f.registry.answer(
+            &format!("/maven2/corp/a/{version}/a-{version}.pom"),
+            FakeAnswer::Dated {
+                body: pom("corp", "a", version).into_bytes(),
+                last_modified: http_date(date),
+            },
+        );
+    }
+    // Reads the body too: an unread response keeps its permit.
+    async fn read(f: &Fixture, path: &str) -> u16 {
+        let response = f.server.get(path).await;
+        let status = response.status().as_u16();
+        response.bytes().await.unwrap();
+        status
+    }
+    let app = f.server.app();
+    assert_eq!(read(&f, "/maven/corp/a/maven-metadata.xml").await, 200);
+    assert_eq!(probation::maven::serve::unit_table_size(&app), 10);
+    probation::maven::serve::pad_unit_table(&app, "corp:a", 16_384 - 10);
+    assert_eq!(probation::maven::serve::unit_table_size(&app), 16_384);
+
+    // A unit the table holds is not asked for again: a read of its POM costs exactly the file's own fetch.
+    let pom_of = |v: &str| format!("/maven/corp/a/{v}/a-{v}.pom");
+    let pom_calls = |v: &str| calls(&f, &format!("/a-{v}.pom"));
+    // The first read also warms the file's own cache; the second is the steady cost.
+    assert_eq!(read(&f, &pom_of("1.5")).await, 200);
+    let before = pom_calls("1.5");
+    assert_eq!(read(&f, &pom_of("1.5")).await, 200);
+    let held_cost = pom_calls("1.5") - before;
+
+    // A unit the table has not seen does not fit: the table clears and holds only it.
+    assert_eq!(read(&f, &pom_of("1.10")).await, 200);
+    assert_eq!(probation::maven::serve::unit_table_size(&app), 1);
+
+    // The forgotten unit is asked again, and the verdicts are still right.
+    let before = pom_calls("1.5");
+    assert_eq!(read(&f, &pom_of("1.5")).await, 200);
+    assert_eq!(
+        pom_calls("1.5") - before,
+        held_cost + 1,
+        "forgotten: its POM is asked again"
+    );
+    assert_ne!(
+        read(&f, &pom_of("1.9")).await,
+        200,
+        "a young unit stays refused"
+    );
+    let body = f
+        .server
+        .get("/maven/corp/a/maven-metadata.xml")
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        body.contains("<version>1.5</version>") && !body.contains("<version>1.9</version>"),
+        "the metadata shows the old unit and withholds the young one: {body}"
+    );
+    // `shutdown` waits for every other handle to the app.
+    drop(app);
+    f.server.shutdown().await;
+}
+
 /// F1 + C1028: credential-free reads share the fetched archetype catalog for a moment; a read that carries the caller's credential
 /// fetches its own copy every time and leaves none behind.
 #[tokio::test]

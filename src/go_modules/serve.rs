@@ -184,6 +184,44 @@ fn table_cell(shared: &Shared, key: DocKey) -> Arc<Cell> {
     Arc::clone(docs.entry(key).or_default())
 }
 
+/// The sizes of the process-owned tables (modules, and versions in the fullest module), so a test can assert each stays bounded.
+pub fn table_sizes(app: &App) -> [usize; 2] {
+    let docs = lock(&app.go.docs);
+    [
+        docs.len(),
+        docs.values()
+            .map(|cell| lock(&cell.versions).len())
+            .max()
+            .unwrap_or(0),
+    ]
+}
+
+/// Test seam: pads the version table of `module` (in every registry) with `extra` entries no list names, as if that many
+/// versions had been dated, so a test crosses `MAX_DOC_VERSIONS` without thousands of upstream calls.
+#[cfg(feature = "test-support")]
+pub fn pad_version_table(app: &App, module: &str, extra: usize) {
+    let checked = app.clock.now_monotonic();
+    let cells: Vec<Arc<Cell>> = lock(&app.go.docs)
+        .iter()
+        .filter(|((_, _, name), _)| name == module)
+        .map(|(_, cell)| Arc::clone(cell))
+        .collect();
+    for cell in cells {
+        let mut versions = lock(&cell.versions);
+        let start = versions.len();
+        for n in start..start + extra {
+            versions.insert(
+                format!("pad{n}"),
+                Known {
+                    time: Dated::Undated,
+                    first_seen: None,
+                    checked,
+                },
+            );
+        }
+    }
+}
+
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
