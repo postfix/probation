@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The Docker Desktop lanes (native-service.yml jobs docker-desktop-macos on macos-26 and docker-desktop-windows on the hosted Windows image,
+# The Docker Desktop lanes (native-service.yml jobs docker-desktop-macos on macos-26-intel and docker-desktop-windows on the hosted Windows image,
 # WSL 2 backend). Both run on GitHub-hosted runners; a runner that cannot start Docker Desktop FAILS the job with the reason, never skips.
-#   install   download the official installer of the PINNED build (Docker Desktop 4.97.0, build 244584; macOS arm64 .dmg, Windows x64 .exe),
+#   install   download the official installer of the PINNED build (Docker Desktop 4.97.0, build 244584; macOS architecture-specific .dmg, Windows x64 .exe),
 #             refuse it unless its sha256 is the published one, install it non-interactively (licence accepted, no sign-in), start it, and wait
 #             for `docker info` for at most DESKTOP_START_TIMEOUT seconds (default 600); on failure print what the runner reports about
 #             virtualization, WSL and Docker Desktop's own logs, then exit 1
@@ -14,8 +14,10 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PIN="4.97.0 (244584)"
 BASE=https://desktop.docker.com
-MAC_URL="$BASE/mac/main/arm64/244584/Docker.dmg"
-MAC_SHA256=94e4ccec4a035b7dcdf67cfff0520d4b46ee873ae04b155abc0d22b333cc90ad
+MAC_ARM_URL="$BASE/mac/main/arm64/244584/Docker.dmg"
+MAC_ARM_SHA256=94e4ccec4a035b7dcdf67cfff0520d4b46ee873ae04b155abc0d22b333cc90ad
+MAC_AMD64_URL="$BASE/mac/main/amd64/244584/Docker.dmg"
+MAC_AMD64_SHA256=98da1a82dac734ba6a14c3e0379f5655ce0bd52a04cf8bb47f4e4642c914f695
 WIN_URL="$BASE/win/main/amd64/244584/Docker%20Desktop%20Installer.exe"
 WIN_SHA256=2668273f82b342a058a28f9ab53ea7bddde10bb6d51307ce2ec54c2d36459744
 STATE_DIR="${RUNNER_TEMP:-${TMPDIR:-.}}/docker-desktop"
@@ -33,8 +35,19 @@ host_os() {
 # Sets INSTALLER_URL and INSTALLER_SHA256 for "mac" or "windows".
 pin_for() {
   case "$1" in
-    mac) INSTALLER_URL="$MAC_URL"; INSTALLER_SHA256="$MAC_SHA256" ;;
-    windows) INSTALLER_URL="$WIN_URL"; INSTALLER_SHA256="$WIN_SHA256" ;;
+    mac)
+      case "$(uname -m)" in
+        arm64|aarch64) INSTALLER_URL="$MAC_ARM_URL"; INSTALLER_SHA256="$MAC_ARM_SHA256" ;;
+        x86_64) INSTALLER_URL="$MAC_AMD64_URL"; INSTALLER_SHA256="$MAC_AMD64_SHA256" ;;
+        *) fail "unsupported macOS architecture $(uname -m)" ;;
+      esac
+      ;;
+    windows)
+      case "$(uname -m)" in
+        x86_64|AMD64) INSTALLER_URL="$WIN_URL"; INSTALLER_SHA256="$WIN_SHA256" ;;
+        *) fail "unsupported Windows architecture $(uname -m)" ;;
+      esac
+      ;;
     *) fail "no pin for $1" ;;
   esac
 }

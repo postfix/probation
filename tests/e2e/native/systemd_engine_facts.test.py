@@ -66,28 +66,32 @@ refuses({}, "not JSON", raw="not json")
 refuses({}, "docker_info")
 
 # The lane script refuses before it touches anything: no usage, no runner directory, no podman.
-if sys.platform != "win32":
-    script = pathlib.Path(os.environ.get("SYSTEMD_ENGINE_SCRIPT", here / "systemd-engine.sh"))
-    with tempfile.TemporaryDirectory(dir=os.environ.get("NATIVE_TEST_SCRATCH")) as d:
-        bin_dir = pathlib.Path(d) / "bin"
-        bin_dir.mkdir()
-        for tool in ("dirname", "uname", "true", "sudo"):  # everything `up` needs before it looks for podman, except podman
-            found = shutil.which(tool)
-            if found and tool != "sudo":
-                (bin_dir / tool).symlink_to(found)
-        env = {"PATH": str(bin_dir), "RUNNER_TEMP": d}
+script = pathlib.Path(os.environ.get("SYSTEMD_ENGINE_SCRIPT", here / "systemd-engine.sh"))
+with tempfile.TemporaryDirectory(dir=os.environ.get("NATIVE_TEST_SCRATCH")) as d:
+    bin_dir = pathlib.Path(d) / "bin"
+    bin_dir.mkdir()
+    for tool in ("dirname", "uname", "true", "sudo"):  # everything `up` needs before it looks for podman, except podman
+        if tool == "uname":
+            fake = bin_dir / tool
+            fake.write_text('#!/bin/sh\ncase "${1:-}" in -s) echo Linux;; -m) echo x86_64;; *) echo Linux;; esac\n', encoding="utf-8")
+            fake.chmod(0o755)
+            continue
+        found = shutil.which(tool)
+        if found and tool != "sudo":
+            (bin_dir / tool).symlink_to(found)
+    env = {"PATH": str(bin_dir), "RUNNER_TEMP": d}
 
-        def lane(*args, env=env):
-            global checks
-            checks += 1
-            return subprocess.run([shutil.which("bash"), str(script), *args], capture_output=True, encoding="utf-8", errors="replace", env=env)
+    def lane(*args, env=env):
+        global checks
+        checks += 1
+        return subprocess.run([shutil.which("bash"), str(script), *args], capture_output=True, encoding="utf-8", errors="replace", env=env)
 
-        r = lane()
-        assert r.returncode == 2 and "usage" in r.stderr, (r.returncode, r.stderr)
-        r = lane("up", env={"PATH": str(bin_dir)})
-        assert r.returncode == 1 and "RUNNER_TEMP" in r.stderr, (r.returncode, r.stderr)
-        r = lane("up")
-        assert r.returncode == 1 and "podman is required and missing" in r.stderr, (r.returncode, r.stderr)
-        assert not (pathlib.Path(d) / "systemd-engine").exists(), "a refused run creates nothing"
-        checks += 6
+    r = lane()
+    assert r.returncode == 2 and "usage" in r.stderr, (r.returncode, r.stderr)
+    r = lane("up", env={"PATH": str(bin_dir)})
+    assert r.returncode == 1 and "RUNNER_TEMP" in r.stderr, (r.returncode, r.stderr)
+    r = lane("up")
+    assert r.returncode == 1 and "podman is required and missing" in r.stderr, (r.returncode, r.stderr)
+    assert not (pathlib.Path(d) / "systemd-engine").exists(), "a refused run creates nothing"
+    checks += 6
 print(f"systemd_engine_facts.test: {checks} checks")

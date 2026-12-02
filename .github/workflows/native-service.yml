@@ -12,7 +12,7 @@ name: Native service
 #   tools            native Cargo, Go, NuGet and RubyGems clients against the firewall on each OS
 #   tools-linux      the Maven and Conan pinned client images and the podman OCI engine (Linux only: those clients run in images)
 #   docker-engine    Docker Engine 29.9.2 pinned, daemon pull through tests/oci_native.rs
-#   docker-desktop-macos / docker-desktop-windows  Docker Desktop 4.97.0 (244584) installed from the official installer on the hosted macos-26 and
+#   docker-desktop-macos / docker-desktop-windows  Docker Desktop 4.97.0 (244584) installed from the official installer on the hosted macos-26-intel and
 #                    windows-2025 runners (WSL 2 backend), daemon pull through tests/oci_native.rs; they fail with the runner's evidence when Desktop cannot start
 #   docker-engine-systemd  the same pinned Engine as a root overlay2 daemon under systemd inside a privileged container (tests/e2e/native/systemd-engine.sh)
 
@@ -43,17 +43,6 @@ env:
   PIN_DESKTOP_FORWARDER: alpine/socat@sha256:c95c67c1b4860a195bb2ea1351cb8388e1ec1bf4636633ccac7e0d19661ed5fe
 
 jobs:
-  desktop-intel-capability:
-    runs-on: macos-26-intel
-    timeout-minutes: 5
-    steps:
-      - name: Probe Intel hosted runner virtualization for D39
-        run: |
-          sw_vers
-          uname -sm
-          sysctl kern.hv_support hw.model
-          test "$(sysctl -n kern.hv_support)" = 1
-
   service-linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -708,7 +697,7 @@ jobs:
   # Drift D12 (Docker Desktop half), decision D39: Docker Desktop 4.97.0 (244584) on a GitHub-hosted runner, not a user-provisioned one. A runner
   # that cannot start Desktop (no nested virtualization, no WSL 2) FAILS this job and the log holds the reason.
   docker-desktop-macos:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -737,6 +726,35 @@ jobs:
           grep -q "DOCKER DESKTOP ROUTE: daemon 127.0.0.1:[0-9]* -> forwarder .* -> host.docker.internal:[0-9]* -> the storage host$" "$RUNNER_TEMP/docker-desktop-oci.log"
           grep -q "^test result: ok. 6 passed" "$RUNNER_TEMP/docker-desktop-oci.log"
           echo "DOCKER DESKTOP ADMISSION: the daemon of $PIN_DOCKER_DESKTOP pulled through the firewall, 6 oci_native tests passed"
+
+  # Diagnostic only: observe whether the official Windows 11 ARM image exposes the prerequisites; this is not Desktop acceptance.
+  desktop-windows11-capability:
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    steps:
+      - name: Read Windows 11 ARM virtualization and WSL capabilities
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Get-ComputerInfo -Property WindowsProductName, WindowsVersion, OsBuildNumber, OsArchitecture, CsSystemType
+          Get-CimInstance Win32_ComputerSystem | Select-Object Manufacturer, Model, HypervisorPresent, SystemType
+          Get-CimInstance Win32_Processor | Select-Object Name, VirtualizationFirmwareEnabled, VMMonitorModeExtensions, SecondLevelAddressTranslationExtensions
+          Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All | Select-Object FeatureName, State
+          Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform | Select-Object FeatureName, State
+          Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Windows-Subsystem-Linux | Select-Object FeatureName, State
+          $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
+          if ($null -eq $wsl) {
+            Write-Output 'wsl.exe unavailable'
+          } else {
+            foreach ($commandLine in @('--status', '-l -v', '--version')) {
+              Write-Output "wsl.exe $commandLine"
+              if ($commandLine -eq '-l -v') { & $wsl.Source -l -v } else { & $wsl.Source $commandLine }
+              $exitCode = $LASTEXITCODE
+              Write-Output "wsl.exe exit code: $exitCode"
+              $global:LASTEXITCODE = 0
+            }
+          }
 
   # Drift D12 (Docker Desktop half), decision D39: Docker Desktop 4.97.0 (244584) on a GitHub-hosted runner, not a user-provisioned one. A runner
   # that cannot start Desktop (no nested virtualization, no WSL 2) FAILS this job and the log holds the reason.

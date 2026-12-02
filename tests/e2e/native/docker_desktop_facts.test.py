@@ -63,42 +63,52 @@ refuses({}, "not JSON", raw="not json")
 
 # The lane script (docker-desktop.sh): its pins are the published checksums, a wrong installer is refused, and a runner that is neither macOS nor
 # Windows, or has no docker on PATH, fails instead of skipping. Sourced, so its functions run without installing anything.
-if sys.platform != "win32":
-    import hashlib
-    script = pathlib.Path(os.environ.get("DOCKER_DESKTOP_SCRIPT", here / "docker-desktop.sh"))
-    bash = shutil.which("bash")
+import hashlib
+script = pathlib.Path(os.environ.get("DOCKER_DESKTOP_SCRIPT", here / "docker-desktop.sh"))
+bash = shutil.which("bash")
 
-    def sh(code, *, path=None):
+with tempfile.TemporaryDirectory(dir=os.environ.get("NATIVE_TEST_SCRATCH")) as d:
+    platform_bin = pathlib.Path(d) / "platform-bin"
+    platform_bin.mkdir()
+    fake_uname = platform_bin / "uname"
+    fake_uname.write_text('#!/bin/sh\ncase "${1:-}" in -s) echo Linux;; -m) echo "${FAKE_UNAME_ARCH:-x86_64}";; *) echo Linux;; esac\n', encoding="utf-8")
+    fake_uname.chmod(0o755)
+    linux_path = os.pathsep.join((str(platform_bin), os.environ["PATH"]))
+
+    def sh(code, *args, path=None, arch="x86_64"):
         global checks
         checks += 1
-        env = {**os.environ, "PATH": path if path is not None else os.environ["PATH"]}
-        return subprocess.run([bash, "-c", f'set -euo pipefail; . "{script}"; {code}'], capture_output=True, encoding="utf-8", errors="replace", env=env)
+        env = {**os.environ, "PATH": path if path is not None else linux_path, "FAKE_UNAME_ARCH": arch}
+        return subprocess.run([bash, "-c", 'set -euo pipefail; . "$1"; eval "$2"', "test", str(script), code, *map(str, args)],
+                              capture_output=True, encoding="utf-8", errors="replace", env=env)
 
-    def cli(*args):
+    def cli(*args, path=None):
         global checks
         checks += 1
-        return subprocess.run([bash, str(script), *args], capture_output=True, encoding="utf-8", errors="replace")
+        return subprocess.run([bash, str(script), *args], capture_output=True, encoding="utf-8", errors="replace",
+                              env={**os.environ, "PATH": path if path is not None else os.environ["PATH"]})
 
     r = cli()
     assert r.returncode == 2 and "usage" in r.stderr, (r.returncode, r.stderr)
-    r = cli("install")  # this machine is Linux
+    r = cli("install", path=linux_path)
     assert r.returncode == 1 and "macOS and Windows" in r.stderr, (r.returncode, r.stderr)
-    r = sh('pin_for mac; echo "$INSTALLER_URL $INSTALLER_SHA256"')
+    r = sh('pin_for mac; echo "$INSTALLER_URL $INSTALLER_SHA256"', arch="arm64")
     assert r.stdout.strip() == "https://desktop.docker.com/mac/main/arm64/244584/Docker.dmg 94e4ccec4a035b7dcdf67cfff0520d4b46ee873ae04b155abc0d22b333cc90ad", r.stdout + r.stderr
-    r = sh('pin_for windows; echo "$INSTALLER_URL $INSTALLER_SHA256"')
+    r = sh('pin_for mac; echo "$INSTALLER_URL $INSTALLER_SHA256"', arch="x86_64")
+    assert r.stdout.strip() == "https://desktop.docker.com/mac/main/amd64/244584/Docker.dmg 98da1a82dac734ba6a14c3e0379f5655ce0bd52a04cf8bb47f4e4642c914f695", r.stdout + r.stderr
+    r = sh('pin_for windows; echo "$INSTALLER_URL $INSTALLER_SHA256"', arch="x86_64")
     assert r.stdout.strip() == "https://desktop.docker.com/win/main/amd64/244584/Docker%20Desktop%20Installer.exe 2668273f82b342a058a28f9ab53ea7bddde10bb6d51307ce2ec54c2d36459744", r.stdout + r.stderr
-    with tempfile.TemporaryDirectory(dir=os.environ.get("NATIVE_TEST_SCRATCH")) as d:
-        installer = pathlib.Path(d) / "installer"
-        installer.write_bytes(b"not the vendor installer")
-        r = sh(f'INSTALLER_SHA256={"0" * 64}; verify_installer "{installer}"')
-        assert r.returncode == 1 and "sha256" in r.stderr and "refusing" in r.stderr, (r.returncode, r.stderr)
-        r = sh(f'INSTALLER_SHA256={hashlib.sha256(installer.read_bytes()).hexdigest()}; verify_installer "{installer}"')
-        assert r.returncode == 0, r.stderr
-        bare = pathlib.Path(d) / "bin"
-        bare.mkdir()
-        for tool in ("dirname", "uname", "cat"):
-            (bare / tool).symlink_to(shutil.which(tool))
-        r = subprocess.run([bash, str(script), "witness"], capture_output=True, encoding="utf-8", errors="replace", env={"PATH": str(bare)})
-        assert r.returncode == 1 and "docker is required" in r.stderr, (r.returncode, r.stderr)
-        checks += 7
+    installer = pathlib.Path(d) / "installer"
+    installer.write_bytes(b"not the vendor installer")
+    r = sh(f'INSTALLER_SHA256={"0" * 64}; verify_installer "$3"', installer)
+    assert r.returncode == 1 and "sha256" in r.stderr and "refusing" in r.stderr, (r.returncode, r.stderr)
+    r = sh(f'INSTALLER_SHA256={hashlib.sha256(installer.read_bytes()).hexdigest()}; verify_installer "$3"', installer)
+    assert r.returncode == 0, r.stderr
+    bare = pathlib.Path(d) / "bin"
+    bare.mkdir()
+    for tool in ("dirname", "uname", "cat"):
+        (bare / tool).symlink_to(shutil.which(tool))
+    r = subprocess.run([bash, str(script), "witness"], capture_output=True, encoding="utf-8", errors="replace", env={"PATH": str(bare)})
+    assert r.returncode == 1 and "docker is required" in r.stderr, (r.returncode, r.stderr)
+    checks += 7
 print(f"docker_desktop_facts.test: {checks} checks")

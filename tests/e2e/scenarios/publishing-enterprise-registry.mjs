@@ -400,7 +400,7 @@ export default async function enterpriseRegistry(h) {
   h.expect(probe(replacementId).status === 200, "restored private status admits the leaf");
 
   // Start a second managed firewall with Slice 1's persisted, unscoped package
-  // rows. The upgrade must discard those rows without recreating its database.
+  // rows. The upgrade must preserve them under registry 0 without recreating its database.
   const firewall2 = h.stack.container("firewall-2");
   const inspected = spawnSync(h.stack.engine, ["inspect", firewall2], { encoding: "utf8" });
   h.expect(inspected.status === 0, `inspect firewall-2 volume: ${inspected.stderr}`);
@@ -432,7 +432,7 @@ CREATE INDEX artifact_references_by_content ON artifact_references (content_key)
 CREATE TABLE content (key BLOB PRIMARY KEY, sha512 BLOB NOT NULL, size INTEGER NOT NULL, created_micros INTEGER NOT NULL, accessed_micros INTEGER NOT NULL);
 INSERT INTO schema_meta VALUES (1, 5, '0.7.2');
 INSERT INTO projects (ecosystem, name, payload, validated_at_micros, fetched_at_micros, generation, digest_generation) VALUES ('npm', 'legacy-unscoped', x'7b7d', 1, 1, 1, 1);
-INSERT INTO artifact_references (id, ecosystem, name, version, filename, upstream_url, expected) VALUES (x'01', 'npm', 'legacy-unscoped', '1.0.0', 'legacy.tgz', 'https://registry.npmjs.org/legacy.tgz', '[]');
+INSERT INTO artifact_references (id, ecosystem, name, version, filename, upstream_url, expected, first_seen_micros, pinned_sha256, pinned_sha512, pinned_size, content_key) VALUES (x'01', 'npm', 'legacy-unscoped', '1.0.0', 'legacy.tgz', 'https://registry.npmjs.org/legacy.tgz', '[]', 123456789, x'11', x'22', 17, x'02');
 INSERT INTO content VALUES (x'02', x'03', 1, 1, 1);
 ''')
 db.close()
@@ -447,14 +447,24 @@ import json, sqlite3
 db = sqlite3.connect('/v/state/firewall.db')
 print(json.dumps({
  'version': db.execute('SELECT schema_version FROM schema_meta').fetchone()[0],
- 'projects': db.execute('SELECT count(*) FROM projects').fetchone()[0],
- 'references': db.execute('SELECT count(*) FROM artifact_references').fetchone()[0],
+ 'projects': [{'registry': r[0], 'ecosystem': r[1], 'name': r[2], 'payload': r[3]} for r in db.execute('SELECT registry_id, ecosystem, name, hex(payload) FROM projects')],
+ 'references': [{'id': r[0], 'registry': r[1], 'ecosystem': r[2], 'name': r[3], 'version': r[4], 'filename': r[5], 'first_seen': r[6], 'sha256': r[7], 'sha512': r[8], 'size': r[9], 'content_key': r[10]} for r in db.execute('SELECT hex(id), registry_id, ecosystem, name, version, filename, first_seen_micros, hex(pinned_sha256), hex(pinned_sha512), pinned_size, hex(content_key) FROM artifact_references')],
  'content': db.execute('SELECT count(*) FROM content').fetchone()[0],
+ 'mapped_content': db.execute('SELECT count(*) FROM artifact_references a JOIN content c ON c.key = a.content_key').fetchone()[0],
  'scoped': [r[1] for r in db.execute('PRAGMA table_info(projects)')] .count('registry_id'),
 }))
 `));
-  h.expect(migrated.version === 7 && migrated.projects === 0 && migrated.references === 0 && migrated.content === 1 && migrated.scoped === 1,
-    `Slice 1 database upgraded with ambiguous package state invalidated: ${JSON.stringify(migrated)}`);
+  const retained = migrated.projects.length === 1 && migrated.projects[0].registry === 0
+    && migrated.projects[0].ecosystem === "npm" && migrated.projects[0].name === "legacy-unscoped"
+    && migrated.projects[0].payload === "7B7D"
+    && migrated.references.length === 1 && migrated.references[0].id === "01"
+    && migrated.references[0].registry === 0 && migrated.references[0].ecosystem === "npm"
+    && migrated.references[0].name === "legacy-unscoped" && migrated.references[0].version === "1.0.0"
+    && migrated.references[0].filename === "legacy.tgz" && migrated.references[0].first_seen === 123456789
+    && migrated.references[0].sha256 === "11" && migrated.references[0].sha512 === "22"
+    && migrated.references[0].size === 17 && migrated.references[0].content_key === "02";
+  h.expect(migrated.version === 7 && retained && migrated.content === 1 && migrated.mapped_content === 1 && migrated.scoped === 1,
+    `Slice 1 database upgraded with package identity, pins, first-seen time, and content mapping retained under registry 0: ${JSON.stringify(migrated)}`);
   h.start("firewall-2");
   await h.firewallReady("fw2");
   h.expect(installLeaf(rotatedLive).status === 0, "active replacement leaf restores after migration");

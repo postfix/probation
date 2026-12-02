@@ -13,7 +13,7 @@
 //   no upload time (its first-seen time), blocklist revision 300;
 // - the new image starts on that volume with revision 299 already in the producer's
 //   file: the persisted 300 still rules, the install is served, the hold stays, and
-//   the old registry-ambiguous package references are invalidated and rebuilt;
+//   the old package references are retained under registry 0;
 // - the same volume goes managed (registered on /fleet): it serves the operator's key;
 // - rolled back to the previous image with the managed config, it refuses cleanly (exit
 //   non-zero, says why, no restart loop), and the new image starts again on the volume.
@@ -165,8 +165,10 @@ async function standaloneUpgrade(h, o, prev) {
     fw.rm();
     const persisted = volumeState(o, volume, pkg);
     expect(persisted.revision === 300, `the previous release persisted revision 300: ${JSON.stringify(persisted)}`);
-    expect(persisted.references.some((r) => r.filename === `${pkg}-1.0.0.tgz` && r.pinned), `the previous release persisted the installed file's pin: ${JSON.stringify(persisted)}`);
-    expect(persisted.references.some((r) => r.filename.endsWith(".whl") && r.first_seen), `the previous release persisted the untimed wheel's first-seen time: ${JSON.stringify(persisted)}`);
+    const persistedTarball = persisted.references.find((r) => r.filename === `${pkg}-1.0.0.tgz`);
+    const persistedWheel = persisted.references.find((r) => r.filename.endsWith(".whl"));
+    expect(persistedTarball?.pinned, `the previous release persisted the installed file's pin: ${JSON.stringify(persisted)}`);
+    expect(persistedWheel?.first_seen, `the previous release persisted the untimed wheel's first-seen time: ${JSON.stringify(persisted)}`);
     // A lower revision waits in the producer's file before the new image starts: only
     // the persisted revision 300 keeps it out.
     publish(299, ["1.0.0"]);
@@ -180,14 +182,18 @@ async function standaloneUpgrade(h, o, prev) {
     answer = await held();
     const after = Number(answer.headers["retry-after"]);
     expect(answer.status === 403 && after <= before, `the published release remains held: Retry-After ${before} before, ${answer.status} ${after} after`);
-    // The schema upgrade invalidates references without registry identity.
+    // The schema upgrade carries legacy references into registry 0.
     fw.stop();
     const kept = volumeState(o, volume, pkg);
     fw.start();
     await h.firewallReady("fw-standalone", 60_000);
     expect(kept.revision === 300, `revision 300 is still the persisted one: ${JSON.stringify(kept)}`);
-    expect(!kept.references.some((r) => r.filename.endsWith(".whl")), `the ambiguous PyPI reference was invalidated: ${JSON.stringify(kept.references)}`);
-    expect(kept.references.some((r) => r.filename.endsWith(".tgz") && r.pinned), `the npm install repinned its reference: ${JSON.stringify(kept.references)}`);
+    const keptTarball = kept.references.find((r) => r.filename === persistedTarball.filename);
+    const keptWheel = kept.references.find((r) => r.filename === persistedWheel.filename);
+    expect(keptTarball?.pinned === persistedTarball.pinned,
+      `the npm tarball retains its pre-upgrade SHA-512 pin: ${JSON.stringify({ persisted: persistedTarball, kept: keptTarball })}`);
+    expect(keptWheel?.first_seen === persistedWheel.first_seen,
+      `the PyPI wheel retains its pre-upgrade first-seen time: ${JSON.stringify({ persisted: persistedWheel, kept: keptWheel })}`);
     answer = await h.request(`${base}/pypi/simple/${pkg}/`);
     expect(answer.status === 200, `the PyPI listing can be rebuilt: ${answer.status}`);
 

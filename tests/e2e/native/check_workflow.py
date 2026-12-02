@@ -647,7 +647,7 @@ pin_lane(SYSTEMD_JOB, SYSTEMD_OCI_STEP, SYSTEMD_OCI_RUN, extra={"env": {"PROBATI
 
 # Drift D12 (Docker Desktop half) / decision D39: the Docker Desktop lanes on GitHub-hosted runners. Both jobs have exactly these steps, pinned whole
 # and in order; the installer, its checksum and the forwarder image are pinned in the workflow env and in docker-desktop.sh (checked below).
-DESKTOP_JOBS = {"docker-desktop-macos": ("macos-26", "macOS"), "docker-desktop-windows": ("windows-2025", "Windows")}
+DESKTOP_JOBS = {"docker-desktop-macos": ("macos-26-intel", "macOS"), "docker-desktop-windows": ("windows-2025", "Windows")}
 for desktop_job, (desktop_runner, desktop_label) in DESKTOP_JOBS.items():
     need(((service.get("jobs") or {}).get(desktop_job) or {}).get("runs-on") == desktop_runner, f"native-service.yml job {desktop_job} must exist and run on the hosted {desktop_runner} (no self-hosted runner)")
     up_step = f"Install and start Docker Desktop ({desktop_label})"
@@ -670,8 +670,35 @@ echo "DOCKER DESKTOP ADMISSION: the daemon of $PIN_DOCKER_DESKTOP pulled through
 need((service.get("env") or {}).get("PIN_DOCKER_DESKTOP") == "Docker Desktop 4.97.0 (244584)", "native-service.yml env PIN_DOCKER_DESKTOP must be exactly `Docker Desktop 4.97.0 (244584)`")
 need(re.fullmatch(r"alpine/socat@sha256:[0-9a-f]{64}", str((service.get("env") or {}).get("PIN_DESKTOP_FORWARDER", ""))) is not None, "native-service.yml env PIN_DESKTOP_FORWARDER must be an alpine/socat image pinned by sha256 digest")
 desktop_script = (root / "tests/e2e/native/docker-desktop.sh").read_text(encoding="utf-8")
-for pinned in ("94e4ccec4a035b7dcdf67cfff0520d4b46ee873ae04b155abc0d22b333cc90ad", "2668273f82b342a058a28f9ab53ea7bddde10bb6d51307ce2ec54c2d36459744", "/244584/", 'PIN="4.97.0 (244584)"'):
+for pinned in ("94e4ccec4a035b7dcdf67cfff0520d4b46ee873ae04b155abc0d22b333cc90ad", "98da1a82dac734ba6a14c3e0379f5655ce0bd52a04cf8bb47f4e4642c914f695", "2668273f82b342a058a28f9ab53ea7bddde10bb6d51307ce2ec54c2d36459744", "/244584/", 'PIN="4.97.0 (244584)"'):
     need(pinned in desktop_script, f"docker-desktop.sh must pin {pinned}")
+need("desktop-intel-capability" not in (service.get("jobs") or {}), "native-service.yml must remove the completed temporary desktop-intel-capability job")
+
+# The Windows 11 ARM observation is read-only, bounded, and diagnostic only; it never substitutes for the real Windows Desktop acceptance job.
+WINDOWS11_PROBE_RUN = """$ErrorActionPreference = 'Continue'
+Get-ComputerInfo -Property WindowsProductName, WindowsVersion, OsBuildNumber, OsArchitecture, CsSystemType
+Get-CimInstance Win32_ComputerSystem | Select-Object Manufacturer, Model, HypervisorPresent, SystemType
+Get-CimInstance Win32_Processor | Select-Object Name, VirtualizationFirmwareEnabled, VMMonitorModeExtensions, SecondLevelAddressTranslationExtensions
+Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All | Select-Object FeatureName, State
+Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform | Select-Object FeatureName, State
+Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Windows-Subsystem-Linux | Select-Object FeatureName, State
+$wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
+if ($null -eq $wsl) {
+  Write-Output 'wsl.exe unavailable'
+} else {
+  foreach ($commandLine in @('--status', '-l -v', '--version')) {
+    Write-Output "wsl.exe $commandLine"
+    if ($commandLine -eq '-l -v') { & $wsl.Source -l -v } else { & $wsl.Source $commandLine }
+    $exitCode = $LASTEXITCODE
+    Write-Output "wsl.exe exit code: $exitCode"
+    $global:LASTEXITCODE = 0
+  }
+}
+"""
+probe = (service.get("jobs") or {}).get("desktop-windows11-capability") or {}
+probe_step = {"name": "Read Windows 11 ARM virtualization and WSL capabilities", "timeout-minutes": 5, "shell": "pwsh", "run": WINDOWS11_PROBE_RUN}
+need(probe == {"runs-on": "windows-11-arm", "timeout-minutes": 10, "steps": [probe_step]},
+     "native-service.yml desktop-windows11-capability must be the bounded read-only Windows 11 ARM prerequisite probe")
 
 # The Windows lifecycle step is the only run of the real SCM exit-75 case (a managed firewall pushed settings by a stand-in policy server, restarted
 # by the SCM) and of the ps1 upgrade rollback (a binary that validates and dies at start): it must run service-lifecycle-run.mjs once, system scope and
@@ -971,7 +998,7 @@ for problem in requirement_findings(option("--native-requirements", root / "test
 # tests" step): the wrapper must discover them all, and judge them by behaviour.
 wrapper = option("--run-tests", root / "tests/e2e/native/run_tests.py").read_text(encoding="utf-8")
 # Floors the registry may not go below (F9): raise them with the tests, never lower them or drop an entry.
-MIN_FLOORS = {"assertions.test.mjs": 201, "ca-script.test.mjs": 3, "check_workflow.test.py": 160, "clients.test.mjs": 513, "cloudflared.test.mjs": 52, "crlf.test.py": 9, "docker-desktop.test.mjs": 4, "dockerfile.test.mjs": 5, "encoding.test.py": 2, "harness-engine.test.mjs": 3, "linux-exec.test.mjs": 3, "lockfile.test.mjs": 11, "openssl-setup.test.mjs": 43, "pf.test.mjs": 35, "rendezvous-cli.test.mjs": 102, "rendezvous.test.mjs": 100, "run-ids.test.mjs": 6, "run_tests.test.py": 11, "scope.test.mjs": 3, "service-lifecycle.test.mjs": 69, "snapshot-proxy.test.mjs": 74, "spawn-args.test.mjs": 38, "stack.test.mjs": 24, "systemd-engine.test.py": 55}
+MIN_FLOORS = {"assertions.test.mjs": 201, "ca-script.test.mjs": 3, "check_workflow.test.py": 576, "clients.test.mjs": 513, "cloudflared.test.mjs": 52, "crlf.test.py": 9, "docker-desktop.test.mjs": 17, "docker_desktop_facts.test.py": 61, "dockerfile.test.mjs": 5, "encoding.test.py": 2, "harness-engine.test.mjs": 3, "linux-exec.test.mjs": 3, "lockfile.test.mjs": 11, "openssl-setup.test.mjs": 43, "pf.test.mjs": 35, "rendezvous-cli.test.mjs": 102, "rendezvous.test.mjs": 100, "run-ids.test.mjs": 6, "run_tests.test.py": 11, "scope.test.mjs": 3, "service-lifecycle.test.mjs": 69, "snapshot-proxy.test.mjs": 74, "spawn-args.test.mjs": 38, "stack.test.mjs": 24, "systemd-engine.test.py": 55, "systemd_engine_facts.test.py": 64}
 SKIP_ON_LITERAL = '{"win32": {"clients.test.mjs", "rendezvous-cli.test.mjs", "systemd-engine.test.py"}, "darwin": {"systemd-engine.test.py"}}'
 expected_path = option("--expected", root / "tests/e2e/native/expected-asserts.json")
 registry = json.loads(expected_path.read_text(encoding="utf-8"))

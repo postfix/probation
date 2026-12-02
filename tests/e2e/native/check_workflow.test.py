@@ -607,7 +607,7 @@ with tempfile.TemporaryDirectory(dir=scratch) as d:
         failed.append("the plain x64-windows-static triplet (RC1-2)")
         print("BYPASS (checker passed): the plain x64-windows-static triplet")
 # Drift D12 / D39: the Docker Desktop lanes, per job.
-for _job, _runner, _label in (("docker-desktop-macos", "macos-26", "macOS"), ("docker-desktop-windows", "windows-2025", "Windows")):
+for _job, _runner, _label in (("docker-desktop-macos", "macos-26-intel", "macOS"), ("docker-desktop-windows", "windows-2025", "Windows")):
     _up = f"      - name: Install and start Docker Desktop ({_label})\n"
     _wit = f"      - name: Witness Docker Desktop ({_label})\n"
     _oci = f"      - name: Docker Desktop daemon pull through the firewall ({_label})\n"
@@ -639,6 +639,13 @@ for _job, _runner, _label in (("docker-desktop-macos", "macos-26", "macOS"), ("d
 service_mutations.update({
     "native-service: the Desktop pin names another build": swap('PIN_DOCKER_DESKTOP: "Docker Desktop 4.97.0 (244584)"', 'PIN_DOCKER_DESKTOP: "Docker Desktop 4.97.0 (244585)"'),
     "native-service: the Desktop forwarder image is a mutable tag": swap("PIN_DESKTOP_FORWARDER: alpine/socat@sha256:c95c67c1b4860a195bb2ea1351cb8388e1ec1bf4636633ccac7e0d19661ed5fe", "PIN_DESKTOP_FORWARDER: alpine/socat:latest"),
+    "native-service: macOS Desktop moved back to the ARM-only label": swap("  docker-desktop-macos:\n    runs-on: macos-26-intel\n", "  docker-desktop-macos:\n    runs-on: macos-26\n"),
+    "native-service: the completed temporary Intel capability job remains": swap("  service-linux:\n", "  desktop-intel-capability:\n    runs-on: macos-26-intel\n    timeout-minutes: 5\n    steps: []\n\n  service-linux:\n"),
+    "native-service: Windows 11 ARM probe moved to another runner": swap("  desktop-windows11-capability:\n    runs-on: windows-11-arm\n", "  desktop-windows11-capability:\n    runs-on: windows-2025\n"),
+    "native-service: Windows 11 ARM probe exceeds its bounded job timeout": swap("  desktop-windows11-capability:\n    runs-on: windows-11-arm\n    timeout-minutes: 10\n", "  desktop-windows11-capability:\n    runs-on: windows-11-arm\n    timeout-minutes: 30\n"),
+    "native-service: Windows 11 ARM probe loses its five-minute step bound": swap("      - name: Read Windows 11 ARM virtualization and WSL capabilities\n        timeout-minutes: 5\n", "      - name: Read Windows 11 ARM virtualization and WSL capabilities\n"),
+    "native-service: Windows 11 ARM probe omits the WSL distro listing": swap("              if ($commandLine -eq '-l -v') { & $wsl.Source -l -v } else { & $wsl.Source $commandLine }\n", "              Write-Output 'WSL skipped'\n"),
+    "native-service: Windows 11 ARM probe installs WSL": swap("          $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue\n", "          wsl.exe --install\n          $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue\n"),
 })
 code, out = check_service(good_service)
 assert code == 0, f"the known-good native-service.yml must pass: {out}"
@@ -901,6 +908,13 @@ with tempfile.TemporaryDirectory(dir=scratch) as d:
         if code == 0:
             failed.append(f"expected-asserts.json: {name}")
             print(f"BYPASS: expected-asserts.json {name}")
+    for test_name, floor in (("docker_desktop_facts.test.py", 61), ("systemd_engine_facts.test.py", 64)):
+        extra_checks.append(f"fact-test floor lowered: {test_name}")
+        (d / "expected.json").write_text(json.dumps(dict(real_expected, **{test_name: floor - 1})), encoding="utf-8")
+        code, out = run_checker("--expected", str(d / "expected.json"))
+        if code == 0:
+            failed.append(f"expected-asserts.json: {test_name} floor lowered")
+            print(f"BYPASS: expected-asserts.json {test_name} floor lowered")
     # G10: pins.json with a range, `latest` or a wildcard.
     import json
     real_pins = json.loads((here / "pins.json").read_text(encoding="utf-8"))
