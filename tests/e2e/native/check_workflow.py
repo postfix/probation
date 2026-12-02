@@ -667,6 +667,16 @@ echo "DOCKER DESKTOP ADMISSION: the daemon of $PIN_DOCKER_DESKTOP pulled through
     pin_lane(desktop_job, witness_step, witness_run, after=up_step, why="the witness line is the logged proof of the Desktop version and build, the installer hash and the bundled versions")
     pin_lane(desktop_job, oci_step, oci_run, extra={"env": {"PROBATION_OCI_ENGINE": "desktop", "PROBATION_OCI_DESKTOP_FORWARDER": "${{ env.PIN_DESKTOP_FORWARDER }}"}}, after=witness_step,
              why="the route and the admission result: the Desktop daemon pulls through the firewall, and a SKIPPED lane or a lowered pass count must fail")
+
+mac_desktop_steps = lane_steps("docker-desktop-macos")
+node_setup_at = [i for i, step in enumerate(mac_desktop_steps) if same(step, SETUP_NODE)]
+openssl_step = {"name": "Provide OpenSSL's libcrypto for the OCSP code", "shell": "bash", "run": "node tests/e2e/native/openssl-setup.mjs apply"}
+openssl_at = [i for i, step in enumerate(mac_desktop_steps) if same(step, openssl_step)]
+oci_at = [i for i, step in enumerate(mac_desktop_steps) if step.get("name") == "Docker Desktop daemon pull through the firewall (macOS)"]
+need(len(node_setup_at) == 1, "native-service.yml docker-desktop-macos must set up the pinned Node version exactly once before the OpenSSL helper")
+need(len(openssl_at) == 1, "native-service.yml docker-desktop-macos must run the OpenSSL helper exactly once with bash")
+need(len(oci_at) == 1 and len(node_setup_at) == 1 and len(openssl_at) == 1 and node_setup_at[0] < openssl_at[0] < oci_at[0],
+     "native-service.yml docker-desktop-macos must run pinned Node, then the OpenSSL helper, before compiling oci_native")
 need((service.get("env") or {}).get("PIN_DOCKER_DESKTOP") == "Docker Desktop 4.97.0 (244584)", "native-service.yml env PIN_DOCKER_DESKTOP must be exactly `Docker Desktop 4.97.0 (244584)`")
 need(re.fullmatch(r"alpine/socat@sha256:[0-9a-f]{64}", str((service.get("env") or {}).get("PIN_DESKTOP_FORWARDER", ""))) is not None, "native-service.yml env PIN_DESKTOP_FORWARDER must be an alpine/socat image pinned by sha256 digest")
 desktop_script = (root / "tests/e2e/native/docker-desktop.sh").read_text(encoding="utf-8")
@@ -699,6 +709,91 @@ probe = (service.get("jobs") or {}).get("desktop-windows11-capability") or {}
 probe_step = {"name": "Read Windows 11 ARM virtualization and WSL capabilities", "timeout-minutes": 5, "shell": "pwsh", "run": WINDOWS11_PROBE_RUN}
 need(probe == {"runs-on": "windows-11-arm", "timeout-minutes": 10, "steps": [probe_step]},
      "native-service.yml desktop-windows11-capability must be the bounded read-only Windows 11 ARM prerequisite probe")
+
+# The separate Windows 11 ARM diagnostic must remain bounded and exact: it installs only
+# hash-pinned official ARM64 installers, refuses reboot-required results, and passes only
+# after observing a Linux ARM64 daemon. Startup is not OCI acceptance.
+WINDOWS11_DIAGNOSTIC_RUN = r"""$ErrorActionPreference = 'Stop'
+$wslUrl = 'https://github.com/microsoft/WSL/releases/download/2.6.3/wsl.2.6.3.0.arm64.msi'
+$wslHash = '0f0d05de80e6fff17c160bb5f1aee19776ff1350f518067b0b06c0bb105e27cd'
+$desktopUrl = 'https://desktop.docker.com/win/main/arm64/244584/Docker%20Desktop%20Installer.exe'
+$desktopHash = '91d18626e6c297bebc9fadb73451844b7cb3300b38161aabba1aa44d87e8c40e'
+$wslInstaller = Join-Path $env:RUNNER_TEMP 'wsl-2.6.3-arm64.msi'
+$desktopInstaller = Join-Path $env:RUNNER_TEMP 'docker-desktop-4.97.0-244584-arm64.exe'
+$started = [Diagnostics.Stopwatch]::StartNew()
+try {
+  $os = Get-ComputerInfo -Property WindowsProductName, WindowsVersion, OsBuildNumber, OsArchitecture
+  $processArch = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
+  Write-Output "OS: $($os.WindowsProductName) $($os.WindowsVersion) build $($os.OsBuildNumber); OS architecture $($os.OsArchitecture); process architecture $processArch"
+  if ($processArch -ne 'Arm64' -or $env:PROCESSOR_ARCHITECTURE -ne 'ARM64') { throw 'Refusing non-native ARM64 runner process.' }
+
+  Invoke-WebRequest -Uri $wslUrl -OutFile $wslInstaller
+  $actualWslHash = (Get-FileHash -Algorithm SHA256 $wslInstaller).Hash.ToLowerInvariant()
+  Write-Output "WSL installer SHA256: $actualWslHash"
+  if ($actualWslHash -ne $wslHash) { throw 'Pinned WSL installer hash mismatch.' }
+  $wslInstall = Start-Process msiexec.exe -ArgumentList @('/i', $wslInstaller, '/qn', '/norestart') -Wait -PassThru
+  Write-Output "WSL installer exit code: $($wslInstall.ExitCode)"
+  if ($wslInstall.ExitCode -eq 3010) { throw 'WSL installer requires reboot; refusing to claim a current-attempt diagnostic.' }
+  if ($wslInstall.ExitCode -ne 0) { throw "Unexpected WSL installer exit code $($wslInstall.ExitCode)." }
+  Write-Output 'WSL version:'
+  & wsl.exe --version
+  Write-Output "wsl --version exit code: $LASTEXITCODE"
+  if ($LASTEXITCODE -ne 0) { throw 'WSL version query failed.' }
+  Write-Output 'WSL status:'
+  & wsl.exe --status
+  Write-Output "wsl --status exit code: $LASTEXITCODE"
+  if ($LASTEXITCODE -ne 0) { throw 'WSL status query failed.' }
+  & wsl.exe --set-default-version 2
+  Write-Output "wsl --set-default-version exit code: $LASTEXITCODE"
+  if ($LASTEXITCODE -ne 0) { throw 'Could not pin WSL default version to 2.' }
+
+  Invoke-WebRequest -Uri $desktopUrl -OutFile $desktopInstaller
+  $actualDesktopHash = (Get-FileHash -Algorithm SHA256 $desktopInstaller).Hash.ToLowerInvariant()
+  Write-Output "Docker Desktop installer SHA256: $actualDesktopHash"
+  if ($actualDesktopHash -ne $desktopHash) { throw 'Pinned Docker Desktop installer hash mismatch.' }
+  $desktopInstall = Start-Process $desktopInstaller -ArgumentList @('install', '--quiet', '--accept-license', '--backend=wsl-2') -Wait -PassThru
+  Write-Output "Docker Desktop installer exit code: $($desktopInstall.ExitCode)"
+  if ($desktopInstall.ExitCode -eq 3010) { throw 'Docker Desktop installer requires reboot; refusing to claim a current-attempt diagnostic.' }
+  if ($desktopInstall.ExitCode -ne 0) { throw "Unexpected Docker Desktop installer exit code $($desktopInstall.ExitCode)." }
+  Start-Service com.docker.service
+  $desktopExe = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
+  Start-Process $desktopExe
+  $docker = Join-Path $env:ProgramFiles 'Docker\Docker\resources\bin\docker.exe'
+  $deadline = [Math]::Min(600, [Math]::Max(1, 900 - [int]$started.Elapsed.TotalSeconds))
+  $ready = $false
+  for ($i = 0; $i -lt $deadline; $i++) {
+    & $docker info --format '{{.OSType}} {{.Architecture}} {{.KernelVersion}}' 2>$null
+    if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+    Start-Sleep -Seconds 1
+  }
+  if (-not $ready) { throw "Linux daemon not ready within $deadline seconds." }
+  $engine = & $docker version --format '{{.Server.Version}}'
+  if ($LASTEXITCODE -ne 0) { throw 'Docker server version query failed.' }
+  $facts = & $docker info --format '{{.OSType}} {{.Architecture}} {{.KernelVersion}}'
+  if ($LASTEXITCODE -ne 0 -or $facts -notmatch '^linux (arm64|aarch64) ') { throw "Unexpected Linux daemon facts: $facts" }
+  Write-Output "DOCKER DESKTOP STARTUP DIAGNOSTIC: Desktop 4.97.0 (244584), engine $engine, $facts"
+  Write-Output 'This proves startup only; no OCI firewall acceptance was attempted.'
+} catch {
+  Write-Output "Diagnostic failure: $_"
+  Write-Output 'Selective Docker service state:'
+  Get-Service com.docker.service -ErrorAction SilentlyContinue | Select-Object Name, Status, StartType
+  Write-Output 'Selective Docker Desktop backend logs:'
+  Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Docker\log') -Recurse -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match 'backend|wsl|host' } | Select-Object -First 8 | ForEach-Object {
+      Write-Output "--- $($_.FullName) ---"
+      Get-Content $_.FullName -Tail 40 -ErrorAction SilentlyContinue
+    }
+  Write-Output 'WSL status after failure:'
+  & wsl.exe --status
+  Write-Output "wsl --status exit code: $LASTEXITCODE"
+  exit 1
+}
+"""
+diagnostic = (service.get("jobs") or {}).get("desktop-windows11-startup-diagnostic") or {}
+diagnostic_step = {"name": "Install pinned WSL and Docker Desktop ARM64, then witness Linux daemon startup",
+                   "timeout-minutes": 15, "shell": "pwsh", "run": WINDOWS11_DIAGNOSTIC_RUN}
+need(diagnostic == {"runs-on": "windows-11-arm", "timeout-minutes": 20, "steps": [diagnostic_step]},
+     "native-service.yml desktop-windows11-startup-diagnostic must be the bounded exact ARM64 startup diagnostic")
 
 # The Windows lifecycle step is the only run of the real SCM exit-75 case (a managed firewall pushed settings by a stand-in policy server, restarted
 # by the SCM) and of the ps1 upgrade rollback (a binary that validates and dies at start): it must run service-lifecycle-run.mjs once, system scope and

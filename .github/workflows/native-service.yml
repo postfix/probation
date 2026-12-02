@@ -694,6 +694,91 @@ jobs:
           grep -q "^test result: ok. 6 passed" "$RUNNER_TEMP/systemd-engine-oci.log"
           echo "SYSTEMD ENGINE ADMISSION: the daemon of the systemd container pulled through the firewall, 6 oci_native tests passed"
 
+  # Temporary capability diagnostic only: this job proves startup on windows-11-arm, not OCI firewall acceptance.
+  desktop-windows11-startup-diagnostic:
+    runs-on: windows-11-arm
+    timeout-minutes: 20
+    steps:
+      - name: Install pinned WSL and Docker Desktop ARM64, then witness Linux daemon startup
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $wslUrl = 'https://github.com/microsoft/WSL/releases/download/2.6.3/wsl.2.6.3.0.arm64.msi'
+          $wslHash = '0f0d05de80e6fff17c160bb5f1aee19776ff1350f518067b0b06c0bb105e27cd'
+          $desktopUrl = 'https://desktop.docker.com/win/main/arm64/244584/Docker%20Desktop%20Installer.exe'
+          $desktopHash = '91d18626e6c297bebc9fadb73451844b7cb3300b38161aabba1aa44d87e8c40e'
+          $wslInstaller = Join-Path $env:RUNNER_TEMP 'wsl-2.6.3-arm64.msi'
+          $desktopInstaller = Join-Path $env:RUNNER_TEMP 'docker-desktop-4.97.0-244584-arm64.exe'
+          $started = [Diagnostics.Stopwatch]::StartNew()
+          try {
+            $os = Get-ComputerInfo -Property WindowsProductName, WindowsVersion, OsBuildNumber, OsArchitecture
+            $processArch = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
+            Write-Output "OS: $($os.WindowsProductName) $($os.WindowsVersion) build $($os.OsBuildNumber); OS architecture $($os.OsArchitecture); process architecture $processArch"
+            if ($processArch -ne 'Arm64' -or $env:PROCESSOR_ARCHITECTURE -ne 'ARM64') { throw 'Refusing non-native ARM64 runner process.' }
+
+            Invoke-WebRequest -Uri $wslUrl -OutFile $wslInstaller
+            $actualWslHash = (Get-FileHash -Algorithm SHA256 $wslInstaller).Hash.ToLowerInvariant()
+            Write-Output "WSL installer SHA256: $actualWslHash"
+            if ($actualWslHash -ne $wslHash) { throw 'Pinned WSL installer hash mismatch.' }
+            $wslInstall = Start-Process msiexec.exe -ArgumentList @('/i', $wslInstaller, '/qn', '/norestart') -Wait -PassThru
+            Write-Output "WSL installer exit code: $($wslInstall.ExitCode)"
+            if ($wslInstall.ExitCode -eq 3010) { throw 'WSL installer requires reboot; refusing to claim a current-attempt diagnostic.' }
+            if ($wslInstall.ExitCode -ne 0) { throw "Unexpected WSL installer exit code $($wslInstall.ExitCode)." }
+            Write-Output 'WSL version:'
+            & wsl.exe --version
+            Write-Output "wsl --version exit code: $LASTEXITCODE"
+            if ($LASTEXITCODE -ne 0) { throw 'WSL version query failed.' }
+            Write-Output 'WSL status:'
+            & wsl.exe --status
+            Write-Output "wsl --status exit code: $LASTEXITCODE"
+            if ($LASTEXITCODE -ne 0) { throw 'WSL status query failed.' }
+            & wsl.exe --set-default-version 2
+            Write-Output "wsl --set-default-version exit code: $LASTEXITCODE"
+            if ($LASTEXITCODE -ne 0) { throw 'Could not pin WSL default version to 2.' }
+
+            Invoke-WebRequest -Uri $desktopUrl -OutFile $desktopInstaller
+            $actualDesktopHash = (Get-FileHash -Algorithm SHA256 $desktopInstaller).Hash.ToLowerInvariant()
+            Write-Output "Docker Desktop installer SHA256: $actualDesktopHash"
+            if ($actualDesktopHash -ne $desktopHash) { throw 'Pinned Docker Desktop installer hash mismatch.' }
+            $desktopInstall = Start-Process $desktopInstaller -ArgumentList @('install', '--quiet', '--accept-license', '--backend=wsl-2') -Wait -PassThru
+            Write-Output "Docker Desktop installer exit code: $($desktopInstall.ExitCode)"
+            if ($desktopInstall.ExitCode -eq 3010) { throw 'Docker Desktop installer requires reboot; refusing to claim a current-attempt diagnostic.' }
+            if ($desktopInstall.ExitCode -ne 0) { throw "Unexpected Docker Desktop installer exit code $($desktopInstall.ExitCode)." }
+            Start-Service com.docker.service
+            $desktopExe = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
+            Start-Process $desktopExe
+            $docker = Join-Path $env:ProgramFiles 'Docker\Docker\resources\bin\docker.exe'
+            $deadline = [Math]::Min(600, [Math]::Max(1, 900 - [int]$started.Elapsed.TotalSeconds))
+            $ready = $false
+            for ($i = 0; $i -lt $deadline; $i++) {
+              & $docker info --format '{{.OSType}} {{.Architecture}} {{.KernelVersion}}' 2>$null
+              if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+              Start-Sleep -Seconds 1
+            }
+            if (-not $ready) { throw "Linux daemon not ready within $deadline seconds." }
+            $engine = & $docker version --format '{{.Server.Version}}'
+            if ($LASTEXITCODE -ne 0) { throw 'Docker server version query failed.' }
+            $facts = & $docker info --format '{{.OSType}} {{.Architecture}} {{.KernelVersion}}'
+            if ($LASTEXITCODE -ne 0 -or $facts -notmatch '^linux (arm64|aarch64) ') { throw "Unexpected Linux daemon facts: $facts" }
+            Write-Output "DOCKER DESKTOP STARTUP DIAGNOSTIC: Desktop 4.97.0 (244584), engine $engine, $facts"
+            Write-Output 'This proves startup only; no OCI firewall acceptance was attempted.'
+          } catch {
+            Write-Output "Diagnostic failure: $_"
+            Write-Output 'Selective Docker service state:'
+            Get-Service com.docker.service -ErrorAction SilentlyContinue | Select-Object Name, Status, StartType
+            Write-Output 'Selective Docker Desktop backend logs:'
+            Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Docker\log') -Recurse -File -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -match 'backend|wsl|host' } | Select-Object -First 8 | ForEach-Object {
+                Write-Output "--- $($_.FullName) ---"
+                Get-Content $_.FullName -Tail 40 -ErrorAction SilentlyContinue
+              }
+            Write-Output 'WSL status after failure:'
+            & wsl.exe --status
+            Write-Output "wsl --status exit code: $LASTEXITCODE"
+            exit 1
+          }
+
   # Drift D12 (Docker Desktop half), decision D39: Docker Desktop 4.97.0 (244584) on a GitHub-hosted runner, not a user-provisioned one. A runner
   # that cannot start Desktop (no nested virtualization, no WSL 2) FAILS this job and the log holds the reason.
   docker-desktop-macos:
@@ -707,6 +792,12 @@ jobs:
         run: |
           rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt
           cargo --version
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.PIN_NODE }}
+      - name: Provide OpenSSL's libcrypto for the OCSP code
+        shell: bash
+        run: node tests/e2e/native/openssl-setup.mjs apply
       - name: Install and start Docker Desktop (macOS)
         run: tests/e2e/native/docker-desktop.sh install
       - name: Witness Docker Desktop (macOS)
