@@ -138,6 +138,7 @@ try {
   const backendLogDir = join(dir, "local-appdata", "Docker", "log", "host");
   mkdirSync(backendLogDir, { recursive: true });
   writeFileSync(join(backendLogDir, "backend.log"), ["[E] HCS_E_HYPERV_NOT_INSTALLED", ...Array.from({ length: 49 }, (_, i) => `routine WSL log line ${i + 1}`)].join("\n"));
+  writeFileSync(join(backendLogDir, "com.docker.backend.exe.log.0"), ["[E] ROLLED_BACKEND_ERROR_MARKER", ...Array.from({ length: 49 }, (_, i) => `routine rolled log line ${i + 1}`)].join("\n"));
   const diagnostic = spawnSync("bash", ["-c", 'source "$1"; diagnose windows', "_", "tests/e2e/native/docker-desktop.sh"], {
     cwd: repo,
     encoding: "utf8",
@@ -145,6 +146,7 @@ try {
   });
   assert.equal(diagnostic.status, 0, diagnostic.stderr);
   assert.match(diagnostic.stdout, /First matching backend error records[\s\S]*HCS_E_HYPERV_NOT_INSTALLED/);
+  assert.match(diagnostic.stdout, /First matching backend error records[\s\S]*ROLLED_BACKEND_ERROR_MARKER/);
   assert.match(diagnostic.stdout, /Recent backend log tail[\s\S]*routine WSL log line 49/);
 } finally {
   rmSync(dir, { recursive: true, force: true });

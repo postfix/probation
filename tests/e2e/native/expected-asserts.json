@@ -9,7 +9,7 @@
   "cloudflared.test.mjs": 93,
   "conan-fake.test.mjs": 36,
   "crlf.test.py": 9,
-  "docker-desktop.test.mjs": 44,
+  "docker-desktop.test.mjs": 45,
   "docker_desktop_facts.test.py": 64,
   "dockerfile.test.mjs": 48,
   "encoding.test.py": 2,

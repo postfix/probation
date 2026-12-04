@@ -106,8 +106,81 @@ diagnose() {
   else
     cmd //c ver || true
     powershell.exe -NoProfile -Command "systeminfo | Select-String -Pattern 'Hyper-V|Virtualization|OS Name|OS Version'; wsl.exe --status; wsl.exe -l -v" || true
-    for log in "$LOCALAPPDATA"/Docker/log/host/*.log; do
+    local ps_script
+    read -r -d '' ps_script <<'POWERSHELL' || true
+$ErrorActionPreference = 'Continue'
+$logRoot = Join-Path $env:LOCALAPPDATA 'Docker\log'
+Write-Output "Docker log file inventory (first 200 *.log* files under Docker\log):"
+try {
+  $inventory = @(Get-ChildItem -LiteralPath $logRoot -Recurse -File -ErrorAction Stop | Where-Object { $_.Name -like '*.log*' } | Select-Object -First 200)
+  foreach ($file in $inventory) {
+    $relative = $file.FullName.Substring($logRoot.Length).TrimStart('\')
+    Write-Output ("{0} | {1} bytes | {2:u}" -f $relative, $file.Length, $file.LastWriteTimeUtc)
+  }
+  if ($inventory.Count -eq 200) { Write-Output 'Docker log inventory may be truncated at 200 files.' }
+} catch { Write-Output "Docker log inventory failed: $($_.Exception.Message)" }
+
+$diagnosticDir = $env:RUNNER_TEMP
+if (-not $diagnosticDir) { $diagnosticDir = $env:TEMP }
+if (-not $diagnosticDir) { $diagnosticDir = $env:LOCALAPPDATA }
+$dockerExe = Join-Path $env:ProgramFiles 'Docker\Docker\resources\bin\docker.exe'
+if (-not (Test-Path -LiteralPath $dockerExe)) {
+  $dockerCommand = Get-Command docker.exe -ErrorAction SilentlyContinue
+  if ($dockerCommand) { $dockerExe = $dockerCommand.Source }
+}
+function Invoke-BoundedDockerDiagnostic {
+  param([string]$Label, [string[]]$Arguments)
+  $stdout = Join-Path $diagnosticDir "docker-desktop-$Label.stdout.txt"
+  $stderr = Join-Path $diagnosticDir "docker-desktop-$Label.stderr.txt"
+  try {
+    $process = Start-Process -FilePath $dockerExe -ArgumentList $Arguments -PassThru -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr -ErrorAction Stop
+    if (-not $process.WaitForExit(30000)) {
+      try { $process.Kill(); $process.WaitForExit() } catch {}
+      Write-Host "docker desktop logs $Label timed out after 30 seconds; killed only the diagnostic CLI process. Output retained at $stdout and $stderr"
+      return [pscustomobject]@{ ExitCode = $null; Stdout = $stdout; Stderr = $stderr }
+    }
+    Write-Host "docker desktop logs $Label exit code: $($process.ExitCode); output retained at $stdout and $stderr"
+    return [pscustomobject]@{ ExitCode = $process.ExitCode; Stdout = $stdout; Stderr = $stderr }
+  } catch {
+    Write-Host "docker desktop logs $Label could not run: $($_.Exception.Message)"
+    return $null
+  }
+}
+function Write-DockerDiagnosticExcerpt {
+  param([string]$Path, [int]$First, [int]$Last)
+  if (-not (Test-Path -LiteralPath $Path)) { return }
+  Get-Content -LiteralPath $Path -TotalCount $First -ErrorAction SilentlyContinue
+  if ($Last -gt 0) { Get-Content -LiteralPath $Path -Tail $Last -ErrorAction SilentlyContinue }
+}
+if (-not (Test-Path -LiteralPath $dockerExe)) {
+  Write-Output 'Docker CLI unavailable for native Desktop log query.'
+} else {
+  $help = Invoke-BoundedDockerDiagnostic -Label 'logs-help' -Arguments @('desktop', 'logs', '--help')
+  if ($null -ne $help) {
+    $helpText = (Get-Content -LiteralPath $help.Stdout -Raw -ErrorAction SilentlyContinue) + (Get-Content -LiteralPath $help.Stderr -Raw -ErrorAction SilentlyContinue)
+    Write-Output 'docker desktop logs --help excerpt (first 40 lines):'
+    Write-DockerDiagnosticExcerpt -Path $help.Stdout -First 40 -Last 0
+    Write-DockerDiagnosticExcerpt -Path $help.Stderr -First 40 -Last 0
+    if ($help.ExitCode -eq 0 -and $helpText -match '--boot' -and $helpText -match '--priority') {
+      Write-Output 'Pinned Docker CLI help supports --boot and --priority; collecting the current boot logs.'
+      $logs = Invoke-BoundedDockerDiagnostic -Label 'logs' -Arguments @('desktop', 'logs', '--boot', '0', '--priority', '0')
+      if ($null -ne $logs) {
+        Write-Output 'docker desktop logs output (first 80 and last 40 lines; full output retained locally):'
+        Write-DockerDiagnosticExcerpt -Path $logs.Stdout -First 80 -Last 40
+        Write-DockerDiagnosticExcerpt -Path $logs.Stderr -First 80 -Last 40
+      }
+    } else {
+      Write-Output 'Pinned Docker CLI help does not confirm both required flags; native log query skipped.'
+    }
+  }
+}
+POWERSHELL
+    powershell.exe -NoProfile -Command "$ps_script" || true
+    local log log_count=0
+    for log in "$LOCALAPPDATA"/Docker/log/host/*.log*; do
       [ -f "$log" ] || continue
+      if [ "$log_count" -ge 50 ]; then echo 'Backend log output capped at 50 files; see the Windows log inventory for additional files.'; break; fi
+      log_count=$((log_count + 1))
       echo "--- $log"
       echo 'First matching backend error records (up to 120 lines):'
       grep -nEi '\[([EF])\]|(^|[^[:alnum:]_])(error|fatal|panic|fail|failed|failure)([^[:alnum:]_]|$)|0x[0-9a-f]+' "$log" | head -n 120 | cut -c1-2000 || true

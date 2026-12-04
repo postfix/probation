@@ -688,6 +688,17 @@ need(re.fullmatch(r"alpine/socat@sha256:[0-9a-f]{64}", str((service.get("env") o
 desktop_script = (root / "tests/e2e/native/docker-desktop.sh").read_text(encoding="utf-8")
 for pinned in ("94e4ccec4a035b7dcdf67cfff0520d4b46ee873ae04b155abc0d22b333cc90ad", "98da1a82dac734ba6a14c3e0379f5655ce0bd52a04cf8bb47f4e4642c914f695", "2668273f82b342a058a28f9ab53ea7bddde10bb6d51307ce2ec54c2d36459744", "91d18626e6c297bebc9fadb73451844b7cb3300b38161aabba1aa44d87e8c40e", "0f0d05de80e6fff17c160bb5f1aee19776ff1350f518067b0b06c0bb105e27cd", "/244584/", 'PIN="4.97.0 (244584)"'):
     need(pinned in desktop_script, f"docker-desktop.sh must pin {pinned}")
+for diagnostic_contract in (
+    '"$LOCALAPPDATA"/Docker/log/host/*.log*',
+    "Get-ChildItem -LiteralPath $logRoot -Recurse -File",
+    "Select-Object -First 200",
+    "WaitForExit(30000)",
+    "process.Kill()",
+    "@('desktop', 'logs', '--boot', '0', '--priority', '0')",
+    "First matching backend error records (up to 120 lines)",
+    "Recent backend log tail (up to 40 lines)",
+):
+    need(diagnostic_contract in desktop_script, f"docker-desktop.sh Windows diagnostics must retain bounded evidence contract {diagnostic_contract}")
 need("desktop-intel-capability" not in (service.get("jobs") or {}), "native-service.yml must remove the completed temporary desktop-intel-capability job")
 
 # The Windows 11 ARM prerequisite observation is on the same runner instance as Desktop acceptance,
@@ -1025,7 +1036,7 @@ for problem in requirement_findings(option("--native-requirements", root / "test
 # tests" step): the wrapper must discover them all, and judge them by behaviour.
 wrapper = option("--run-tests", root / "tests/e2e/native/run_tests.py").read_text(encoding="utf-8")
 # Floors the registry may not go below (F9): raise them with the tests, never lower them or drop an entry.
-MIN_FLOORS = {"assertions.test.mjs": 201, "ca-script.test.mjs": 3, "check_workflow.test.py": 585, "clients.test.mjs": 513, "cloudflared.test.mjs": 52, "crlf.test.py": 9, "docker-desktop.test.mjs": 44, "docker_desktop_facts.test.py": 64, "dockerfile.test.mjs": 5, "encoding.test.py": 2, "harness-engine.test.mjs": 3, "linux-exec.test.mjs": 3, "lockfile.test.mjs": 11, "openssl-setup.test.mjs": 48, "pf.test.mjs": 35, "rendezvous-cli.test.mjs": 102, "rendezvous.test.mjs": 100, "run-ids.test.mjs": 6, "run_tests.test.py": 11, "scope.test.mjs": 3, "service-lifecycle.test.mjs": 69, "snapshot-proxy.test.mjs": 74, "spawn-args.test.mjs": 38, "stack.test.mjs": 24, "systemd-engine.test.py": 55, "systemd_engine_facts.test.py": 64}
+MIN_FLOORS = {"assertions.test.mjs": 201, "ca-script.test.mjs": 3, "check_workflow.test.py": 585, "clients.test.mjs": 513, "cloudflared.test.mjs": 52, "crlf.test.py": 9, "docker-desktop.test.mjs": 45, "docker_desktop_facts.test.py": 64, "dockerfile.test.mjs": 5, "encoding.test.py": 2, "harness-engine.test.mjs": 3, "linux-exec.test.mjs": 3, "lockfile.test.mjs": 11, "openssl-setup.test.mjs": 48, "pf.test.mjs": 35, "rendezvous-cli.test.mjs": 102, "rendezvous.test.mjs": 100, "run-ids.test.mjs": 6, "run_tests.test.py": 11, "scope.test.mjs": 3, "service-lifecycle.test.mjs": 69, "snapshot-proxy.test.mjs": 74, "spawn-args.test.mjs": 38, "stack.test.mjs": 24, "systemd-engine.test.py": 55, "systemd_engine_facts.test.py": 64}
 SKIP_ON_LITERAL = '{"win32": {"clients.test.mjs", "rendezvous-cli.test.mjs", "systemd-engine.test.py"}, "darwin": {"systemd-engine.test.py"}}'
 expected_path = option("--expected", root / "tests/e2e/native/expected-asserts.json")
 registry = json.loads(expected_path.read_text(encoding="utf-8"))
