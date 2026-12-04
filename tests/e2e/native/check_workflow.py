@@ -647,7 +647,7 @@ pin_lane(SYSTEMD_JOB, SYSTEMD_OCI_STEP, SYSTEMD_OCI_RUN, extra={"env": {"PROBATI
 
 # Drift D12 (Docker Desktop half) / decision D39: the Docker Desktop lanes on GitHub-hosted runners. Both jobs have exactly these steps, pinned whole
 # and in order; the installer, its checksum and the forwarder image are pinned in the workflow env and in docker-desktop.sh (checked below).
-DESKTOP_JOBS = {"docker-desktop-macos": ("macos-26-intel", "macOS"), "docker-desktop-windows": ("windows-2025", "Windows")}
+DESKTOP_JOBS = {"docker-desktop-macos": ("macos-26-intel", "macOS"), "docker-desktop-windows": ("windows-11-arm", "Windows")}
 for desktop_job, (desktop_runner, desktop_label) in DESKTOP_JOBS.items():
     need(((service.get("jobs") or {}).get(desktop_job) or {}).get("runs-on") == desktop_runner, f"native-service.yml job {desktop_job} must exist and run on the hosted {desktop_runner} (no self-hosted runner)")
     up_step = f"Install and start Docker Desktop ({desktop_label})"
@@ -656,6 +656,10 @@ for desktop_job, (desktop_runner, desktop_label) in DESKTOP_JOBS.items():
     witness_run = f"""tests/e2e/native/docker-desktop.sh witness 2>&1 | tee "$RUNNER_TEMP/docker-desktop-witness.log"
 grep -q "^DOCKER DESKTOP WITNESS: $PIN_DOCKER_DESKTOP, runner {desktop_label} " "$RUNNER_TEMP/docker-desktop-witness.log"
 """
+    if desktop_job == "docker-desktop-windows":
+        witness_run = """tests/e2e/native/docker-desktop.sh witness 2>&1 | tee "$RUNNER_TEMP/docker-desktop-witness.log"
+grep -q "^DOCKER DESKTOP WITNESS: $PIN_DOCKER_DESKTOP, runner Windows .* ARM64 " "$RUNNER_TEMP/docker-desktop-witness.log"
+"""
     route_grep = 'grep -q "DOCKER DESKTOP ROUTE: daemon 127.0.0.1:[0-9]* -> forwarder .* -> host.docker.internal:[0-9]* -> {what}$" "$RUNNER_TEMP/docker-desktop-oci.log"\n'
     oci_run = """cargo test --locked --test oci_native -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/docker-desktop-oci.log"
 if grep -q "SKIPPED" "$RUNNER_TEMP/docker-desktop-oci.log"; then echo "the Docker Desktop lane did NOT run"; exit 1; fi
@@ -663,9 +667,11 @@ grep -q "DOCKER DESKTOP WITNESS: platform $PIN_DOCKER_DESKTOP," "$RUNNER_TEMP/do
 """ + "".join(route_grep.format(what=what) for what in ("the firewall", "the registry origin", "the storage host")) + """grep -q "^test result: ok. 6 passed" "$RUNNER_TEMP/docker-desktop-oci.log"
 echo "DOCKER DESKTOP ADMISSION: the daemon of $PIN_DOCKER_DESKTOP pulled through the firewall, 6 oci_native tests passed"
 """
-    pin_lane(desktop_job, up_step, "tests/e2e/native/docker-desktop.sh install", why="the pinned installer, its checksum check, the start and the bounded wait for docker info run only here")
-    pin_lane(desktop_job, witness_step, witness_run, after=up_step, why="the witness line is the logged proof of the Desktop version and build, the installer hash and the bundled versions")
-    pin_lane(desktop_job, oci_step, oci_run, extra={"env": {"PROBATION_OCI_ENGINE": "desktop", "PROBATION_OCI_DESKTOP_FORWARDER": "${{ env.PIN_DESKTOP_FORWARDER }}"}}, after=witness_step,
+    oci_run = 'tests/e2e/native/docker-desktop.sh verify-local 2>&1 | tee "$RUNNER_TEMP/docker-desktop-endpoint.log"\n' + oci_run
+    oci_env = {"DOCKER_CONTEXT": "desktop-linux", "PROBATION_OCI_ENGINE": "desktop", "PROBATION_OCI_DESKTOP_FORWARDER": "${{ env.PIN_DESKTOP_FORWARDER }}"}
+    pin_lane(desktop_job, up_step, "tests/e2e/native/docker-desktop.sh install", extra={"env": {"DOCKER_CONTEXT": "desktop-linux"}}, why="the pinned installer, its checksum check, the start and the bounded wait for docker info run only here")
+    pin_lane(desktop_job, witness_step, witness_run, extra={"env": {"DOCKER_CONTEXT": "desktop-linux"}}, after=up_step, why="the witness line is the logged proof of the Desktop version and build, the installer hash and the bundled versions")
+    pin_lane(desktop_job, oci_step, oci_run, extra={"env": oci_env}, after=witness_step,
              why="the route and the admission result: the Desktop daemon pulls through the firewall, and a SKIPPED lane or a lowered pass count must fail")
 
 mac_desktop_steps = lane_steps("docker-desktop-macos")
@@ -680,177 +686,29 @@ need(len(oci_at) == 1 and len(node_setup_at) == 1 and len(openssl_at) == 1 and n
 need((service.get("env") or {}).get("PIN_DOCKER_DESKTOP") == "Docker Desktop 4.97.0 (244584)", "native-service.yml env PIN_DOCKER_DESKTOP must be exactly `Docker Desktop 4.97.0 (244584)`")
 need(re.fullmatch(r"alpine/socat@sha256:[0-9a-f]{64}", str((service.get("env") or {}).get("PIN_DESKTOP_FORWARDER", ""))) is not None, "native-service.yml env PIN_DESKTOP_FORWARDER must be an alpine/socat image pinned by sha256 digest")
 desktop_script = (root / "tests/e2e/native/docker-desktop.sh").read_text(encoding="utf-8")
-for pinned in ("94e4ccec4a035b7dcdf67cfff0520d4b46ee873ae04b155abc0d22b333cc90ad", "98da1a82dac734ba6a14c3e0379f5655ce0bd52a04cf8bb47f4e4642c914f695", "2668273f82b342a058a28f9ab53ea7bddde10bb6d51307ce2ec54c2d36459744", "/244584/", 'PIN="4.97.0 (244584)"'):
+for pinned in ("94e4ccec4a035b7dcdf67cfff0520d4b46ee873ae04b155abc0d22b333cc90ad", "98da1a82dac734ba6a14c3e0379f5655ce0bd52a04cf8bb47f4e4642c914f695", "2668273f82b342a058a28f9ab53ea7bddde10bb6d51307ce2ec54c2d36459744", "91d18626e6c297bebc9fadb73451844b7cb3300b38161aabba1aa44d87e8c40e", "0f0d05de80e6fff17c160bb5f1aee19776ff1350f518067b0b06c0bb105e27cd", "/244584/", 'PIN="4.97.0 (244584)"'):
     need(pinned in desktop_script, f"docker-desktop.sh must pin {pinned}")
 need("desktop-intel-capability" not in (service.get("jobs") or {}), "native-service.yml must remove the completed temporary desktop-intel-capability job")
 
-# The Windows 11 ARM observation is read-only, bounded, and diagnostic only; it never substitutes for the real Windows Desktop acceptance job.
-WINDOWS11_PROBE_RUN = """$ErrorActionPreference = 'Continue'
-Get-ComputerInfo -Property WindowsProductName, WindowsVersion, OsBuildNumber, OsArchitecture, CsSystemType
-Get-CimInstance Win32_ComputerSystem | Select-Object Manufacturer, Model, HypervisorPresent, SystemType
-Get-CimInstance Win32_Processor | Select-Object Name, VirtualizationFirmwareEnabled, VMMonitorModeExtensions, SecondLevelAddressTranslationExtensions
-Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All | Select-Object FeatureName, State
-Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform | Select-Object FeatureName, State
-Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Windows-Subsystem-Linux | Select-Object FeatureName, State
-$wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
-if ($null -eq $wsl) {
-  Write-Output 'wsl.exe unavailable'
-} else {
-  foreach ($commandLine in @('--status', '-l -v', '--version')) {
-    Write-Output "wsl.exe $commandLine"
-    if ($commandLine -eq '-l -v') { & $wsl.Source -l -v } else { & $wsl.Source $commandLine }
-    $exitCode = $LASTEXITCODE
-    Write-Output "wsl.exe exit code: $exitCode"
-    $global:LASTEXITCODE = 0
-  }
-}
-"""
-probe = (service.get("jobs") or {}).get("desktop-windows11-capability") or {}
-probe_step = {"name": "Read Windows 11 ARM virtualization and WSL capabilities", "timeout-minutes": 5, "shell": "pwsh", "run": WINDOWS11_PROBE_RUN}
-need(probe == {"runs-on": "windows-11-arm", "timeout-minutes": 10, "steps": [probe_step]},
-     "native-service.yml desktop-windows11-capability must be the bounded read-only Windows 11 ARM prerequisite probe")
-
-# The separate Windows 11 ARM diagnostic must remain bounded and exact: it installs only
-# hash-pinned official ARM64 installers, refuses reboot-required results, and passes only
-# after observing a Linux ARM64 daemon. Startup is not OCI acceptance.
-WINDOWS11_DIAGNOSTIC_RUN = r"""$ErrorActionPreference = 'Stop'
-$PSNativeCommandUseErrorActionPreference = $false
-$wslUrl = 'https://github.com/microsoft/WSL/releases/download/2.6.3/wsl.2.6.3.0.arm64.msi'
-$wslHash = '0f0d05de80e6fff17c160bb5f1aee19776ff1350f518067b0b06c0bb105e27cd'
-$desktopUrl = 'https://desktop.docker.com/win/main/arm64/244584/Docker%20Desktop%20Installer.exe'
-$desktopHash = '91d18626e6c297bebc9fadb73451844b7cb3300b38161aabba1aa44d87e8c40e'
-$wslInstaller = Join-Path $env:RUNNER_TEMP 'wsl-2.6.3-arm64.msi'
-$desktopInstaller = Join-Path $env:RUNNER_TEMP 'docker-desktop-4.97.0-244584-arm64.exe'
-$started = [Diagnostics.Stopwatch]::StartNew()
-try {
-  $os = Get-ComputerInfo -Property WindowsProductName, WindowsVersion, OsBuildNumber, OsArchitecture
-  $processArch = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
-  Write-Output "OS: $($os.WindowsProductName) $($os.WindowsVersion) build $($os.OsBuildNumber); OS architecture $($os.OsArchitecture); process architecture $processArch"
-  if ($processArch -ne 'Arm64' -or $env:PROCESSOR_ARCHITECTURE -ne 'ARM64') { throw 'Refusing non-native ARM64 runner process.' }
-
-  Invoke-WebRequest -Uri $wslUrl -OutFile $wslInstaller
-  $actualWslHash = (Get-FileHash -Algorithm SHA256 $wslInstaller).Hash.ToLowerInvariant()
-  Write-Output "WSL installer SHA256: $actualWslHash"
-  if ($actualWslHash -ne $wslHash) { throw 'Pinned WSL installer hash mismatch.' }
-  $wslInstall = Start-Process msiexec.exe -ArgumentList @('/i', $wslInstaller, '/qn', '/norestart') -Wait -PassThru
-  Write-Output "WSL installer exit code: $($wslInstall.ExitCode)"
-  if ($wslInstall.ExitCode -eq 3010) { throw 'WSL installer requires reboot; refusing to claim a current-attempt diagnostic.' }
-  if ($wslInstall.ExitCode -ne 0) { throw "Unexpected WSL installer exit code $($wslInstall.ExitCode)." }
-  Write-Output 'WSL version:'
-  & wsl.exe --version
-  Write-Output "wsl --version exit code: $LASTEXITCODE"
-  if ($LASTEXITCODE -ne 0) { throw 'WSL version query failed.' }
-  Write-Output 'WSL status:'
-  & wsl.exe --status
-  Write-Output "wsl --status exit code: $LASTEXITCODE"
-  if ($LASTEXITCODE -ne 0) { throw 'WSL status query failed.' }
-  & wsl.exe --set-default-version 2
-  Write-Output "wsl --set-default-version exit code: $LASTEXITCODE"
-  if ($LASTEXITCODE -ne 0) { throw 'Could not pin WSL default version to 2.' }
-
-  Invoke-WebRequest -Uri $desktopUrl -OutFile $desktopInstaller
-  $actualDesktopHash = (Get-FileHash -Algorithm SHA256 $desktopInstaller).Hash.ToLowerInvariant()
-  Write-Output "Docker Desktop installer SHA256: $actualDesktopHash"
-  if ($actualDesktopHash -ne $desktopHash) { throw 'Pinned Docker Desktop installer hash mismatch.' }
-  $desktopInstall = Start-Process $desktopInstaller -ArgumentList @('install', '--quiet', '--accept-license', '--backend=wsl-2') -Wait -PassThru
-  Write-Output "Docker Desktop installer exit code: $($desktopInstall.ExitCode)"
-  if ($desktopInstall.ExitCode -eq 3010) { throw 'Docker Desktop installer requires reboot; refusing to claim a current-attempt diagnostic.' }
-  if ($desktopInstall.ExitCode -ne 0) { throw "Unexpected Docker Desktop installer exit code $($desktopInstall.ExitCode)." }
-  Start-Service com.docker.service
-  $desktopExe = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
-  Start-Process $desktopExe
-  $docker = Join-Path $env:ProgramFiles 'Docker\Docker\resources\bin\docker.exe'
-  $deadline = [Math]::Min(600, [Math]::Max(1, 900 - [int]$started.Elapsed.TotalSeconds))
-  $pollEnd = $started.Elapsed.TotalSeconds + $deadline
-  $ready = $false
-  $lastInfoExit = $null
-  $lastInfoFacts = ''
-  $lastVersionExit = $null
-  $lastVersionFacts = ''
-  while ($started.Elapsed.TotalSeconds -lt $pollEnd) {
-    $infoOutput = @(& $docker info --format '{{.OSType}} {{.Architecture}} {{.KernelVersion}}' 2>&1)
-    $lastInfoExit = $LASTEXITCODE
-    $lastInfoFacts = ($infoOutput | Out-String).Trim()
-    $versionOutput = @(& $docker version --format '{{.Server.Os}} {{.Server.Arch}} {{.Server.Version}}' 2>&1)
-    $lastVersionExit = $LASTEXITCODE
-    $lastVersionFacts = ($versionOutput | Out-String).Trim()
-    $versionMatch = [regex]::Match($lastVersionFacts, '^linux (arm64|aarch64) (\d+\.\d+\.\d+\S*)$')
-    if ($lastInfoExit -eq 0 -and [regex]::IsMatch($lastInfoFacts, '^linux (arm64|aarch64) \S+$') -and
-        $lastVersionExit -eq 0 -and $versionMatch.Success -and $started.Elapsed.TotalSeconds -lt $pollEnd) {
-      $facts = $lastInfoFacts
-      $engine = $versionMatch.Groups[2].Value
-      $ready = $true
-      break
-    }
-    Start-Sleep -Seconds 1
-  }
-  if (-not $ready) {
-    $lastInfoFacts = if ($lastInfoFacts.Length -gt 2000) { $lastInfoFacts.Substring(0, 2000) } else { $lastInfoFacts }
-    $lastVersionFacts = if ($lastVersionFacts.Length -gt 2000) { $lastVersionFacts.Substring(0, 2000) } else { $lastVersionFacts }
-    Write-Output "Last docker info exit $lastInfoExit; output: $lastInfoFacts"
-    Write-Output "Last docker version exit $lastVersionExit; output: $lastVersionFacts"
-    throw "Linux ARM64 daemon facts and server version not ready within $deadline seconds."
-  }
-  Write-Output "DOCKER DESKTOP STARTUP DIAGNOSTIC: Desktop 4.97.0 (244584), engine $engine, $facts"
-  Write-Output 'This proves startup only; no OCI firewall acceptance was attempted.'
-} catch {
-  Write-Output "Diagnostic failure: $_"
-  Write-Output 'Selective Docker service state:'
-  Get-Service com.docker.service -ErrorAction SilentlyContinue | Select-Object Name, Status, StartType
-  Write-Output 'Selective Docker Desktop backend logs:'
-  Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Docker\log') -Recurse -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -match 'backend|wsl|host' } |
-    Sort-Object @{ Expression = { if ($_.Name -match 'com\.docker\.backend') { 1 } else { 0 } }; Descending = $true }, @{ Expression = 'LastWriteTime'; Descending = $true } |
-    Select-Object -First 8 | ForEach-Object {
-      Write-Output "--- $($_.FullName) ---"
-      # Routine WSL metadata can crowd out explicit provisioning failures in this bounded selector.
-      $firstMatches = Select-String -LiteralPath $_.FullName -Pattern '(?i)\[(E|F)\]|\b(error|fatal|panic|fail|failed|failure)\b|0x[0-9a-f]+' -ErrorAction SilentlyContinue | Select-Object -First 120
-      if ($firstMatches) {
-        Write-Output 'First matching backend error records (up to 120):'
-        $firstMatches | ForEach-Object {
-          $matchLine = "$($_.LineNumber): $($_.Line)"
-          if ($matchLine.Length -gt 2000) { $matchLine = $matchLine.Substring(0, 2000) }
-          Write-Output $matchLine
-        }
-      }
-      Write-Output 'Recent backend log tail (up to 40 lines):'
-      Get-Content $_.FullName -Tail 40 -ErrorAction SilentlyContinue
-    }
-  Write-Output 'WSL status after failure:'
-  $wslStatusOutput = @(& wsl.exe --status 2>&1)
-  $wslStatusExit = $LASTEXITCODE
-  $wslStatusText = ($wslStatusOutput | Out-String).Trim()
-  if ($wslStatusText.Length -gt 2000) { $wslStatusText = $wslStatusText.Substring(0, 2000) }
-  Write-Output "wsl --status exit code: $wslStatusExit; output: $wslStatusText"
-  Write-Output 'WSL distributions (verbose):'
-  $wslVerboseOutput = @(& wsl.exe --list --verbose 2>&1)
-  $wslVerboseExit = $LASTEXITCODE
-  $wslVerboseText = ($wslVerboseOutput | Out-String).Trim()
-  if ($wslVerboseText.Length -gt 2000) { $wslVerboseText = $wslVerboseText.Substring(0, 2000) }
-  Write-Output "wsl --list --verbose exit code: $wslVerboseExit; output: $wslVerboseText"
-  $wslNamesOutput = @(& wsl.exe --list --quiet 2>&1)
-  $wslNamesExit = $LASTEXITCODE
-  $wslNames = (($wslNamesOutput | Out-String) -replace "`0", '') -split "`r?`n" | ForEach-Object { $_.Trim() }
-  if ($wslNamesExit -ne 0) {
-    Write-Output 'distro listing failed; presence unknown'
-  } elseif ($wslNames -contains 'docker-desktop') {
-    Write-Output 'Existing docker-desktop distro found; attempting bounded diagnostic uname only.'
-    $wslProbeOutput = @(& wsl.exe -d docker-desktop -- uname -a 2>&1)
-    $wslProbeExit = $LASTEXITCODE
-    $wslProbeText = ($wslProbeOutput | Out-String).Trim()
-    if ($wslProbeText.Length -gt 2000) { $wslProbeText = $wslProbeText.Substring(0, 2000) }
-    Write-Output "wsl -d docker-desktop -- uname -a exit code: $wslProbeExit; output: $wslProbeText"
-  } else {
-    Write-Output 'docker-desktop absent; VM execution probe not attempted'
-  }
-  exit 1
-}
-"""
-diagnostic = (service.get("jobs") or {}).get("desktop-windows11-startup-diagnostic") or {}
-diagnostic_step = {"name": "Install pinned WSL and Docker Desktop ARM64, then witness Linux daemon startup",
-                   "timeout-minutes": 15, "shell": "pwsh", "run": WINDOWS11_DIAGNOSTIC_RUN}
-need(diagnostic == {"runs-on": "windows-11-arm", "timeout-minutes": 20, "steps": [diagnostic_step]},
-     "native-service.yml desktop-windows11-startup-diagnostic must be the bounded exact ARM64 startup diagnostic")
+# The Windows 11 ARM prerequisite observation is on the same runner instance as Desktop acceptance,
+# before pinned WSL/Desktop installation; missing feature, boot or pending-restart facts fail closed.
+windows_job = (service.get("jobs") or {}).get("docker-desktop-windows") or {}
+need(windows_job.get("runs-on") == "windows-11-arm", "native-service.yml docker-desktop-windows must run on hosted windows-11-arm")
+windows_steps = windows_job.get("steps") or []
+preflight_name = "Record same-instance Windows 11 ARM WSL and boot prerequisites"
+preflight_at = [i for i, st in enumerate(windows_steps) if st.get("name") == preflight_name]
+install_at = [i for i, st in enumerate(windows_steps) if st.get("name") == "Install and start Docker Desktop (Windows)"]
+need(len(preflight_at) == 1 and len(install_at) == 1 and preflight_at[0] < install_at[0], "Windows 11 ARM prerequisite facts must run exactly once before Desktop installation in the same job")
+if len(preflight_at) == 1:
+    preflight = windows_steps[preflight_at[0]]
+    preflight_run = str(preflight.get("run", ""))
+    need(preflight.get("shell") == "pwsh" and preflight.get("timeout-minutes") == 5, "Windows 11 ARM prerequisite observation must use bounded pwsh")
+    for fact in ("Get-WindowsOptionalFeature", "VirtualMachinePlatform", "Microsoft-Windows-Subsystem-Linux", "RestartRequired", "bcdedit.exe /enum", "hypervisorlaunchtype", "RebootPending", "RebootRequired", "PendingFileRenameOperations", "wsl.exe exit code"):
+        need(fact in preflight_run, f"same-instance Windows prerequisite step must record {fact}")
+    need("Refusing non-native ARM64 runner process" in preflight_run and "refusing to claim same-attempt activation" in preflight_run,
+         "same-instance Windows prerequisite step must reject emulation and pending restart")
+need("desktop-windows11-capability" not in (service.get("jobs") or {}) and "desktop-windows11-startup-diagnostic" not in (service.get("jobs") or {}),
+     "native-service.yml must not use separate-job observations as the Windows Desktop acceptance prerequisite")
 
 # The Windows lifecycle step is the only run of the real SCM exit-75 case (a managed firewall pushed settings by a stand-in policy server, restarted
 # by the SCM) and of the ps1 upgrade rollback (a binary that validates and dies at start): it must run service-lifecycle-run.mjs once, system scope and
@@ -1150,7 +1008,7 @@ for problem in requirement_findings(option("--native-requirements", root / "test
 # tests" step): the wrapper must discover them all, and judge them by behaviour.
 wrapper = option("--run-tests", root / "tests/e2e/native/run_tests.py").read_text(encoding="utf-8")
 # Floors the registry may not go below (F9): raise them with the tests, never lower them or drop an entry.
-MIN_FLOORS = {"assertions.test.mjs": 201, "ca-script.test.mjs": 3, "check_workflow.test.py": 576, "clients.test.mjs": 513, "cloudflared.test.mjs": 52, "crlf.test.py": 9, "docker-desktop.test.mjs": 17, "docker_desktop_facts.test.py": 61, "dockerfile.test.mjs": 5, "encoding.test.py": 2, "harness-engine.test.mjs": 3, "linux-exec.test.mjs": 3, "lockfile.test.mjs": 11, "openssl-setup.test.mjs": 43, "pf.test.mjs": 35, "rendezvous-cli.test.mjs": 102, "rendezvous.test.mjs": 100, "run-ids.test.mjs": 6, "run_tests.test.py": 11, "scope.test.mjs": 3, "service-lifecycle.test.mjs": 69, "snapshot-proxy.test.mjs": 74, "spawn-args.test.mjs": 38, "stack.test.mjs": 24, "systemd-engine.test.py": 55, "systemd_engine_facts.test.py": 64}
+MIN_FLOORS = {"assertions.test.mjs": 201, "ca-script.test.mjs": 3, "check_workflow.test.py": 580, "clients.test.mjs": 513, "cloudflared.test.mjs": 52, "crlf.test.py": 9, "docker-desktop.test.mjs": 41, "docker_desktop_facts.test.py": 64, "dockerfile.test.mjs": 5, "encoding.test.py": 2, "harness-engine.test.mjs": 3, "linux-exec.test.mjs": 3, "lockfile.test.mjs": 11, "openssl-setup.test.mjs": 43, "pf.test.mjs": 35, "rendezvous-cli.test.mjs": 102, "rendezvous.test.mjs": 100, "run-ids.test.mjs": 6, "run_tests.test.py": 11, "scope.test.mjs": 3, "service-lifecycle.test.mjs": 69, "snapshot-proxy.test.mjs": 74, "spawn-args.test.mjs": 38, "stack.test.mjs": 24, "systemd-engine.test.py": 55, "systemd_engine_facts.test.py": 64}
 SKIP_ON_LITERAL = '{"win32": {"clients.test.mjs", "rendezvous-cli.test.mjs", "systemd-engine.test.py"}, "darwin": {"systemd-engine.test.py"}}'
 expected_path = option("--expected", root / "tests/e2e/native/expected-asserts.json")
 registry = json.loads(expected_path.read_text(encoding="utf-8"))
@@ -1251,6 +1109,7 @@ for cname, cjob in cjobs.items():
     csteps = cjob.get("steps") or []
     checkouts = [st for st in csteps if str(st.get("uses", "")).startswith("actions/checkout@")]
     need(len(checkouts) == 1 and (checkouts[0].get("with") or {}).get("persist-credentials") is False, f"cluster.yml job {cname}: one checkout with persist-credentials: false")
+    job_shell = ((cjob.get("defaults") or {}).get("run") or {}).get("shell")
     for st in csteps:
         run = str(st.get("run", ""))
         if re.search(r"\bcurl\b", run):
@@ -1259,6 +1118,9 @@ for cname, cjob in cjobs.items():
         need(not re.search(r"\bset\s+\+e|\|\|\s*true|;\s*exit\s+0", run), f"cluster.yml job {cname}: a step hides a failure")
         need("secrets." not in run and "continue-on-error" not in st, f"cluster.yml job {cname}: no secrets and no step continue-on-error")
         need("if" not in st or st.get("if") == "always()", f"cluster.yml job {cname}: a step condition other than always() can skip a check")
+        shell = st.get("shell", job_shell or ((cwf.get("defaults") or {}).get("run") or {}).get("shell", ""))
+        if PIPE.search(run) and shell not in ("powershell", "pwsh"):
+            need(shell == "bash" or "pipefail" in str(shell), f"cluster.yml job {cname}: piped step must use bash with pipefail, resolved shell is {shell!r}")
 def cjob_text(name):
     return "\n".join(str(st.get("run", "")) for st in (cjobs.get(name) or {}).get("steps", []))
 need("check_kubernetes.py" in cjob_text("static") and "kubeconform -strict" in cjob_text("static") and "kubectl kustomize" in cjob_text("static"), "cluster.yml static: check_kubernetes.py, kubectl kustomize and kubeconform -strict are required")

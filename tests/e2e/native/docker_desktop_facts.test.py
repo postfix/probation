@@ -11,6 +11,7 @@ for _stream in (sys.stdout, sys.stderr):
 here = pathlib.Path(__file__).resolve().parent
 checks = 0
 SHA = "94e4ccec4a035b7dcdf67cfff0520d4b46ee873ae04b155abc0d22b333cc90ad"
+ARM_SHA = "91d18626e6c297bebc9fadb73451844b7cb3300b38161aabba1aa44d87e8c40e"
 GOOD = {
     "runner_os": "macOS 26.1 arm64",
     "installer_sha256": SHA,
@@ -48,6 +49,11 @@ def refuses(facts, needle, raw=None):
 r = run(GOOD)
 assert r.returncode == 0, r.stderr
 assert r.stdout.strip() == f"DOCKER DESKTOP WITNESS: Docker Desktop 4.97.0 (244584), runner macOS 26.1 arm64, installer sha256 {SHA}, engine 29.9.4 (client 29.9.4), server linux/arm64", r.stdout
+checks += 2
+arm = mutated(runner_os="Windows 11 ARM64", installer_sha256=ARM_SHA, pinned_sha256=ARM_SHA, server_os_arch="linux/arm64")
+r = run(arm)
+assert r.returncode == 0, r.stderr
+assert r.stdout.strip() == f"DOCKER DESKTOP WITNESS: Docker Desktop 4.97.0 (244584), runner Windows 11 ARM64, installer sha256 {ARM_SHA}, engine 29.9.4 (client 29.9.4), server linux/arm64", r.stdout
 checks += 2
 refuses(mutated(installer_sha256="0" * 64), "installer")
 refuses(mutated(installer_sha256=""), "installer")

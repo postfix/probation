@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# The Docker Desktop lanes (native-service.yml jobs docker-desktop-macos on macos-26-intel and docker-desktop-windows on the hosted Windows image,
+# The Docker Desktop lanes (native-service.yml jobs docker-desktop-macos on macos-26-intel and docker-desktop-windows on windows-11-arm,
 # WSL 2 backend). Both run on GitHub-hosted runners; a runner that cannot start Docker Desktop FAILS the job with the reason, never skips.
-#   install   download the official installer of the PINNED build (Docker Desktop 4.97.0, build 244584; macOS architecture-specific .dmg, Windows x64 .exe),
+#   install   download the official installer of the PINNED build (Docker Desktop 4.97.0, build 244584; macOS architecture-specific .dmg, Windows architecture-specific .exe),
 #             refuse it unless its sha256 is the published one, install it non-interactively (licence accepted, no sign-in), start it, and wait
 #             for `docker info` for at most DESKTOP_START_TIMEOUT seconds (default 600); on failure print what the runner reports about
 #             virtualization, WSL and Docker Desktop's own logs, then exit 1
 #   witness   print the installer hash and the bundled CLI and server versions, and the judged witness line (docker_desktop_facts.py)
 # The installer is vendor software under its own agreement (docs.docker.com/subscription-billing/desktop-license): it is downloaded on the
-# disposable runner and is never committed or redistributed. Checksums: desktop.docker.com/{mac/main/arm64,win/main/amd64}/244584/checksums.txt.
-#   tests/e2e/native/docker-desktop.sh install|witness
+# disposable runner and is never committed or redistributed. Checksums: desktop.docker.com/{mac/main/{arm64,amd64},win/main/{arm64,amd64}}/244584/checksums.txt.
+#   tests/e2e/native/docker-desktop.sh install|witness|verify-local
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,6 +20,10 @@ MAC_AMD64_URL="$BASE/mac/main/amd64/244584/Docker.dmg"
 MAC_AMD64_SHA256=98da1a82dac734ba6a14c3e0379f5655ce0bd52a04cf8bb47f4e4642c914f695
 WIN_URL="$BASE/win/main/amd64/244584/Docker%20Desktop%20Installer.exe"
 WIN_SHA256=2668273f82b342a058a28f9ab53ea7bddde10bb6d51307ce2ec54c2d36459744
+WIN_ARM_URL="$BASE/win/main/arm64/244584/Docker%20Desktop%20Installer.exe"
+WIN_ARM_SHA256=91d18626e6c297bebc9fadb73451844b7cb3300b38161aabba1aa44d87e8c40e
+WSL_ARM_URL=https://github.com/microsoft/WSL/releases/download/2.6.3/wsl.2.6.3.0.arm64.msi
+WSL_ARM_SHA256=0f0d05de80e6fff17c160bb5f1aee19776ff1350f518067b0b06c0bb105e27cd
 STATE_DIR="${RUNNER_TEMP:-${TMPDIR:-.}}/docker-desktop"
 
 fail() { echo "docker-desktop.sh: $*" >&2; exit 1; }
@@ -43,9 +47,10 @@ pin_for() {
       esac
       ;;
     windows)
-      case "$(uname -m)" in
+      case "${PROCESSOR_ARCHITECTURE:-$(uname -m)}" in
         x86_64|AMD64) INSTALLER_URL="$WIN_URL"; INSTALLER_SHA256="$WIN_SHA256" ;;
-        *) fail "unsupported Windows architecture $(uname -m)" ;;
+        arm64|ARM64) INSTALLER_URL="$WIN_ARM_URL"; INSTALLER_SHA256="$WIN_ARM_SHA256" ;;
+        *) fail "unsupported Windows architecture ${PROCESSOR_ARCHITECTURE:-$(uname -m)}" ;;
       esac
       ;;
     *) fail "no pin for $1" ;;
@@ -61,6 +66,30 @@ verify_installer() {
   echo "installer sha256 $got (the published checksum)"
 }
 
+verify_local_context() {
+  local context endpoint previous identity
+  [ -z "${DOCKER_HOST:-}" ] || fail "DOCKER_HOST overrides the selected local Docker Desktop endpoint"
+  [ -z "${DOCKER_TLS_VERIFY:-}" ] || fail "DOCKER_TLS_VERIFY overrides the selected local Docker Desktop endpoint"
+  [ -z "${DOCKER_CERT_PATH:-}" ] || fail "DOCKER_CERT_PATH overrides the selected local Docker Desktop endpoint"
+  [ "${DOCKER_CONTEXT:-}" = desktop-linux ] || fail "DOCKER_CONTEXT must select desktop-linux"
+  context="$(docker context show)" || fail "could not identify the Docker context"
+  [ "$context" = desktop-linux ] || fail "Docker context is $context, not the local Docker Desktop context desktop-linux"
+  endpoint="$(docker context inspect desktop-linux --format '{{.Endpoints.docker.Host}}')" || fail "could not inspect the Docker Desktop endpoint"
+  case "$endpoint" in
+    unix:///*|npipe:////./pipe/docker_engine|npipe:////./pipe/dockerDesktopLinuxEngine) ;;
+    *) fail "Docker Desktop endpoint is not a local Unix socket or named pipe: $endpoint" ;;
+  esac
+  identity="$context $endpoint"
+  mkdir -p "$STATE_DIR"
+  if [ -f "$STATE_DIR/daemon-identity" ]; then
+    previous="$(cat "$STATE_DIR/daemon-identity")"
+    [ "$identity" = "$previous" ] || fail "Docker Desktop context/endpoint changed after installation"
+  else
+    printf '%s\n' "$identity" > "$STATE_DIR/daemon-identity"
+  fi
+  echo "DOCKER DESKTOP ENDPOINT: context $context, endpoint $endpoint"
+}
+
 # What the runner says about why Docker Desktop cannot start: the evidence the job log must hold.
 diagnose() {
   echo "::group::Docker Desktop did not start: runner evidence"
@@ -72,7 +101,14 @@ diagnose() {
   else
     cmd //c ver || true
     powershell.exe -NoProfile -Command "systeminfo | Select-String -Pattern 'Hyper-V|Virtualization|OS Name|OS Version'; wsl.exe --status; wsl.exe -l -v" || true
-    for log in "$LOCALAPPDATA"/Docker/log/host/*.log; do [ -f "$log" ] && { echo "--- $log"; tail -n 40 "$log"; }; done || true
+    for log in "$LOCALAPPDATA"/Docker/log/host/*.log; do
+      [ -f "$log" ] || continue
+      echo "--- $log"
+      echo 'First matching backend error records (up to 120 lines):'
+      grep -nEi '\[([EF])\]|(^|[^[:alnum:]_])(error|fatal|panic|fail|failed|failure)([^[:alnum:]_]|$)|0x[0-9a-f]+' "$log" | head -n 120 | cut -c1-2000 || true
+      echo 'Recent backend log tail (up to 40 lines):'
+      tail -n 40 "$log"
+    done || true
   fi
   docker info 2>&1 | tail -n 20 || true
   echo "::endgroup::"
@@ -112,6 +148,21 @@ install_desktop() {
     sudo /Volumes/Docker/Docker.app/Contents/MacOS/install --accept-license --user="$(id -un)" || { diagnose mac; fail "the Docker Desktop installer failed"; }
     sudo hdiutil detach /Volumes/Docker
   else
+    if [ "$INSTALLER_URL" = "$WIN_ARM_URL" ]; then
+      local wsl_file wsl_exit desktop_hash
+      wsl_file="$STATE_DIR/wsl-2.6.3-arm64.msi"
+      curl --fail --silent --show-error --location --output "$wsl_file" "$WSL_ARM_URL"
+      desktop_hash="$INSTALLER_SHA256"
+      INSTALLER_SHA256="$WSL_ARM_SHA256"
+      verify_installer "$wsl_file"
+      INSTALLER_SHA256="$desktop_hash"
+      local wsl_status
+      wsl_status="$(powershell.exe -NoProfile -Command "\$p = Start-Process msiexec.exe -ArgumentList @('/i','$(cygpath -w "$wsl_file")','/qn','/norestart') -Wait -PassThru; \$p.ExitCode")" || fail "could not install pinned WSL 2.6.3"
+      wsl_exit="$(printf '%s\n' "$wsl_status" | tr -d '\r' | tail -n 1)"
+      [ "$wsl_exit" != 3010 ] || fail "pinned WSL 2.6.3 requires a reboot; refusing to continue on this instance"
+      [ "$wsl_exit" = 0 ] || fail "pinned WSL 2.6.3 installer returned $wsl_exit"
+      wsl.exe --set-default-version 2 || fail "could not pin WSL default version to 2"
+    fi
     powershell.exe -NoProfile -Command "\$p = Start-Process -FilePath '$(cygpath -w "$file")' -ArgumentList 'install','--quiet','--accept-license','--backend=wsl-2','--no-windows-containers' -Wait -PassThru; exit \$p.ExitCode" \
       || { diagnose windows; fail "the Docker Desktop installer failed"; }
   fi
@@ -126,6 +177,7 @@ install_desktop() {
     fi
     sleep 5
   done
+  verify_local_context
   echo "Docker Desktop answers docker info after $SECONDS s"
 }
 
@@ -135,10 +187,11 @@ witness() {
   os="$(host_os)"
   py="$(command -v python3 || command -v python)" || fail "python is required to judge the witness"
   pin_for "$os"
+  verify_local_context
   platform="$(docker version --format '{{.Server.Platform.Name}}')"
   docker version
   printf '{"runner_os": "%s", "installer_sha256": "%s", "pinned_sha256": "%s", "pin": "%s", "server_platform": "%s", "server_version": "%s", "client_version": "%s", "server_os_arch": "%s"}\n' \
-    "$(if [ "$os" = mac ]; then echo "macOS $(sw_vers -productVersion) $(uname -m)"; else echo "Windows $(cmd //c ver | tr -d '\r' | tr -s '\n' ' ') $(uname -m)"; fi)" \
+    "$(if [ "$os" = mac ]; then echo "macOS $(sw_vers -productVersion) $(uname -m)"; else echo "Windows $(cmd //c ver | tr -d '\r' | tr -s '\n' ' ') ${PROCESSOR_ARCHITECTURE:-$(uname -m)}"; fi)" \
     "$(cat "$STATE_DIR/installer.sha256")" "$INSTALLER_SHA256" "$PIN" "$platform" \
     "$(docker version --format '{{.Server.Version}}')" "$(docker version --format '{{.Client.Version}}')" "$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')" \
     | "$py" "$here/docker_desktop_facts.py"
@@ -148,6 +201,7 @@ main() {
   case "${1:-}" in
     install) install_desktop ;;
     witness) witness ;;
+    verify-local) command -v docker >/dev/null || fail "docker is required"; verify_local_context ;;
     *) echo "usage: $0 install|witness" >&2; exit 2 ;;
   esac
 }

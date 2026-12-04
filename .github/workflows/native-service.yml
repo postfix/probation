@@ -12,8 +12,8 @@ name: Native service
 #   tools            native Cargo, Go, NuGet and RubyGems clients against the firewall on each OS
 #   tools-linux      the Maven and Conan pinned client images and the podman OCI engine (Linux only: those clients run in images)
 #   docker-engine    Docker Engine 29.9.2 pinned, daemon pull through tests/oci_native.rs
-#   docker-desktop-macos / docker-desktop-windows  Docker Desktop 4.97.0 (244584) installed from the official installer on the hosted macos-26-intel and
-#                    windows-2025 runners (WSL 2 backend), daemon pull through tests/oci_native.rs; they fail with the runner's evidence when Desktop cannot start
+#   docker-desktop-macos / docker-desktop-windows  Docker Desktop 4.97.0 (244584) installed from the official installer on hosted macos-26-intel and
+#                    windows-11-arm runners (WSL 2 backend), daemon pull through tests/oci_native.rs; they fail with runner evidence when Desktop cannot start
 #   docker-engine-systemd  the same pinned Engine as a root overlay2 daemon under systemd inside a privileged container (tests/e2e/native/systemd-engine.sh)
 
 on:
@@ -694,148 +694,6 @@ jobs:
           grep -q "^test result: ok. 6 passed" "$RUNNER_TEMP/systemd-engine-oci.log"
           echo "SYSTEMD ENGINE ADMISSION: the daemon of the systemd container pulled through the firewall, 6 oci_native tests passed"
 
-  # Temporary capability diagnostic only: this job proves startup on windows-11-arm, not OCI firewall acceptance.
-  desktop-windows11-startup-diagnostic:
-    runs-on: windows-11-arm
-    timeout-minutes: 20
-    steps:
-      - name: Install pinned WSL and Docker Desktop ARM64, then witness Linux daemon startup
-        timeout-minutes: 15
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $false
-          $wslUrl = 'https://github.com/microsoft/WSL/releases/download/2.6.3/wsl.2.6.3.0.arm64.msi'
-          $wslHash = '0f0d05de80e6fff17c160bb5f1aee19776ff1350f518067b0b06c0bb105e27cd'
-          $desktopUrl = 'https://desktop.docker.com/win/main/arm64/244584/Docker%20Desktop%20Installer.exe'
-          $desktopHash = '91d18626e6c297bebc9fadb73451844b7cb3300b38161aabba1aa44d87e8c40e'
-          $wslInstaller = Join-Path $env:RUNNER_TEMP 'wsl-2.6.3-arm64.msi'
-          $desktopInstaller = Join-Path $env:RUNNER_TEMP 'docker-desktop-4.97.0-244584-arm64.exe'
-          $started = [Diagnostics.Stopwatch]::StartNew()
-          try {
-            $os = Get-ComputerInfo -Property WindowsProductName, WindowsVersion, OsBuildNumber, OsArchitecture
-            $processArch = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
-            Write-Output "OS: $($os.WindowsProductName) $($os.WindowsVersion) build $($os.OsBuildNumber); OS architecture $($os.OsArchitecture); process architecture $processArch"
-            if ($processArch -ne 'Arm64' -or $env:PROCESSOR_ARCHITECTURE -ne 'ARM64') { throw 'Refusing non-native ARM64 runner process.' }
-
-            Invoke-WebRequest -Uri $wslUrl -OutFile $wslInstaller
-            $actualWslHash = (Get-FileHash -Algorithm SHA256 $wslInstaller).Hash.ToLowerInvariant()
-            Write-Output "WSL installer SHA256: $actualWslHash"
-            if ($actualWslHash -ne $wslHash) { throw 'Pinned WSL installer hash mismatch.' }
-            $wslInstall = Start-Process msiexec.exe -ArgumentList @('/i', $wslInstaller, '/qn', '/norestart') -Wait -PassThru
-            Write-Output "WSL installer exit code: $($wslInstall.ExitCode)"
-            if ($wslInstall.ExitCode -eq 3010) { throw 'WSL installer requires reboot; refusing to claim a current-attempt diagnostic.' }
-            if ($wslInstall.ExitCode -ne 0) { throw "Unexpected WSL installer exit code $($wslInstall.ExitCode)." }
-            Write-Output 'WSL version:'
-            & wsl.exe --version
-            Write-Output "wsl --version exit code: $LASTEXITCODE"
-            if ($LASTEXITCODE -ne 0) { throw 'WSL version query failed.' }
-            Write-Output 'WSL status:'
-            & wsl.exe --status
-            Write-Output "wsl --status exit code: $LASTEXITCODE"
-            if ($LASTEXITCODE -ne 0) { throw 'WSL status query failed.' }
-            & wsl.exe --set-default-version 2
-            Write-Output "wsl --set-default-version exit code: $LASTEXITCODE"
-            if ($LASTEXITCODE -ne 0) { throw 'Could not pin WSL default version to 2.' }
-
-            Invoke-WebRequest -Uri $desktopUrl -OutFile $desktopInstaller
-            $actualDesktopHash = (Get-FileHash -Algorithm SHA256 $desktopInstaller).Hash.ToLowerInvariant()
-            Write-Output "Docker Desktop installer SHA256: $actualDesktopHash"
-            if ($actualDesktopHash -ne $desktopHash) { throw 'Pinned Docker Desktop installer hash mismatch.' }
-            $desktopInstall = Start-Process $desktopInstaller -ArgumentList @('install', '--quiet', '--accept-license', '--backend=wsl-2') -Wait -PassThru
-            Write-Output "Docker Desktop installer exit code: $($desktopInstall.ExitCode)"
-            if ($desktopInstall.ExitCode -eq 3010) { throw 'Docker Desktop installer requires reboot; refusing to claim a current-attempt diagnostic.' }
-            if ($desktopInstall.ExitCode -ne 0) { throw "Unexpected Docker Desktop installer exit code $($desktopInstall.ExitCode)." }
-            Start-Service com.docker.service
-            $desktopExe = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
-            Start-Process $desktopExe
-            $docker = Join-Path $env:ProgramFiles 'Docker\Docker\resources\bin\docker.exe'
-            $deadline = [Math]::Min(600, [Math]::Max(1, 900 - [int]$started.Elapsed.TotalSeconds))
-            $pollEnd = $started.Elapsed.TotalSeconds + $deadline
-            $ready = $false
-            $lastInfoExit = $null
-            $lastInfoFacts = ''
-            $lastVersionExit = $null
-            $lastVersionFacts = ''
-            while ($started.Elapsed.TotalSeconds -lt $pollEnd) {
-              $infoOutput = @(& $docker info --format '{{.OSType}} {{.Architecture}} {{.KernelVersion}}' 2>&1)
-              $lastInfoExit = $LASTEXITCODE
-              $lastInfoFacts = ($infoOutput | Out-String).Trim()
-              $versionOutput = @(& $docker version --format '{{.Server.Os}} {{.Server.Arch}} {{.Server.Version}}' 2>&1)
-              $lastVersionExit = $LASTEXITCODE
-              $lastVersionFacts = ($versionOutput | Out-String).Trim()
-              $versionMatch = [regex]::Match($lastVersionFacts, '^linux (arm64|aarch64) (\d+\.\d+\.\d+\S*)$')
-              if ($lastInfoExit -eq 0 -and [regex]::IsMatch($lastInfoFacts, '^linux (arm64|aarch64) \S+$') -and
-                  $lastVersionExit -eq 0 -and $versionMatch.Success -and $started.Elapsed.TotalSeconds -lt $pollEnd) {
-                $facts = $lastInfoFacts
-                $engine = $versionMatch.Groups[2].Value
-                $ready = $true
-                break
-              }
-              Start-Sleep -Seconds 1
-            }
-            if (-not $ready) {
-              $lastInfoFacts = if ($lastInfoFacts.Length -gt 2000) { $lastInfoFacts.Substring(0, 2000) } else { $lastInfoFacts }
-              $lastVersionFacts = if ($lastVersionFacts.Length -gt 2000) { $lastVersionFacts.Substring(0, 2000) } else { $lastVersionFacts }
-              Write-Output "Last docker info exit $lastInfoExit; output: $lastInfoFacts"
-              Write-Output "Last docker version exit $lastVersionExit; output: $lastVersionFacts"
-              throw "Linux ARM64 daemon facts and server version not ready within $deadline seconds."
-            }
-            Write-Output "DOCKER DESKTOP STARTUP DIAGNOSTIC: Desktop 4.97.0 (244584), engine $engine, $facts"
-            Write-Output 'This proves startup only; no OCI firewall acceptance was attempted.'
-          } catch {
-            Write-Output "Diagnostic failure: $_"
-            Write-Output 'Selective Docker service state:'
-            Get-Service com.docker.service -ErrorAction SilentlyContinue | Select-Object Name, Status, StartType
-            Write-Output 'Selective Docker Desktop backend logs:'
-            Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Docker\log') -Recurse -File -ErrorAction SilentlyContinue |
-              Where-Object { $_.Name -match 'backend|wsl|host' } |
-              Sort-Object @{ Expression = { if ($_.Name -match 'com\.docker\.backend') { 1 } else { 0 } }; Descending = $true }, @{ Expression = 'LastWriteTime'; Descending = $true } |
-              Select-Object -First 8 | ForEach-Object {
-                Write-Output "--- $($_.FullName) ---"
-                # Routine WSL metadata can crowd out explicit provisioning failures in this bounded selector.
-                $firstMatches = Select-String -LiteralPath $_.FullName -Pattern '(?i)\[(E|F)\]|\b(error|fatal|panic|fail|failed|failure)\b|0x[0-9a-f]+' -ErrorAction SilentlyContinue | Select-Object -First 120
-                if ($firstMatches) {
-                  Write-Output 'First matching backend error records (up to 120):'
-                  $firstMatches | ForEach-Object {
-                    $matchLine = "$($_.LineNumber): $($_.Line)"
-                    if ($matchLine.Length -gt 2000) { $matchLine = $matchLine.Substring(0, 2000) }
-                    Write-Output $matchLine
-                  }
-                }
-                Write-Output 'Recent backend log tail (up to 40 lines):'
-                Get-Content $_.FullName -Tail 40 -ErrorAction SilentlyContinue
-              }
-            Write-Output 'WSL status after failure:'
-            $wslStatusOutput = @(& wsl.exe --status 2>&1)
-            $wslStatusExit = $LASTEXITCODE
-            $wslStatusText = ($wslStatusOutput | Out-String).Trim()
-            if ($wslStatusText.Length -gt 2000) { $wslStatusText = $wslStatusText.Substring(0, 2000) }
-            Write-Output "wsl --status exit code: $wslStatusExit; output: $wslStatusText"
-            Write-Output 'WSL distributions (verbose):'
-            $wslVerboseOutput = @(& wsl.exe --list --verbose 2>&1)
-            $wslVerboseExit = $LASTEXITCODE
-            $wslVerboseText = ($wslVerboseOutput | Out-String).Trim()
-            if ($wslVerboseText.Length -gt 2000) { $wslVerboseText = $wslVerboseText.Substring(0, 2000) }
-            Write-Output "wsl --list --verbose exit code: $wslVerboseExit; output: $wslVerboseText"
-            $wslNamesOutput = @(& wsl.exe --list --quiet 2>&1)
-            $wslNamesExit = $LASTEXITCODE
-            $wslNames = (($wslNamesOutput | Out-String) -replace "`0", '') -split "`r?`n" | ForEach-Object { $_.Trim() }
-            if ($wslNamesExit -ne 0) {
-              Write-Output 'distro listing failed; presence unknown'
-            } elseif ($wslNames -contains 'docker-desktop') {
-              Write-Output 'Existing docker-desktop distro found; attempting bounded diagnostic uname only.'
-              $wslProbeOutput = @(& wsl.exe -d docker-desktop -- uname -a 2>&1)
-              $wslProbeExit = $LASTEXITCODE
-              $wslProbeText = ($wslProbeOutput | Out-String).Trim()
-              if ($wslProbeText.Length -gt 2000) { $wslProbeText = $wslProbeText.Substring(0, 2000) }
-              Write-Output "wsl -d docker-desktop -- uname -a exit code: $wslProbeExit; output: $wslProbeText"
-            } else {
-              Write-Output 'docker-desktop absent; VM execution probe not attempted'
-            }
-            exit 1
-          }
-
   # Drift D12 (Docker Desktop half), decision D39: Docker Desktop 4.97.0 (244584) on a GitHub-hosted runner, not a user-provisioned one. A runner
   # that cannot start Desktop (no nested virtualization, no WSL 2) FAILS this job and the log holds the reason.
   docker-desktop-macos:
@@ -856,16 +714,22 @@ jobs:
         shell: bash
         run: node tests/e2e/native/openssl-setup.mjs apply
       - name: Install and start Docker Desktop (macOS)
+        env:
+          DOCKER_CONTEXT: desktop-linux
         run: tests/e2e/native/docker-desktop.sh install
       - name: Witness Docker Desktop (macOS)
+        env:
+          DOCKER_CONTEXT: desktop-linux
         run: |
           tests/e2e/native/docker-desktop.sh witness 2>&1 | tee "$RUNNER_TEMP/docker-desktop-witness.log"
           grep -q "^DOCKER DESKTOP WITNESS: $PIN_DOCKER_DESKTOP, runner macOS " "$RUNNER_TEMP/docker-desktop-witness.log"
       - name: Docker Desktop daemon pull through the firewall (macOS)
         env:
+          DOCKER_CONTEXT: desktop-linux
           PROBATION_OCI_ENGINE: desktop
           PROBATION_OCI_DESKTOP_FORWARDER: ${{ env.PIN_DESKTOP_FORWARDER }}
         run: |
+          tests/e2e/native/docker-desktop.sh verify-local 2>&1 | tee "$RUNNER_TEMP/docker-desktop-endpoint.log"
           cargo test --locked --test oci_native -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/docker-desktop-oci.log"
           if grep -q "SKIPPED" "$RUNNER_TEMP/docker-desktop-oci.log"; then echo "the Docker Desktop lane did NOT run"; exit 1; fi
           grep -q "DOCKER DESKTOP WITNESS: platform $PIN_DOCKER_DESKTOP," "$RUNNER_TEMP/docker-desktop-oci.log"
@@ -875,59 +739,81 @@ jobs:
           grep -q "^test result: ok. 6 passed" "$RUNNER_TEMP/docker-desktop-oci.log"
           echo "DOCKER DESKTOP ADMISSION: the daemon of $PIN_DOCKER_DESKTOP pulled through the firewall, 6 oci_native tests passed"
 
-  # Diagnostic only: observe whether the official Windows 11 ARM image exposes the prerequisites; this is not Desktop acceptance.
-  desktop-windows11-capability:
-    runs-on: windows-11-arm
-    timeout-minutes: 10
-    steps:
-      - name: Read Windows 11 ARM virtualization and WSL capabilities
-        timeout-minutes: 5
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Continue'
-          Get-ComputerInfo -Property WindowsProductName, WindowsVersion, OsBuildNumber, OsArchitecture, CsSystemType
-          Get-CimInstance Win32_ComputerSystem | Select-Object Manufacturer, Model, HypervisorPresent, SystemType
-          Get-CimInstance Win32_Processor | Select-Object Name, VirtualizationFirmwareEnabled, VMMonitorModeExtensions, SecondLevelAddressTranslationExtensions
-          Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All | Select-Object FeatureName, State
-          Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform | Select-Object FeatureName, State
-          Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Windows-Subsystem-Linux | Select-Object FeatureName, State
-          $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
-          if ($null -eq $wsl) {
-            Write-Output 'wsl.exe unavailable'
-          } else {
-            foreach ($commandLine in @('--status', '-l -v', '--version')) {
-              Write-Output "wsl.exe $commandLine"
-              if ($commandLine -eq '-l -v') { & $wsl.Source -l -v } else { & $wsl.Source $commandLine }
-              $exitCode = $LASTEXITCODE
-              Write-Output "wsl.exe exit code: $exitCode"
-              $global:LASTEXITCODE = 0
-            }
-          }
-
   # Drift D12 (Docker Desktop half), decision D39: Docker Desktop 4.97.0 (244584) on a GitHub-hosted runner, not a user-provisioned one. A runner
-  # that cannot start Desktop (no nested virtualization, no WSL 2) FAILS this job and the log holds the reason.
+  # that cannot start Desktop (no nested virtualization, no WSL 2) FAILS this job and the log holds same-instance prerequisite evidence.
   docker-desktop-windows:
-    runs-on: windows-2025
+    runs-on: windows-11-arm
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      - name: Record same-instance Windows 11 ARM WSL and boot prerequisites
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $os = Get-ComputerInfo -Property WindowsProductName, WindowsVersion, OsBuildNumber, OsArchitecture, CsSystemType
+          $processArch = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
+          Write-Output "OS: $($os.WindowsProductName) $($os.WindowsVersion) build $($os.OsBuildNumber); OS architecture $($os.OsArchitecture); process architecture $processArch"
+          if ($processArch -ne 'Arm64' -or $env:PROCESSOR_ARCHITECTURE -ne 'ARM64') { throw 'Refusing non-native ARM64 runner process.' }
+          Get-CimInstance Win32_ComputerSystem | Select-Object Manufacturer, Model, HypervisorPresent, SystemType
+          Get-CimInstance Win32_Processor | Select-Object Name, VirtualizationFirmwareEnabled, VMMonitorModeExtensions, SecondLevelAddressTranslationExtensions
+          foreach ($feature in @('VirtualMachinePlatform', 'Microsoft-Windows-Subsystem-Linux', 'Microsoft-Hyper-V-All')) {
+            try {
+              $state = Get-WindowsOptionalFeature -Online -FeatureName $feature -ErrorAction Stop
+              Write-Output "Windows feature $feature state: $($state.State); restart-on-change metadata: $($state.RestartRequired)"
+              if ($feature -ne 'Microsoft-Hyper-V-All' -and $state.State -ne 'Enabled') { throw "Windows feature $feature is not active on this instance." }
+            } catch {
+              Write-Output "Windows feature $feature query failed: $_"
+              if ($feature -ne 'Microsoft-Hyper-V-All') { throw }
+            }
+          }
+          $bootOutput = @(& bcdedit.exe /enum '{current}' 2>&1)
+          $bootExit = $LASTEXITCODE
+          $bootFacts = ($bootOutput | Out-String).Trim()
+          Write-Output "bcdedit /enum {current} exit code: $bootExit; output: $bootFacts"
+          if ($bootExit -ne 0) { throw 'Current boot configuration could not be read.' }
+          if ($bootFacts -match '(?im)^\s*hypervisorlaunchtype\s+Off\s*$') { throw 'Boot configuration disables hypervisor launch.' }
+          $pending = @(
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending',
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
+          ) | Where-Object { Test-Path $_ }
+          $rename = Get-ItemPropertyValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' PendingFileRenameOperations -ErrorAction SilentlyContinue
+          Write-Output "Pending reboot registry keys: $($pending -join ', '); pending file rename: $([bool]$rename)"
+          if ($pending.Count -gt 0 -or $rename) { throw 'This Windows 11 instance has a pending reboot; refusing to claim same-attempt activation.' }
+          $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
+          if ($null -eq $wsl) { Write-Output 'wsl.exe unavailable before pinned setup' } else {
+            foreach ($wslArgs in @(@('--status'), @('-l', '-v'), @('--version'))) {
+              Write-Output "wsl.exe $($wslArgs -join ' ')"
+              & $wsl.Source @wslArgs 2>&1
+              $exitCode = $LASTEXITCODE
+              Write-Output "wsl.exe exit code: $exitCode"
+              $global:LASTEXITCODE = 0
+            }
+          }
       - name: Install the pinned Rust toolchain
         run: |
           rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt
           cargo --version
       - name: Install and start Docker Desktop (Windows)
+        env:
+          DOCKER_CONTEXT: desktop-linux
         run: tests/e2e/native/docker-desktop.sh install
       - name: Witness Docker Desktop (Windows)
+        env:
+          DOCKER_CONTEXT: desktop-linux
         run: |
           tests/e2e/native/docker-desktop.sh witness 2>&1 | tee "$RUNNER_TEMP/docker-desktop-witness.log"
-          grep -q "^DOCKER DESKTOP WITNESS: $PIN_DOCKER_DESKTOP, runner Windows " "$RUNNER_TEMP/docker-desktop-witness.log"
+          grep -q "^DOCKER DESKTOP WITNESS: $PIN_DOCKER_DESKTOP, runner Windows .* ARM64 " "$RUNNER_TEMP/docker-desktop-witness.log"
       - name: Docker Desktop daemon pull through the firewall (Windows)
         env:
+          DOCKER_CONTEXT: desktop-linux
           PROBATION_OCI_ENGINE: desktop
           PROBATION_OCI_DESKTOP_FORWARDER: ${{ env.PIN_DESKTOP_FORWARDER }}
         run: |
+          tests/e2e/native/docker-desktop.sh verify-local 2>&1 | tee "$RUNNER_TEMP/docker-desktop-endpoint.log"
           cargo test --locked --test oci_native -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/docker-desktop-oci.log"
           if grep -q "SKIPPED" "$RUNNER_TEMP/docker-desktop-oci.log"; then echo "the Docker Desktop lane did NOT run"; exit 1; fi
           grep -q "DOCKER DESKTOP WITNESS: platform $PIN_DOCKER_DESKTOP," "$RUNNER_TEMP/docker-desktop-oci.log"

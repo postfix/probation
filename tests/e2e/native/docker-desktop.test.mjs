@@ -18,6 +18,9 @@ mkdirSync(fakeBin);
 const fakeUname = join(fakeBin, "uname");
 writeFileSync(fakeUname, '#!/bin/sh\ncase "$1" in -s) echo Darwin;; -m) echo "$FAKE_UNAME_M";; *) exit 1;; esac\n');
 chmodSync(fakeUname, 0o755);
+const fakeDocker = join(fakeBin, "docker");
+writeFileSync(fakeDocker, '#!/bin/sh\ncase "$1 $2" in "context show") echo "${FAKE_CONTEXT:-desktop-linux}";; "context inspect") echo "${FAKE_ENDPOINT:-unix:///run/user/1000/docker.sock}";; *) exit 2;; esac\n');
+chmodSync(fakeDocker, 0o755);
 
 try {
   writeFileSync(installer, contents);
@@ -64,19 +67,75 @@ try {
     'source "$1"; pin_for windows; printf "%s\\n%s\\n" "$INSTALLER_URL" "$INSTALLER_SHA256"',
     "_",
     "tests/e2e/native/docker-desktop.sh",
-  ], { cwd: repo, encoding: "utf8", env: { ...process.env, PATH: `${fakeBin}${delimiter}${process.env.PATH}`, FAKE_UNAME_M: "x86_64" } });
+  ], { cwd: repo, encoding: "utf8", env: { ...process.env, PATH: `${fakeBin}${delimiter}${process.env.PATH}`, FAKE_UNAME_M: "x86_64", PROCESSOR_ARCHITECTURE: "AMD64" } });
   assert.equal(windowsPin.status, 0, windowsPin.stderr);
   assert.match(windowsPin.stdout, /\/win\/main\/amd64\/244584\/Docker%20Desktop%20Installer\.exe/);
   assert.match(windowsPin.stdout, /2668273f82b342a058a28f9ab53ea7bddde10bb6d51307ce2ec54c2d36459744/);
 
   const windowsArmPin = spawnSync("bash", [
     "-c",
+    'source "$1"; pin_for windows; printf "%s\\n%s\\n" "$INSTALLER_URL" "$INSTALLER_SHA256"',
+    "_",
+    "tests/e2e/native/docker-desktop.sh",
+  ], { cwd: repo, encoding: "utf8", env: { ...process.env, PATH: `${fakeBin}${delimiter}${process.env.PATH}`, FAKE_UNAME_M: "x86_64", PROCESSOR_ARCHITECTURE: "ARM64" } });
+  assert.equal(windowsArmPin.status, 0, windowsArmPin.stderr);
+  assert.match(windowsArmPin.stdout, /\/win\/main\/arm64\/244584\/Docker%20Desktop%20Installer\.exe/);
+  assert.match(windowsArmPin.stdout, /91d18626e6c297bebc9fadb73451844b7cb3300b38161aabba1aa44d87e8c40e/);
+
+  const unsupportedWindowsPin = spawnSync("bash", [
+    "-c",
     'source "$1"; pin_for windows',
     "_",
     "tests/e2e/native/docker-desktop.sh",
-  ], { cwd: repo, encoding: "utf8", env: { ...process.env, PATH: `${fakeBin}${delimiter}${process.env.PATH}`, FAKE_UNAME_M: "arm64" } });
-  assert.equal(windowsArmPin.status, 1);
-  assert.match(windowsArmPin.stderr, /unsupported Windows architecture arm64/);
+  ], { cwd: repo, encoding: "utf8", env: { ...process.env, PATH: `${fakeBin}${delimiter}${process.env.PATH}`, FAKE_UNAME_M: "arm64", PROCESSOR_ARCHITECTURE: "RISCV64" } });
+  assert.equal(unsupportedWindowsPin.status, 1);
+  assert.match(unsupportedWindowsPin.stderr, /unsupported Windows architecture RISCV64/);
+
+  const verifyLocal = (extra = {}) => spawnSync("bash", [
+    "-c",
+    'source "$1"; verify_local_context',
+    "_",
+    "tests/e2e/native/docker-desktop.sh",
+  ], { cwd: repo, encoding: "utf8", env: { ...process.env, PATH: `${fakeBin}${delimiter}${process.env.PATH}`, RUNNER_TEMP: dir, DOCKER_CONTEXT: "desktop-linux", ...extra } });
+  const local = verifyLocal();
+  assert.equal(local.status, 0, local.stderr);
+  assert.match(local.stdout, /DOCKER DESKTOP ENDPOINT: context desktop-linux, endpoint unix:\/\/\/run\/user\/1000\/docker\.sock/);
+  const remote = verifyLocal({ FAKE_ENDPOINT: "tcp://remote.example:2376" });
+  assert.equal(remote.status, 1);
+  assert.match(remote.stderr, /not a local Unix socket or named pipe/);
+  const changedLocalEndpoint = verifyLocal({ FAKE_ENDPOINT: "unix:///tmp/another-docker.sock" });
+  assert.equal(changedLocalEndpoint.status, 1);
+  assert.match(changedLocalEndpoint.stderr, /context\/endpoint changed after installation/);
+  const alternateContext = verifyLocal({ FAKE_CONTEXT: "remote-context" });
+  assert.equal(alternateContext.status, 1);
+  assert.match(alternateContext.stderr, /not the local Docker Desktop context/);
+  const hostOverride = verifyLocal({ DOCKER_HOST: "tcp://remote.example:2376" });
+  assert.equal(hostOverride.status, 1);
+  assert.match(hostOverride.stderr, /DOCKER_HOST overrides/);
+  const tlsOverride = verifyLocal({ DOCKER_TLS_VERIFY: "1" });
+  assert.equal(tlsOverride.status, 1);
+  assert.match(tlsOverride.stderr, /DOCKER_TLS_VERIFY overrides/);
+  const certOverride = verifyLocal({ DOCKER_CERT_PATH: "/tmp/docker-certs" });
+  assert.equal(certOverride.status, 1);
+  assert.match(certOverride.stderr, /DOCKER_CERT_PATH overrides/);
+  const contextOverride = verifyLocal({ DOCKER_CONTEXT: "remote-context" });
+  assert.equal(contextOverride.status, 1);
+  assert.match(contextOverride.stderr, /DOCKER_CONTEXT must select desktop-linux/);
+  const noContext = verifyLocal({ DOCKER_CONTEXT: "" });
+  assert.equal(noContext.status, 1);
+  assert.match(noContext.stderr, /DOCKER_CONTEXT must select desktop-linux/);
+
+  const backendLogDir = join(dir, "local-appdata", "Docker", "log", "host");
+  mkdirSync(backendLogDir, { recursive: true });
+  writeFileSync(join(backendLogDir, "backend.log"), ["[E] HCS_E_HYPERV_NOT_INSTALLED", ...Array.from({ length: 49 }, (_, i) => `routine WSL log line ${i + 1}`)].join("\n"));
+  const diagnostic = spawnSync("bash", ["-c", 'source "$1"; diagnose windows', "_", "tests/e2e/native/docker-desktop.sh"], {
+    cwd: repo,
+    encoding: "utf8",
+    env: { ...process.env, PATH: `${fakeBin}${delimiter}${process.env.PATH}`, LOCALAPPDATA: join(dir, "local-appdata") },
+  });
+  assert.equal(diagnostic.status, 0, diagnostic.stderr);
+  assert.match(diagnostic.stdout, /First matching backend error records[\s\S]*HCS_E_HYPERV_NOT_INSTALLED/);
+  assert.match(diagnostic.stdout, /Recent backend log tail[\s\S]*routine WSL log line 49/);
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

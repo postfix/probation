@@ -466,6 +466,16 @@ def swap(old, new):
     return good_service.replace(old, new, 1)
 
 
+def job_swap(job, old, new):
+    start = good_service.index(f"\n  {job}:\n")
+    end = good_service.find("\n  #", start + 1)
+    if end < 0:
+        end = len(good_service)
+    body = good_service[start:end]
+    assert old in body, f"mutation anchor missing in {job}: {old!r}"
+    return good_service[:start] + body.replace(old, new, 1) + good_service[end:]
+
+
 ATT = "      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2\n        with:\n"
 ATT_MAC = ATT + "          subject-name: probation\n          subject-digest: sha256:${{ needs.service-macos-build.outputs[matrix.target] }}\n"
 ATT_WIN = ATT + "          subject-name: probation.exe\n          subject-digest: sha256:${{ needs.service-windows-build.outputs.sha256 }}\n"
@@ -607,45 +617,56 @@ with tempfile.TemporaryDirectory(dir=scratch) as d:
         failed.append("the plain x64-windows-static triplet (RC1-2)")
         print("BYPASS (checker passed): the plain x64-windows-static triplet")
 # Drift D12 / D39: the Docker Desktop lanes, per job.
-for _job, _runner, _label in (("docker-desktop-macos", "macos-26-intel", "macOS"), ("docker-desktop-windows", "windows-2025", "Windows")):
+for _job, _runner, _label in (("docker-desktop-macos", "macos-26-intel", "macOS"), ("docker-desktop-windows", "windows-11-arm", "Windows")):
     _up = f"      - name: Install and start Docker Desktop ({_label})\n"
     _wit = f"      - name: Witness Docker Desktop ({_label})\n"
     _oci = f"      - name: Docker Desktop daemon pull through the firewall ({_label})\n"
     _log = '"$RUNNER_TEMP/docker-desktop-oci.log"'
     _route = lambda what: f'          grep -q "DOCKER DESKTOP ROUTE: daemon 127.0.0.1:[0-9]* -> forwarder .* -> host.docker.internal:[0-9]* -> {what}$" {_log}\n'
+    _witness_grep = ('          grep -q "^DOCKER DESKTOP WITNESS: $PIN_DOCKER_DESKTOP, runner Windows .* ARM64 " "$RUNNER_TEMP/docker-desktop-witness.log"\n'
+                     if _job == "docker-desktop-windows" else
+                     f'          grep -q "^DOCKER DESKTOP WITNESS: $PIN_DOCKER_DESKTOP, runner {_label} " "$RUNNER_TEMP/docker-desktop-witness.log"\n')
+    _witness_version = ("DOCKER DESKTOP WITNESS: $PIN_DOCKER_DESKTOP, runner Windows .* ARM64 "
+                        if _job == "docker-desktop-windows" else
+                        f"DOCKER DESKTOP WITNESS: $PIN_DOCKER_DESKTOP, runner {_label} ")
+    _witness_any_version = ("DOCKER DESKTOP WITNESS: Docker Desktop [0-9.]* ([0-9]*), runner Windows .* ARM64 "
+                            if _job == "docker-desktop-windows" else
+                            f"DOCKER DESKTOP WITNESS: Docker Desktop [0-9.]* ([0-9]*), runner {_label} ")
     service_mutations.update({
-        f"native-service: {_job} runs on a self-hosted runner": swap(f"  {_job}:\n    runs-on: {_runner}\n", f"  {_job}:\n    runs-on: self-hosted\n"),
-        f"native-service: {_job} runs on another hosted image": swap(f"  {_job}:\n    runs-on: {_runner}\n", f"  {_job}:\n    runs-on: ubuntu-24.04\n"),
-        f"native-service: {_job} removed": swap(f"  {_job}:\n    runs-on: {_runner}\n", f"  {_job}-gone:\n    runs-on: {_runner}\n"),
-        f"native-service: {_job} install step renamed": swap(_up, "      - name: Install\n"),
-        f"native-service: {_job} install step skipped by an if": swap(_up, _up + "        if: false\n"),
-        f"native-service: {_job} install step continues on error": swap(_up, _up + "        continue-on-error: true\n"),
-        f"native-service: {_job} witness step renamed": swap(_wit, "      - name: Witness\n"),
-        f"native-service: {_job} witness is only logged (its grep removed)": swap(f'          grep -q "^DOCKER DESKTOP WITNESS: $PIN_DOCKER_DESKTOP, runner {_label} " "$RUNNER_TEMP/docker-desktop-witness.log"\n', ""),
-        f"native-service: {_job} witness accepts any Desktop version": swap(f'DOCKER DESKTOP WITNESS: $PIN_DOCKER_DESKTOP, runner {_label} ', f'DOCKER DESKTOP WITNESS: Docker Desktop [0-9.]* ([0-9]*), runner {_label} '),
-        f"native-service: {_job} witness hides a failure (|| true)": swap(f'"$RUNNER_TEMP/docker-desktop-witness.log"\n        env' if False else _wit + "        run: |\n          tests/e2e/native/docker-desktop.sh witness 2>&1 | tee", _wit + "        run: |\n          tests/e2e/native/docker-desktop.sh witness 2>&1 || true | tee"),
-        f"native-service: {_job} oci step renamed": swap(_oci, "      - name: Pull\n"),
-        f"native-service: {_job} oci step runs before the witness": swap(_wit, f"      - name: Docker Desktop pull ({_label})\n        run: true\n" + _wit),
-        f"native-service: {_job} oci step without its SKIPPED gate": swap('          if grep -q "SKIPPED" "$RUNNER_TEMP/docker-desktop-oci.log"; then echo "the Docker Desktop lane did NOT run"; exit 1; fi\n', ""),
-        f"native-service: {_job} oci step lowers the pass count": swap('"^test result: ok. 6 passed" ' + _log, '"^test result: ok." ' + _log),
-        f"native-service: {_job} oci step no longer demands the Desktop witness": swap(f'          grep -q "DOCKER DESKTOP WITNESS: platform $PIN_DOCKER_DESKTOP," {_log}\n', ""),
-        f"native-service: {_job} oci step no longer demands the firewall route": swap(_route("the firewall"), ""),
-        f"native-service: {_job} oci step no longer demands the registry route": swap(_route("the registry origin"), ""),
-        f"native-service: {_job} oci step no longer demands the storage route": swap(_route("the storage host"), ""),
-        f"native-service: {_job} oci step no longer records the admission result": swap('          echo "DOCKER DESKTOP ADMISSION: the daemon of $PIN_DOCKER_DESKTOP pulled through the firewall, 6 oci_native tests passed"\n', ""),
-        f"native-service: {_job} oci step uses the plain docker engine mode": swap(_oci + "        env:\n          PROBATION_OCI_ENGINE: desktop\n", _oci + "        env:\n          PROBATION_OCI_ENGINE: docker\n"),
-        f"native-service: {_job} oci step without the forwarder image": swap(_oci + "        env:\n          PROBATION_OCI_ENGINE: desktop\n          PROBATION_OCI_DESKTOP_FORWARDER: ${{ env.PIN_DESKTOP_FORWARDER }}\n", _oci + "        env:\n          PROBATION_OCI_ENGINE: desktop\n"),
+        f"native-service: {_job} runs on a self-hosted runner": job_swap(_job, f"  {_job}:\n    runs-on: {_runner}\n", f"  {_job}:\n    runs-on: self-hosted\n"),
+        f"native-service: {_job} runs on another hosted image": job_swap(_job, f"  {_job}:\n    runs-on: {_runner}\n", f"  {_job}:\n    runs-on: ubuntu-24.04\n"),
+        f"native-service: {_job} removed": job_swap(_job, f"  {_job}:\n    runs-on: {_runner}\n", f"  {_job}-gone:\n    runs-on: {_runner}\n"),
+        f"native-service: {_job} install step renamed": job_swap(_job, _up, "      - name: Install\n"),
+        f"native-service: {_job} install step skipped by an if": job_swap(_job, _up, _up + "        if: false\n"),
+        f"native-service: {_job} install step continues on error": job_swap(_job, _up, _up + "        continue-on-error: true\n"),
+        f"native-service: {_job} witness step renamed": job_swap(_job, _wit, "      - name: Witness\n"),
+        f"native-service: {_job} witness is only logged (its grep removed)": job_swap(_job, _witness_grep, ""),
+        f"native-service: {_job} witness accepts any Desktop version": job_swap(_job, _witness_version, _witness_any_version),
+        f"native-service: {_job} witness hides a failure (|| true)": job_swap(_job, _wit + "        env:\n          DOCKER_CONTEXT: desktop-linux\n        run: |\n          tests/e2e/native/docker-desktop.sh witness 2>&1 | tee", _wit + "        env:\n          DOCKER_CONTEXT: desktop-linux\n        run: |\n          tests/e2e/native/docker-desktop.sh witness 2>&1 || true | tee"),
+        f"native-service: {_job} oci step renamed": job_swap(_job, _oci, "      - name: Pull\n"),
+        f"native-service: {_job} oci step runs before the witness": job_swap(_job, _wit, f"      - name: Docker Desktop pull ({_label})\n        run: true\n" + _wit),
+        f"native-service: {_job} oci step without its SKIPPED gate": job_swap(_job, '          if grep -q "SKIPPED" "$RUNNER_TEMP/docker-desktop-oci.log"; then echo "the Docker Desktop lane did NOT run"; exit 1; fi\n', ""),
+        f"native-service: {_job} oci step lowers the pass count": job_swap(_job, '"^test result: ok. 6 passed" ' + _log, '"^test result: ok." ' + _log),
+        f"native-service: {_job} oci step no longer demands the Desktop witness": job_swap(_job, f'          grep -q "DOCKER DESKTOP WITNESS: platform $PIN_DOCKER_DESKTOP," {_log}\n', ""),
+        f"native-service: {_job} oci step no longer demands the firewall route": job_swap(_job, _route("the firewall"), ""),
+        f"native-service: {_job} oci step no longer demands the registry route": job_swap(_job, _route("the registry origin"), ""),
+        f"native-service: {_job} oci step no longer demands the storage route": job_swap(_job, _route("the storage host"), ""),
+        f"native-service: {_job} oci step no longer records the admission result": job_swap(_job, '          echo "DOCKER DESKTOP ADMISSION: the daemon of $PIN_DOCKER_DESKTOP pulled through the firewall, 6 oci_native tests passed"\n', ""),
+        f"native-service: {_job} oci step uses the plain docker engine mode": job_swap(_job, _oci + "        env:\n          DOCKER_CONTEXT: desktop-linux\n          PROBATION_OCI_ENGINE: desktop\n", _oci + "        env:\n          DOCKER_CONTEXT: desktop-linux\n          PROBATION_OCI_ENGINE: docker\n"),
+        f"native-service: {_job} oci step without the forwarder image": job_swap(_job, _oci + "        env:\n          DOCKER_CONTEXT: desktop-linux\n          PROBATION_OCI_ENGINE: desktop\n          PROBATION_OCI_DESKTOP_FORWARDER: ${{ env.PIN_DESKTOP_FORWARDER }}\n", _oci + "        env:\n          DOCKER_CONTEXT: desktop-linux\n          PROBATION_OCI_ENGINE: desktop\n"),
     })
 service_mutations.update({
     "native-service: the Desktop pin names another build": swap('PIN_DOCKER_DESKTOP: "Docker Desktop 4.97.0 (244584)"', 'PIN_DOCKER_DESKTOP: "Docker Desktop 4.97.0 (244585)"'),
     "native-service: the Desktop forwarder image is a mutable tag": swap("PIN_DESKTOP_FORWARDER: alpine/socat@sha256:c95c67c1b4860a195bb2ea1351cb8388e1ec1bf4636633ccac7e0d19661ed5fe", "PIN_DESKTOP_FORWARDER: alpine/socat:latest"),
     "native-service: macOS Desktop moved back to the ARM-only label": swap("  docker-desktop-macos:\n    runs-on: macos-26-intel\n", "  docker-desktop-macos:\n    runs-on: macos-26\n"),
     "native-service: the completed temporary Intel capability job remains": swap("  service-linux:\n", "  desktop-intel-capability:\n    runs-on: macos-26-intel\n    timeout-minutes: 5\n    steps: []\n\n  service-linux:\n"),
-    "native-service: Windows 11 ARM probe moved to another runner": swap("  desktop-windows11-capability:\n    runs-on: windows-11-arm\n", "  desktop-windows11-capability:\n    runs-on: windows-2025\n"),
-    "native-service: Windows 11 ARM probe exceeds its bounded job timeout": swap("  desktop-windows11-capability:\n    runs-on: windows-11-arm\n    timeout-minutes: 10\n", "  desktop-windows11-capability:\n    runs-on: windows-11-arm\n    timeout-minutes: 30\n"),
-    "native-service: Windows 11 ARM probe loses its five-minute step bound": swap("      - name: Read Windows 11 ARM virtualization and WSL capabilities\n        timeout-minutes: 5\n", "      - name: Read Windows 11 ARM virtualization and WSL capabilities\n"),
-    "native-service: Windows 11 ARM probe omits the WSL distro listing": swap("              if ($commandLine -eq '-l -v') { & $wsl.Source -l -v } else { & $wsl.Source $commandLine }\n", "              Write-Output 'WSL skipped'\n"),
-    "native-service: Windows 11 ARM probe installs WSL": swap("          $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue\n", "          wsl.exe --install\n          $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue\n"),
+    "native-service: Windows Desktop moved away from Windows 11 ARM": swap("  docker-desktop-windows:\n    runs-on: windows-11-arm\n", "  docker-desktop-windows:\n    runs-on: windows-2025\n"),
+    "native-service: same-instance Windows feature observation removed": swap("      - name: Record same-instance Windows 11 ARM WSL and boot prerequisites\n", "      - name: Record Windows 11 ARM WSL and boot prerequisites\n"),
+    "native-service: same-instance Windows boot query removed": swap("          $bootOutput = @(& bcdedit.exe /enum '{current}' 2>&1)\n", "          $bootOutput = @()\n"),
+    "native-service: same-instance Windows pending-reboot refusal removed": swap("          if ($pending.Count -gt 0 -or $rename) { throw 'This Windows 11 instance has a pending reboot; refusing to claim same-attempt activation.' }\n", ""),
+    "native-service: Windows OCI handoff no longer verifies endpoint": swap('          tests/e2e/native/docker-desktop.sh verify-local 2>&1 | tee "$RUNNER_TEMP/docker-desktop-endpoint.log"\n', ""),
+    "native-service: Windows OCI context is remote": job_swap("docker-desktop-windows", "          DOCKER_CONTEXT: desktop-linux\n          PROBATION_OCI_ENGINE: desktop\n", "          DOCKER_CONTEXT: remote-context\n          PROBATION_OCI_ENGINE: desktop\n"),
+    "native-service: Windows OCI endpoint override added": job_swap("docker-desktop-windows", "          DOCKER_CONTEXT: desktop-linux\n          PROBATION_OCI_ENGINE: desktop\n", "          DOCKER_CONTEXT: desktop-linux\n          DOCKER_HOST: tcp://remote.example:2376\n          PROBATION_OCI_ENGINE: desktop\n"),
 })
 code, out = check_service(good_service)
 assert code == 0, f"the known-good native-service.yml must pass: {out}"
@@ -937,6 +958,8 @@ with tempfile.TemporaryDirectory(dir=scratch) as d:
         "write permissions": csub("permissions:\n  contents: read\n\ndefaults", "permissions:\n  contents: write\n\ndefaults"),
         "a job-level permission": csub("    timeout-minutes: 15\n", "    timeout-minutes: 15\n    permissions:\n      contents: write\n"),
         "no pipefail": csub("shell: bash -eo pipefail {0}", "shell: bash -e {0}"),
+        "job-level shell sh on e2e-service-cluster": csub("  e2e-service-cluster:\n    runs-on: ubuntu-24.04\n", "  e2e-service-cluster:\n    runs-on: ubuntu-24.04\n    defaults:\n      run:\n        shell: sh\n"),
+        "step-level shell sh on docker save pipe": csub("      - name: Give podman the firewall image (the pod smoke runs `podman kube play`; the stack itself runs on docker)\n        run: docker save localhost/probation:e2e | podman load\n", "      - name: Give podman the firewall image (the pod smoke runs `podman kube play`; the stack itself runs on docker)\n        shell: sh\n        run: docker save localhost/probation:e2e | podman load\n"),
         "an unpinned action": csub("actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0", "actions/setup-python@v5", 1),
         "checkout keeps credentials": csub("        with:\n          persist-credentials: false\n", "", 1),
         "a download with no hash check": csub('          echo "$KUBECTL_SHA256  $RUNNER_TEMP/bin/kubectl" | sha256sum --check\n', "", 1),
