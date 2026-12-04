@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join, relative, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -139,6 +139,9 @@ try {
   mkdirSync(backendLogDir, { recursive: true });
   writeFileSync(join(backendLogDir, "backend.log"), ["[E] HCS_E_HYPERV_NOT_INSTALLED", ...Array.from({ length: 49 }, (_, i) => `routine WSL log line ${i + 1}`)].join("\n"));
   writeFileSync(join(backendLogDir, "com.docker.backend.exe.log.0"), ["[E] ROLLED_BACKEND_ERROR_MARKER", ...Array.from({ length: 49 }, (_, i) => `routine rolled log line ${i + 1}`)].join("\n"));
+  const vmLogDir = join(dir, "local-appdata", "Docker", "log", "vm");
+  mkdirSync(vmLogDir, { recursive: true });
+  writeFileSync(join(vmLogDir, "init.log"), "VM_INIT_LOG_MARKER\nbounded VM init evidence\n");
   const diagnostic = spawnSync("bash", ["-c", 'source "$1"; diagnose windows', "_", "tests/e2e/native/docker-desktop.sh"], {
     cwd: repo,
     encoding: "utf8",
@@ -148,6 +151,40 @@ try {
   assert.match(diagnostic.stdout, /First matching backend error records[\s\S]*HCS_E_HYPERV_NOT_INSTALLED/);
   assert.match(diagnostic.stdout, /First matching backend error records[\s\S]*ROLLED_BACKEND_ERROR_MARKER/);
   assert.match(diagnostic.stdout, /Recent backend log tail[\s\S]*routine WSL log line 49/);
+  assert.match(diagnostic.stdout, /VM init log[\s\S]*VM_INIT_LOG_MARKER/);
+
+  const shell = readFileSync(join(repo, "tests/e2e/native/docker-desktop.sh"), "utf8");
+  const boundedStart = shell.indexOf("function Invoke-BoundedDockerDiagnostic {");
+  const boundedEnd = shell.indexOf("\nfunction Write-DockerDiagnosticExcerpt", boundedStart);
+  if (boundedStart < 0 || boundedEnd < 0) throw new Error("could not extract the existing bounded Docker diagnostic process function");
+  const boundedFunction = shell.slice(boundedStart, boundedEnd);
+  // Model the Windows PowerShell process-handle quirk; PowerShell 7 here does not reproduce native Windows PowerShell 5.1 behavior.
+  const processModel = [
+    "$ErrorActionPreference = 'Stop'",
+    "$diagnosticDir = '.'",
+    "$dockerExe = 'mock-docker.exe'",
+    "$script:handleWasRead = $false",
+    "$script:waitMillis = 0",
+    "$mockProcess = [pscustomobject]@{}",
+    "$mockProcess | Add-Member -MemberType ScriptProperty -Name Handle -Value { $script:handleWasRead = $true; 1 }",
+    "$mockProcess | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($milliseconds); if (-not $script:handleWasRead) { throw 'waited before process handle was opened' }; $script:waitMillis = $milliseconds; $true }",
+    "$mockProcess | Add-Member -MemberType ScriptProperty -Name ExitCode -Value { if ($script:handleWasRead) { 0 } else { $null } }",
+    "function Start-Process { [CmdletBinding()] param([string]$FilePath, [string[]]$ArgumentList, [switch]$PassThru, [switch]$NoNewWindow, [string]$RedirectStandardOutput, [string]$RedirectStandardError); $script:mockProcess }",
+    boundedFunction,
+    "$result = Invoke-BoundedDockerDiagnostic -Label 'handle-model' -Arguments @('desktop', 'logs', '--help')",
+    "if (-not $script:handleWasRead) { throw 'process handle was not acquired before waiting' }",
+    "if ($script:waitMillis -ne 30000) { throw \"wrong process timeout: $script:waitMillis\" }",
+    "if ($result.ExitCode -ne 0) { throw \"mock process ExitCode was not available after handle acquisition: '$($result.ExitCode)'\" }",
+    "Write-Output 'HANDLE_MODEL_OK'",
+  ].join("\n");
+  const modelPath = join(dir, "bounded-diagnostic-handle-model.ps1");
+  writeFileSync(modelPath, processModel);
+  const powershell = platform() === "win32" ? "powershell.exe" : "pwsh";
+  const modeled = spawnSync(powershell, ["-NoProfile", "-File", modelPath], { encoding: "utf8", timeout: 10000 });
+  if (modeled.error?.code === "ENOENT") throw new Error(`${powershell} is required to run the bounded diagnostic handle model`);
+  if (modeled.status !== 0 || !modeled.stdout.includes("HANDLE_MODEL_OK")) {
+    throw new Error(`bounded diagnostic handle model failed (${modeled.status}): ${modeled.stderr}\n${modeled.stdout}`);
+  }
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

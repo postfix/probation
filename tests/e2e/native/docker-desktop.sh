@@ -134,6 +134,7 @@ function Invoke-BoundedDockerDiagnostic {
   $stderr = Join-Path $diagnosticDir "docker-desktop-$Label.stderr.txt"
   try {
     $process = Start-Process -FilePath $dockerExe -ArgumentList $Arguments -PassThru -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr -ErrorAction Stop
+    $null = $process.Handle # Windows PowerShell 5.1 needs the process handle opened before ExitCode is read.
     if (-not $process.WaitForExit(30000)) {
       try { $process.Kill(); $process.WaitForExit() } catch {}
       Write-Host "docker desktop logs $Label timed out after 30 seconds; killed only the diagnostic CLI process. Output retained at $stdout and $stderr"
@@ -176,7 +177,7 @@ if (-not (Test-Path -LiteralPath $dockerExe)) {
 }
 POWERSHELL
     powershell.exe -NoProfile -Command "$ps_script" || true
-    local log log_count=0
+    local log log_count=0 vm_init_log
     for log in "$LOCALAPPDATA"/Docker/log/host/*.log*; do
       [ -f "$log" ] || continue
       if [ "$log_count" -ge 50 ]; then echo 'Backend log output capped at 50 files; see the Windows log inventory for additional files.'; break; fi
@@ -187,6 +188,13 @@ POWERSHELL
       echo 'Recent backend log tail (up to 40 lines):'
       tail -n 40 "$log"
     done || true
+    vm_init_log="$LOCALAPPDATA/Docker/log/vm/init.log"
+    if [ -f "$vm_init_log" ]; then
+      echo "--- $vm_init_log"
+      echo 'VM init log (first 80 and last 40 lines; lines capped at 2,000 characters):'
+      head -n 80 "$vm_init_log" | cut -c1-2000
+      tail -n 40 "$vm_init_log" | cut -c1-2000
+    fi
   fi
   docker info 2>&1 | tail -n 20 || true
   echo "::endgroup::"

@@ -22,10 +22,11 @@ use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::extract::{Path as UrlPath, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use common::{TestClock, TestServer, fake_origins, sample_config};
+use probation::clock::Clock;
 use probation::upstream::{OriginSet, ReqwestTransport, Transport};
 use url::Url;
 
@@ -204,11 +205,13 @@ fn digest_of(bytes: &[u8]) -> String {
 }
 
 type Seen = Arc<Mutex<Vec<(String, String, Option<String>)>>>;
+type Trace = Arc<Mutex<Vec<(String, String, String)>>>;
 
 #[derive(Clone, Default)]
 struct Registry {
     /// (path, authorization) of every request to the registry and to the storage host.
     seen: Seen,
+    trace: Trace,
     blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     manifests: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     storage: Arc<Mutex<String>>,
@@ -216,12 +219,19 @@ struct Registry {
 }
 
 impl Registry {
-    fn note(&self, who: &str, path: String, headers: &HeaderMap) {
+    fn note(&self, who: &str, method: Method, path: String, headers: &HeaderMap) {
         let auth = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
+        self.trace
+            .lock()
+            .unwrap()
+            .push((who.to_owned(), method.to_string(), path.clone()));
         self.seen.lock().unwrap().push((who.to_owned(), path, auth));
+    }
+    fn trace(&self) -> Vec<(String, String, String)> {
+        self.trace.lock().unwrap().clone()
     }
     fn requests(&self, who: &str) -> Vec<(String, Option<String>)> {
         self.seen
@@ -235,7 +245,7 @@ impl Registry {
 }
 
 async fn ping(State(r): State<Registry>, headers: HeaderMap) -> Response {
-    r.note("registry", "/v2/".into(), &headers);
+    r.note("registry", Method::GET, "/v2/".into(), &headers);
     unauthorised(&r, &headers).unwrap_or_else(|| {
         (
             StatusCode::OK,
@@ -268,7 +278,7 @@ fn unauthorised(r: &Registry, headers: &HeaderMap) -> Option<Response> {
 }
 
 async fn token(State(r): State<Registry>, headers: HeaderMap) -> Response {
-    r.note("registry", "/token".into(), &headers);
+    r.note("registry", Method::GET, "/token".into(), &headers);
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],
@@ -280,10 +290,12 @@ async fn token(State(r): State<Registry>, headers: HeaderMap) -> Response {
 async fn manifest(
     State(r): State<Registry>,
     UrlPath((name, reference)): UrlPath<(String, String)>,
+    method: Method,
     headers: HeaderMap,
 ) -> Response {
     r.note(
         "registry",
+        method,
         format!("/v2/{name}/manifests/{reference}"),
         &headers,
     );
@@ -310,9 +322,10 @@ async fn manifest(
 async fn blob(
     State(r): State<Registry>,
     UrlPath((name, digest)): UrlPath<(String, String)>,
+    method: Method,
     headers: HeaderMap,
 ) -> Response {
-    r.note("registry", format!("/v2/{name}/blobs/{digest}"), &headers);
+    r.note("registry", method, format!("/v2/{name}/blobs/{digest}"), &headers);
     if let Some(refusal) = unauthorised(&r, &headers) {
         return refusal;
     }
@@ -333,9 +346,10 @@ async fn blob(
 async fn stored(
     State(r): State<Registry>,
     UrlPath(digest): UrlPath<String>,
+    method: Method,
     headers: HeaderMap,
 ) -> Response {
-    r.note("storage", format!("/signed/{digest}"), &headers);
+    r.note("storage", method, format!("/signed/{digest}"), &headers);
     match r.blobs.lock().unwrap().get(&digest).cloned() {
         Some(body) => (StatusCode::OK, body).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -474,6 +488,7 @@ fn scratch_base(override_dir: Option<std::ffi::OsString>) -> std::path::PathBuf 
 async fn dispatch(
     State(r): State<Registry>,
     UrlPath(rest): UrlPath<String>,
+    method: Method,
     headers: HeaderMap,
 ) -> Response {
     let parts: Vec<&str> = rest.split('/').collect();
@@ -482,6 +497,7 @@ async fn dispatch(
         return manifest(
             State(r),
             UrlPath((parts[..n - 2].join("/"), parts[n - 1].to_owned())),
+            method,
             headers,
         )
         .await;
@@ -490,6 +506,7 @@ async fn dispatch(
         return blob(
             State(r),
             UrlPath((parts[..n - 2].join("/"), parts[n - 1].to_owned())),
+            method,
             headers,
         )
         .await;
@@ -596,6 +613,28 @@ impl Lane {
     }
 }
 
+async fn reference_snapshot(lane: &Lane) -> Vec<(String, String, Option<i64>, Option<i64>, bool)> {
+    let app = lane.firewall.app();
+    let store = app.store();
+    let ids = store
+        .list_project_first_seen(probation::policy::Ecosystem::Oci, "team/hello")
+        .await
+        .expect("list OCI references");
+    let mut rows = Vec::new();
+    for id in ids.keys() {
+        if let Some(row) = store.get_reference(*id).await.expect("read OCI reference") {
+            rows.push((
+                row.reference.version,
+                row.reference.filename,
+                row.publication_micros,
+                row.first_seen_micros,
+                row.pinned_sha256.is_some(),
+            ));
+        }
+    }
+    rows
+}
+
 /// A young image is held (403) and the engine's pull fails before any blob is asked of the registry; once it has aged, the REAL engine
 /// pulls it through the token flow and the blob redirect and its stored manifest digest is the registry's.
 #[tokio::test]
@@ -621,10 +660,39 @@ async fn a_real_podman_pull_waits_for_the_cooldown_then_succeeds_through_the_tok
         "no blob was asked for: {:?}",
         lane.registry.requests("registry")
     );
+    let initial_trace = lane.registry.trace();
+    let registry_trace: Vec<_> = initial_trace
+        .iter()
+        .filter(|(who, _, _)| who == "registry")
+        .map(|(_, method, path)| (path.clone(), method.clone()))
+        .collect();
+    let registry_requests = lane.registry.requests("registry");
+    assert_eq!(
+        registry_trace.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+        registry_requests.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+        "method/path tracing preserves every registry request path"
+    );
+    assert!(registry_trace.iter().all(|(_, method)| !method.is_empty()));
+    assert!(!format!("{initial_trace:?}").contains("Bearer"));
+    let held_rows = reference_snapshot(&lane).await;
+    let clock_before = lane.clock.now_utc_micros();
     lane.clock.advance_seconds(8 * DAY);
+    let clock_after = lane.clock.now_utc_micros();
     let (ok, output) = lane
         .podman(&["pull", "--tls-verify=false", &lane.reference(":old")])
         .await;
+    let aged_rows = reference_snapshot(&lane).await;
+    if !ok {
+        let config_filename = format!("blobs/{}", digest_of(&fixture("hello-1-config")));
+        let config_rows: Vec<_> = aged_rows
+            .iter()
+            .filter(|(_, filename, _, _, _)| filename == &config_filename)
+            .collect();
+        eprintln!(
+            "AGED PULL DIAGNOSTIC: clock_utc_micros={clock_before}->{clock_after}; upstream-only method/path trace (does not include firewall requests)={:?}; references after initial held pull={held_rows:?}; references after aged pull={aged_rows:?}; config reference filename={config_filename} rows={config_rows:?}",
+            lane.registry.trace()
+        );
+    }
     assert!(ok, "{output}");
     let (ok, inspected) = lane
         .podman(&[
