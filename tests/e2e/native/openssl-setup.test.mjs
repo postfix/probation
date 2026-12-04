@@ -67,8 +67,13 @@ assert.equal(found.bin, "C:\\Program Files\\OpenSSL-Win64\\bin");
 assert.equal(found.dll, "C:\\Program Files\\OpenSSL-Win64\\bin\\libcrypto-3-x64.dll");
 assert.equal(findImportLibrary(["C:\\nowhere"], fs), null);
 assert.equal(findImportLibrary(["C:\\Program Files\\OpenSSL-Win64\\lib\\VC\\static"], { ...fs }), null, "a static-only directory is not an import library");
-assert.ok(windowsRoots({ VCPKG_INSTALLATION_ROOT: "C:\\vcpkg", OPENSSL_ROOT_DIR: "D:\\ossl" }).includes("C:\\vcpkg\\installed\\x64-windows"));
-assert.ok(windowsRoots({}).includes("C:\\Program Files\\OpenSSL-Win64"));
+assert.ok(windowsRoots({ RUNNER_ARCH: "X64", VCPKG_INSTALLATION_ROOT: "C:\\vcpkg", OPENSSL_ROOT_DIR: "D:\\ossl" }).includes("C:\\vcpkg\\installed\\x64-windows"));
+assert.ok(windowsRoots({ RUNNER_ARCH: "ARM64", VCPKG_INSTALLATION_ROOT: "C:\\vcpkg" }).includes("C:\\vcpkg\\installed\\arm64-windows"));
+assert.ok(!windowsRoots({ RUNNER_ARCH: "ARM64", VCPKG_INSTALLATION_ROOT: "C:\\vcpkg" }).some((root) => root.includes("x64-windows")), "ARM64 must not search x64 vcpkg libraries");
+assert.ok(windowsRoots({ RUNNER_ARCH: "", PROCESSOR_ARCHITEW6432: "ARM64", PROCESSOR_ARCHITECTURE: "AMD64", VCPKG_INSTALLATION_ROOT: "C:\\vcpkg" }).includes("C:\\vcpkg\\installed\\arm64-windows"), "native WOW64 architecture takes precedence over the emulated process architecture");
+assert.ok(windowsRoots({ RUNNER_ARCH: "X64", VCPKG_INSTALLATION_ROOT: "C:\\vcpkg" }).includes("C:\\vcpkg\\installed\\x64-windows"), "x64 retains its vcpkg root");
+assert.throws(() => windowsRoots({ RUNNER_ARCH: "RISCV64", VCPKG_INSTALLATION_ROOT: "C:\\vcpkg" }), /unsupported Windows OpenSSL architecture/);
+assert.ok(windowsRoots({ RUNNER_ARCH: "X64" }).includes("C:\\Program Files\\OpenSSL-Win64"));
 // A value with a line break would add a variable or a PATH entry of its own to $GITHUB_ENV / $GITHUB_PATH.
 assertSingleLine({ env: { CARGO_ENCODED_RUSTFLAGS: "-L\x1fnative=/ok" }, path: ["/ok"] });
 assert.throws(() => assertSingleLine({ env: { X: "a\nEVIL=1" }, path: [] }), /line break/);

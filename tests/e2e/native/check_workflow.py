@@ -709,6 +709,23 @@ if len(preflight_at) == 1:
          "same-instance Windows prerequisite step must reject emulation and pending restart")
 need("desktop-windows11-capability" not in (service.get("jobs") or {}) and "desktop-windows11-startup-diagnostic" not in (service.get("jobs") or {}),
      "native-service.yml must not use separate-job observations as the Windows Desktop acceptance prerequisite")
+rust_install_at = [i for i, st in enumerate(windows_steps) if st.get("name") == "Install the pinned Rust toolchain"]
+rust_host_name = "Verify the ARM64 MSVC Rust host before OpenSSL setup"
+rust_host_at = [i for i, st in enumerate(windows_steps) if st.get("name") == rust_host_name]
+windows_node_at = [i for i, st in enumerate(windows_steps) if same(st, SETUP_NODE)]
+arm_openssl_step = {"name": "Provide ARM64 OpenSSL's libcrypto for the OCSP code", "shell": "bash", "run": "node tests/e2e/native/openssl-setup.mjs apply"}
+arm_openssl_at = [i for i, st in enumerate(windows_steps) if same(st, arm_openssl_step)]
+arm_compile_step = {"name": "Compile the Windows ARM OCI tests before Desktop startup", "run": "cargo test --locked --test oci_native --no-run"}
+arm_compile_at = [i for i, st in enumerate(windows_steps) if same(st, arm_compile_step)]
+windows_oci_at = [i for i, st in enumerate(windows_steps) if st.get("name") == "Docker Desktop daemon pull through the firewall (Windows)"]
+need(len(rust_install_at) == len(rust_host_at) == len(windows_node_at) == len(arm_openssl_at) == len(arm_compile_at) == len(install_at) == len(windows_oci_at) == 1,
+     "Windows ARM must install Rust, verify its host ABI, set up pinned Node/OpenSSL, compile OCI tests, install Desktop and run OCI exactly once")
+if len(rust_install_at) == len(rust_host_at) == len(windows_node_at) == len(arm_openssl_at) == len(arm_compile_at) == len(install_at) == len(windows_oci_at) == 1:
+    need(rust_install_at[0] < rust_host_at[0] < windows_node_at[0] < arm_openssl_at[0] < arm_compile_at[0] < install_at[0] < windows_oci_at[0],
+         "Windows ARM must verify its Rust ABI, provide matching OpenSSL, compile OCI tests before Desktop startup, and run the daemon tests last")
+    rust_host_step = windows_steps[rust_host_at[0]]
+    need(rust_host_step.get("shell") == "pwsh" and "rustc -vV" in str(rust_host_step.get("run", "")) and "host: aarch64-pc-windows-msvc" in str(rust_host_step.get("run", "")),
+         "Windows ARM must fail closed unless the installed Rust host is aarch64-pc-windows-msvc")
 
 # The Windows lifecycle step is the only run of the real SCM exit-75 case (a managed firewall pushed settings by a stand-in policy server, restarted
 # by the SCM) and of the ps1 upgrade rollback (a binary that validates and dies at start): it must run service-lifecycle-run.mjs once, system scope and
@@ -1008,7 +1025,7 @@ for problem in requirement_findings(option("--native-requirements", root / "test
 # tests" step): the wrapper must discover them all, and judge them by behaviour.
 wrapper = option("--run-tests", root / "tests/e2e/native/run_tests.py").read_text(encoding="utf-8")
 # Floors the registry may not go below (F9): raise them with the tests, never lower them or drop an entry.
-MIN_FLOORS = {"assertions.test.mjs": 201, "ca-script.test.mjs": 3, "check_workflow.test.py": 580, "clients.test.mjs": 513, "cloudflared.test.mjs": 52, "crlf.test.py": 9, "docker-desktop.test.mjs": 41, "docker_desktop_facts.test.py": 64, "dockerfile.test.mjs": 5, "encoding.test.py": 2, "harness-engine.test.mjs": 3, "linux-exec.test.mjs": 3, "lockfile.test.mjs": 11, "openssl-setup.test.mjs": 43, "pf.test.mjs": 35, "rendezvous-cli.test.mjs": 102, "rendezvous.test.mjs": 100, "run-ids.test.mjs": 6, "run_tests.test.py": 11, "scope.test.mjs": 3, "service-lifecycle.test.mjs": 69, "snapshot-proxy.test.mjs": 74, "spawn-args.test.mjs": 38, "stack.test.mjs": 24, "systemd-engine.test.py": 55, "systemd_engine_facts.test.py": 64}
+MIN_FLOORS = {"assertions.test.mjs": 201, "ca-script.test.mjs": 3, "check_workflow.test.py": 585, "clients.test.mjs": 513, "cloudflared.test.mjs": 52, "crlf.test.py": 9, "docker-desktop.test.mjs": 44, "docker_desktop_facts.test.py": 64, "dockerfile.test.mjs": 5, "encoding.test.py": 2, "harness-engine.test.mjs": 3, "linux-exec.test.mjs": 3, "lockfile.test.mjs": 11, "openssl-setup.test.mjs": 48, "pf.test.mjs": 35, "rendezvous-cli.test.mjs": 102, "rendezvous.test.mjs": 100, "run-ids.test.mjs": 6, "run_tests.test.py": 11, "scope.test.mjs": 3, "service-lifecycle.test.mjs": 69, "snapshot-proxy.test.mjs": 74, "spawn-args.test.mjs": 38, "stack.test.mjs": 24, "systemd-engine.test.py": 55, "systemd_engine_facts.test.py": 64}
 SKIP_ON_LITERAL = '{"win32": {"clients.test.mjs", "rendezvous-cli.test.mjs", "systemd-engine.test.py"}, "darwin": {"systemd-engine.test.py"}}'
 expected_path = option("--expected", root / "tests/e2e/native/expected-asserts.json")
 registry = json.loads(expected_path.read_text(encoding="utf-8"))

@@ -8,9 +8,24 @@ import { appendFileSync, copyFileSync, mkdirSync, readdirSync } from "node:fs";
 import { join, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
 
+function windowsVcpkgTriplet(env) {
+  const processArch = process.arch === "arm64" ? "ARM64" : process.arch === "x64" ? "X64" : process.arch;
+  const arch = env.RUNNER_ARCH || env.PROCESSOR_ARCHITEW6432 || env.PROCESSOR_ARCHITECTURE || processArch;
+  switch (arch.toUpperCase()) {
+    case "ARM64": return "arm64-windows";
+    case "X64":
+    case "AMD64": return "x64-windows";
+    default: throw new Error(`unsupported Windows OpenSSL architecture ${arch || "(unknown)"}`);
+  }
+}
+
 export function windowsRoots(env) {
+  const triplet = windowsVcpkgTriplet(env);
+  if (triplet === "arm64-windows") {
+    return env.VCPKG_INSTALLATION_ROOT ? [`${env.VCPKG_INSTALLATION_ROOT}\\installed\\${triplet}`] : [];
+  }
   return [env.OPENSSL_ROOT_DIR, "C:\\Program Files\\OpenSSL-Win64", "C:\\Program Files\\OpenSSL", "C:\\OpenSSL-Win64",
-    env.VCPKG_INSTALLATION_ROOT && `${env.VCPKG_INSTALLATION_ROOT}\\installed\\x64-windows`].filter(Boolean);
+    env.VCPKG_INSTALLATION_ROOT && `${env.VCPKG_INSTALLATION_ROOT}\\installed\\${triplet}`].filter(Boolean);
 }
 
 /// The first `libcrypto.lib` (never a static variant) under one of the roots, searched breadth first, with the directory of its
@@ -103,8 +118,9 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     } else {
     let found = findImportLibrary(windowsRoots(process.env), fs);
     if (!found && process.env.VCPKG_INSTALLATION_ROOT) {
-      console.log("no preinstalled OpenSSL import library: building openssl:x64-windows with the image's vcpkg");
-      run(join(process.env.VCPKG_INSTALLATION_ROOT, "vcpkg.exe"), ["install", "openssl:x64-windows", "--clean-after-build"], { show: true });
+      const triplet = windowsVcpkgTriplet(process.env);
+      console.log(`no preinstalled OpenSSL import library: building openssl:${triplet} with the image's vcpkg`);
+      run(join(process.env.VCPKG_INSTALLATION_ROOT, "vcpkg.exe"), ["install", `openssl:${triplet}`, "--clean-after-build"], { show: true });
       found = findImportLibrary(windowsRoots(process.env), fs);
     }
     const shimDir = join(process.env.RUNNER_TEMP ?? process.env.TEMP, "openssl-shim");

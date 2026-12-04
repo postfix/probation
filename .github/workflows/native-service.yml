@@ -797,6 +797,23 @@ jobs:
         run: |
           rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt
           cargo --version
+      - name: Verify the ARM64 MSVC Rust host before OpenSSL setup
+        shell: pwsh
+        run: |
+          $details = @(& rustc -vV 2>&1)
+          $rustExit = $LASTEXITCODE
+          if ($rustExit -ne 0) { throw "rustc -vV exited $rustExit" }
+          $hostLine = ($details | Select-String '^host: ').Line
+          if ($hostLine -ne 'host: aarch64-pc-windows-msvc') { throw "Expected ARM64 MSVC Rust host, got '$hostLine'" }
+          Write-Output $hostLine
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.PIN_NODE }}
+      - name: Provide ARM64 OpenSSL's libcrypto for the OCSP code
+        shell: bash
+        run: node tests/e2e/native/openssl-setup.mjs apply
+      - name: Compile the Windows ARM OCI tests before Desktop startup
+        run: cargo test --locked --test oci_native --no-run
       - name: Install and start Docker Desktop (Windows)
         env:
           DOCKER_CONTEXT: desktop-linux

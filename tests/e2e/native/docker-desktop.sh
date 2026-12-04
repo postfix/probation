@@ -36,6 +36,8 @@ host_os() {
   esac
 }
 
+native_windows_arch() { echo "${RUNNER_ARCH:-${PROCESSOR_ARCHITEW6432:-${PROCESSOR_ARCHITECTURE:-$(uname -m)}}}"; }
+
 # Sets INSTALLER_URL and INSTALLER_SHA256 for "mac" or "windows".
 pin_for() {
   case "$1" in
@@ -47,10 +49,13 @@ pin_for() {
       esac
       ;;
     windows)
-      case "${PROCESSOR_ARCHITECTURE:-$(uname -m)}" in
+      local arch
+      arch="$(native_windows_arch)"
+      case "$arch" in
         x86_64|AMD64) INSTALLER_URL="$WIN_URL"; INSTALLER_SHA256="$WIN_SHA256" ;;
-        arm64|ARM64) INSTALLER_URL="$WIN_ARM_URL"; INSTALLER_SHA256="$WIN_ARM_SHA256" ;;
-        *) fail "unsupported Windows architecture ${PROCESSOR_ARCHITECTURE:-$(uname -m)}" ;;
+        x64|X64) INSTALLER_URL="$WIN_URL"; INSTALLER_SHA256="$WIN_SHA256" ;;
+        arm64|ARM64|aarch64|AARCH64) INSTALLER_URL="$WIN_ARM_URL"; INSTALLER_SHA256="$WIN_ARM_SHA256" ;;
+        *) fail "unsupported Windows architecture $arch" ;;
       esac
       ;;
     *) fail "no pin for $1" ;;
@@ -191,7 +196,7 @@ witness() {
   platform="$(docker version --format '{{.Server.Platform.Name}}')"
   docker version
   printf '{"runner_os": "%s", "installer_sha256": "%s", "pinned_sha256": "%s", "pin": "%s", "server_platform": "%s", "server_version": "%s", "client_version": "%s", "server_os_arch": "%s"}\n' \
-    "$(if [ "$os" = mac ]; then echo "macOS $(sw_vers -productVersion) $(uname -m)"; else echo "Windows $(cmd //c ver | tr -d '\r' | tr -s '\n' ' ') ${PROCESSOR_ARCHITECTURE:-$(uname -m)}"; fi)" \
+    "$(if [ "$os" = mac ]; then echo "macOS $(sw_vers -productVersion) $(uname -m)"; else echo "Windows $(cmd //c ver | tr -d '\r' | tr -s '\n' ' ') $(native_windows_arch)"; fi)" \
     "$(cat "$STATE_DIR/installer.sha256")" "$INSTALLER_SHA256" "$PIN" "$platform" \
     "$(docker version --format '{{.Server.Version}}')" "$(docker version --format '{{.Client.Version}}')" "$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')" \
     | "$py" "$here/docker_desktop_facts.py"

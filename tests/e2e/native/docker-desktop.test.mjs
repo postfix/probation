@@ -77,10 +77,20 @@ try {
     'source "$1"; pin_for windows; printf "%s\\n%s\\n" "$INSTALLER_URL" "$INSTALLER_SHA256"',
     "_",
     "tests/e2e/native/docker-desktop.sh",
-  ], { cwd: repo, encoding: "utf8", env: { ...process.env, PATH: `${fakeBin}${delimiter}${process.env.PATH}`, FAKE_UNAME_M: "x86_64", PROCESSOR_ARCHITECTURE: "ARM64" } });
+  ], { cwd: repo, encoding: "utf8", env: { ...process.env, PATH: `${fakeBin}${delimiter}${process.env.PATH}`, FAKE_UNAME_M: "x86_64", RUNNER_ARCH: "ARM64", PROCESSOR_ARCHITECTURE: "AMD64" } });
   assert.equal(windowsArmPin.status, 0, windowsArmPin.stderr);
   assert.match(windowsArmPin.stdout, /\/win\/main\/arm64\/244584\/Docker%20Desktop%20Installer\.exe/);
   assert.match(windowsArmPin.stdout, /91d18626e6c297bebc9fadb73451844b7cb3300b38161aabba1aa44d87e8c40e/);
+
+  const windowsArmWowPin = spawnSync("bash", [
+    "-c",
+    'source "$1"; pin_for windows; printf "%s\\n%s\\n" "$INSTALLER_URL" "$INSTALLER_SHA256"',
+    "_",
+    "tests/e2e/native/docker-desktop.sh",
+  ], { cwd: repo, encoding: "utf8", env: { ...process.env, PATH: `${fakeBin}${delimiter}${process.env.PATH}`, FAKE_UNAME_M: "x86_64", RUNNER_ARCH: "", PROCESSOR_ARCHITEW6432: "ARM64", PROCESSOR_ARCHITECTURE: "AMD64" } });
+  assert.equal(windowsArmWowPin.status, 0, windowsArmWowPin.stderr);
+  assert.match(windowsArmWowPin.stdout, /\/win\/main\/arm64\/244584\/Docker%20Desktop%20Installer\.exe/);
+  assert.match(windowsArmWowPin.stdout, /91d18626e6c297bebc9fadb73451844b7cb3300b38161aabba1aa44d87e8c40e/);
 
   const unsupportedWindowsPin = spawnSync("bash", [
     "-c",

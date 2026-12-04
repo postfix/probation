@@ -655,6 +655,17 @@ for _job, _runner, _label in (("docker-desktop-macos", "macos-26-intel", "macOS"
         f"native-service: {_job} oci step uses the plain docker engine mode": job_swap(_job, _oci + "        env:\n          DOCKER_CONTEXT: desktop-linux\n          PROBATION_OCI_ENGINE: desktop\n", _oci + "        env:\n          DOCKER_CONTEXT: desktop-linux\n          PROBATION_OCI_ENGINE: docker\n"),
         f"native-service: {_job} oci step without the forwarder image": job_swap(_job, _oci + "        env:\n          DOCKER_CONTEXT: desktop-linux\n          PROBATION_OCI_ENGINE: desktop\n          PROBATION_OCI_DESKTOP_FORWARDER: ${{ env.PIN_DESKTOP_FORWARDER }}\n", _oci + "        env:\n          DOCKER_CONTEXT: desktop-linux\n          PROBATION_OCI_ENGINE: desktop\n"),
     })
+WINDOWS_ABI_STEP = "      - name: Verify the ARM64 MSVC Rust host before OpenSSL setup\n        shell: pwsh\n        run: |\n          $details = @(& rustc -vV 2>&1)\n          $rustExit = $LASTEXITCODE\n          if ($rustExit -ne 0) { throw \"rustc -vV exited $rustExit\" }\n          $hostLine = ($details | Select-String '^host: ').Line\n          if ($hostLine -ne 'host: aarch64-pc-windows-msvc') { throw \"Expected ARM64 MSVC Rust host, got '$hostLine'\" }\n          Write-Output $hostLine\n"
+WINDOWS_NODE_STEP = "      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0\n        with:\n          node-version: ${{ env.PIN_NODE }}\n"
+WINDOWS_OPENSSL_STEP = "      - name: Provide ARM64 OpenSSL's libcrypto for the OCSP code\n        shell: bash\n        run: node tests/e2e/native/openssl-setup.mjs apply\n"
+WINDOWS_COMPILE_STEP = "      - name: Compile the Windows ARM OCI tests before Desktop startup\n        run: cargo test --locked --test oci_native --no-run\n"
+service_mutations.update({
+    "native-service: Windows ARM missing pinned Node setup before OpenSSL": job_swap("docker-desktop-windows", WINDOWS_NODE_STEP, ""),
+    "native-service: Windows ARM missing OpenSSL helper before OCI Cargo": job_swap("docker-desktop-windows", WINDOWS_OPENSSL_STEP, ""),
+    "native-service: Windows ARM missing pre-Desktop OCI link check": job_swap("docker-desktop-windows", WINDOWS_COMPILE_STEP, ""),
+    "native-service: Windows ARM Node setup before verified MSVC ABI": job_swap("docker-desktop-windows", WINDOWS_ABI_STEP + WINDOWS_NODE_STEP, WINDOWS_NODE_STEP + WINDOWS_ABI_STEP),
+    "native-service: Windows ARM OpenSSL helper after Desktop install": job_swap("docker-desktop-windows", WINDOWS_OPENSSL_STEP + WINDOWS_COMPILE_STEP + "      - name: Install and start Docker Desktop (Windows)\n", WINDOWS_COMPILE_STEP + "      - name: Install and start Docker Desktop (Windows)\n" + WINDOWS_OPENSSL_STEP),
+})
 service_mutations.update({
     "native-service: the Desktop pin names another build": swap('PIN_DOCKER_DESKTOP: "Docker Desktop 4.97.0 (244584)"', 'PIN_DOCKER_DESKTOP: "Docker Desktop 4.97.0 (244585)"'),
     "native-service: the Desktop forwarder image is a mutable tag": swap("PIN_DESKTOP_FORWARDER: alpine/socat@sha256:c95c67c1b4860a195bb2ea1351cb8388e1ec1bf4636633ccac7e0d19661ed5fe", "PIN_DESKTOP_FORWARDER: alpine/socat:latest"),
