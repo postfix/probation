@@ -685,20 +685,55 @@ need(len(oci_at) == 1 and len(node_setup_at) == 1 and len(openssl_at) == 1 and n
      "native-service.yml docker-desktop-macos must run pinned Node, then the OpenSSL helper, before compiling oci_native")
 need((service.get("env") or {}).get("PIN_DOCKER_DESKTOP") == "Docker Desktop 4.97.0 (244584)", "native-service.yml env PIN_DOCKER_DESKTOP must be exactly `Docker Desktop 4.97.0 (244584)`")
 need(re.fullmatch(r"alpine/socat@sha256:[0-9a-f]{64}", str((service.get("env") or {}).get("PIN_DESKTOP_FORWARDER", ""))) is not None, "native-service.yml env PIN_DESKTOP_FORWARDER must be an alpine/socat image pinned by sha256 digest")
-desktop_script = (root / "tests/e2e/native/docker-desktop.sh").read_text(encoding="utf-8")
+desktop_script = option("--docker-desktop-script", root / "tests/e2e/native/docker-desktop.sh").read_text(encoding="utf-8")
 for pinned in ("94e4ccec4a035b7dcdf67cfff0520d4b46ee873ae04b155abc0d22b333cc90ad", "98da1a82dac734ba6a14c3e0379f5655ce0bd52a04cf8bb47f4e4642c914f695", "2668273f82b342a058a28f9ab53ea7bddde10bb6d51307ce2ec54c2d36459744", "91d18626e6c297bebc9fadb73451844b7cb3300b38161aabba1aa44d87e8c40e", "0f0d05de80e6fff17c160bb5f1aee19776ff1350f518067b0b06c0bb105e27cd", "/244584/", 'PIN="4.97.0 (244584)"'):
     need(pinned in desktop_script, f"docker-desktop.sh must pin {pinned}")
 for diagnostic_contract in (
     '"$LOCALAPPDATA"/Docker/log/host/*.log*',
     "Get-ChildItem -LiteralPath $logRoot -Recurse -File",
     "Select-Object -First 200",
-    "WaitForExit(30000)",
+    "WaitForExit($TimeoutMilliseconds)",
     "process.Kill()",
-    "@('desktop', 'logs', '--boot', '0', '--priority', '0')",
+    "-Arguments 'desktop logs --help'",
+    "-Arguments 'desktop logs --boot 0 --priority 0'",
     "First matching backend error records (up to 120 lines)",
     "Recent backend log tail (up to 40 lines)",
 ):
     need(diagnostic_contract in desktop_script, f"docker-desktop.sh Windows diagnostics must retain bounded evidence contract {diagnostic_contract}")
+bounded_process = re.search(r"function Invoke-BoundedDockerDiagnostic\s*\{(?P<body>.*?)\n\}", desktop_script, re.S)
+need(bounded_process is not None, "docker-desktop.sh must keep the bounded Windows diagnostic process helper")
+if bounded_process:
+    bounded_body = bounded_process.group("body")
+    for contract, pattern in (
+        ("30-second default process bound", r"\[int\]\$TimeoutMilliseconds\s*=\s*30000(?![0-9])"),
+        ("5-second bounded process-stop wait", r"\[int\]\$KillWaitMilliseconds\s*=\s*5000(?![0-9])"),
+        ("bounded wait uses the selected timeout", r"\$process\.WaitForExit\(\$TimeoutMilliseconds\)"),
+        ("kill waits only for the bounded cleanup interval", r"\$process\.Kill\(\);\s*\$stopped\s*=\s*\$process\.WaitForExit\(\$KillWaitMilliseconds\)"),
+    ):
+        need(re.search(pattern, bounded_body) is not None, f"docker-desktop.sh diagnostic process helper must retain {contract}")
+    need(re.search(r"\$process\.WaitForExit\(\s*\)", bounded_body) is None, "docker-desktop.sh diagnostic process helper must not use an unbounded process wait")
+
+probe_match = re.search(r"# BEGIN Invoke-WSL2UtilityVmProbe\s*(?P<body>.*?)\s*# END Invoke-WSL2UtilityVmProbe", desktop_script, re.S)
+need(probe_match is not None, "docker-desktop.sh must retain the bounded Windows WSL utility-VM diagnostic probe")
+if probe_match:
+    probe_body = probe_match.group("body")
+    for contract, pattern in (
+        ("pinned WSL version", r"2\.6\.3"),
+        ("version-2 import of the existing Desktop bootstrap", r"--import\s+\{0\}\s+\{1\}\s+\{2\}\s+--version 2"),
+        ("bounded 120-second import", r"TimeoutMilliseconds 120000(?![0-9])"),
+        ("bounded cleanup unregister", r"--unregister \$probeName.*?TimeoutMilliseconds 30000(?![0-9])"),
+        ("nullable import exit refusal", r"\$null -eq \$importResult\.ExitCode"),
+        ("exact generated distro ownership", r"\$_.DistributionName -ceq \$probeName"),
+        ("normalized generated BasePath ownership", r"Get-NormalizedWSLPath \$probeDirectory"),
+        ("unique generated BasePath owner", r"\$matchingPathRows\.Count -ne 1"),
+        ("refuse pre-existing generated path owners", r"\$existingPathOwners\.Count -gt 0"),
+    ):
+        need(re.search(pattern, probe_body, re.S) is not None, f"docker-desktop.sh WSL probe must retain {contract}")
+    need("diagnostic only, no Desktop/OCI admission" in probe_body, "docker-desktop.sh WSL probe must remain diagnostic-only")
+need("$env:DOCKER_DESKTOP_FAILURE_CONTEXT -eq 'startup-timeout'" in desktop_script, "docker-desktop.sh must gate the WSL probe to a startup timeout")
+need('diagnose "$os" startup-timeout' in desktop_script, "docker-desktop.sh must label only the bounded startup wait failure for the WSL probe")
+need("if ($help.ExitCode -eq 0 -and $helpText -match '--boot' -and $helpText -match '--priority')" in desktop_script,
+     "docker-desktop.sh must verify native Docker log query flags before collecting logs")
 need("desktop-intel-capability" not in (service.get("jobs") or {}), "native-service.yml must remove the completed temporary desktop-intel-capability job")
 
 # The Windows 11 ARM prerequisite observation is on the same runner instance as Desktop acceptance,
@@ -1036,7 +1071,7 @@ for problem in requirement_findings(option("--native-requirements", root / "test
 # tests" step): the wrapper must discover them all, and judge them by behaviour.
 wrapper = option("--run-tests", root / "tests/e2e/native/run_tests.py").read_text(encoding="utf-8")
 # Floors the registry may not go below (F9): raise them with the tests, never lower them or drop an entry.
-MIN_FLOORS = {"assertions.test.mjs": 201, "ca-script.test.mjs": 3, "check_workflow.test.py": 585, "clients.test.mjs": 513, "cloudflared.test.mjs": 52, "crlf.test.py": 9, "docker-desktop.test.mjs": 45, "docker_desktop_facts.test.py": 64, "dockerfile.test.mjs": 5, "encoding.test.py": 2, "harness-engine.test.mjs": 3, "linux-exec.test.mjs": 3, "lockfile.test.mjs": 11, "openssl-setup.test.mjs": 48, "pf.test.mjs": 35, "rendezvous-cli.test.mjs": 102, "rendezvous.test.mjs": 100, "run-ids.test.mjs": 6, "run_tests.test.py": 11, "scope.test.mjs": 3, "service-lifecycle.test.mjs": 69, "snapshot-proxy.test.mjs": 74, "spawn-args.test.mjs": 38, "stack.test.mjs": 24, "systemd-engine.test.py": 55, "systemd_engine_facts.test.py": 64}
+MIN_FLOORS = {"assertions.test.mjs": 201, "ca-script.test.mjs": 3, "check_workflow.test.py": 590, "clients.test.mjs": 513, "cloudflared.test.mjs": 52, "crlf.test.py": 9, "docker-desktop.test.mjs": 45, "docker_desktop_facts.test.py": 64, "dockerfile.test.mjs": 5, "encoding.test.py": 2, "harness-engine.test.mjs": 3, "linux-exec.test.mjs": 3, "lockfile.test.mjs": 11, "openssl-setup.test.mjs": 48, "pf.test.mjs": 35, "rendezvous-cli.test.mjs": 102, "rendezvous.test.mjs": 100, "run-ids.test.mjs": 6, "run_tests.test.py": 11, "scope.test.mjs": 3, "service-lifecycle.test.mjs": 69, "snapshot-proxy.test.mjs": 74, "spawn-args.test.mjs": 38, "stack.test.mjs": 24, "systemd-engine.test.py": 55, "systemd_engine_facts.test.py": 64}
 SKIP_ON_LITERAL = '{"win32": {"clients.test.mjs", "rendezvous-cli.test.mjs", "systemd-engine.test.py"}, "darwin": {"systemd-engine.test.py"}}'
 expected_path = option("--expected", root / "tests/e2e/native/expected-asserts.json")
 registry = json.loads(expected_path.read_text(encoding="utf-8"))

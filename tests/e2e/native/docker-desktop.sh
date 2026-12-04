@@ -129,21 +129,27 @@ if (-not (Test-Path -LiteralPath $dockerExe)) {
   if ($dockerCommand) { $dockerExe = $dockerCommand.Source }
 }
 function Invoke-BoundedDockerDiagnostic {
-  param([string]$Label, [string[]]$Arguments)
+  param([string]$Label, [string]$Arguments, [string]$Executable = $dockerExe, [int]$TimeoutMilliseconds = 30000, [int]$KillWaitMilliseconds = 5000)
   $stdout = Join-Path $diagnosticDir "docker-desktop-$Label.stdout.txt"
   $stderr = Join-Path $diagnosticDir "docker-desktop-$Label.stderr.txt"
   try {
-    $process = Start-Process -FilePath $dockerExe -ArgumentList $Arguments -PassThru -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr -ErrorAction Stop
+    $process = Start-Process -FilePath $Executable -ArgumentList $Arguments -PassThru -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr -ErrorAction Stop
     $null = $process.Handle # Windows PowerShell 5.1 needs the process handle opened before ExitCode is read.
-    if (-not $process.WaitForExit(30000)) {
-      try { $process.Kill(); $process.WaitForExit() } catch {}
-      Write-Host "docker desktop logs $Label timed out after 30 seconds; killed only the diagnostic CLI process. Output retained at $stdout and $stderr"
-      return [pscustomobject]@{ ExitCode = $null; Stdout = $stdout; Stderr = $stderr }
+    if (-not $process.WaitForExit($TimeoutMilliseconds)) {
+      $stopped = $false
+      try { $process.Kill(); $stopped = $process.WaitForExit($KillWaitMilliseconds) } catch {}
+      Write-Host "diagnostic process $Label timed out after $TimeoutMilliseconds ms; killed only that process; stopped=$stopped. Output retained at $stdout and $stderr"
+      return [pscustomobject]@{ ExitCode = $null; TimedOut = $true; ProcessStopped = $stopped; Stdout = $stdout; Stderr = $stderr }
     }
-    Write-Host "docker desktop logs $Label exit code: $($process.ExitCode); output retained at $stdout and $stderr"
-    return [pscustomobject]@{ ExitCode = $process.ExitCode; Stdout = $stdout; Stderr = $stderr }
+    $exitCode = $process.ExitCode
+    if ($null -eq $exitCode) {
+      Write-Host "diagnostic process $Label exited but its numeric exit code is unavailable; output retained at $stdout and $stderr"
+    } else {
+      Write-Host "diagnostic process $Label exit code: $exitCode; output retained at $stdout and $stderr"
+    }
+    return [pscustomobject]@{ ExitCode = $exitCode; TimedOut = $false; ProcessStopped = $true; Stdout = $stdout; Stderr = $stderr }
   } catch {
-    Write-Host "docker desktop logs $Label could not run: $($_.Exception.Message)"
+    Write-Host "diagnostic process $Label could not run: $($_.Exception.Message)"
     return $null
   }
 }
@@ -153,10 +159,227 @@ function Write-DockerDiagnosticExcerpt {
   Get-Content -LiteralPath $Path -TotalCount $First -ErrorAction SilentlyContinue
   if ($Last -gt 0) { Get-Content -LiteralPath $Path -Tail $Last -ErrorAction SilentlyContinue }
 }
+function Read-DiagnosticText {
+  param([string]$Path)
+  if (-not (Test-Path -LiteralPath $Path)) { return '' }
+  $bytes = [IO.File]::ReadAllBytes($Path)
+  if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+    $text = [Text.Encoding]::Unicode.GetString($bytes, 2, $bytes.Length - 2)
+  } elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) {
+    $text = [Text.Encoding]::BigEndianUnicode.GetString($bytes, 2, $bytes.Length - 2)
+  } elseif ($bytes.Length -ge 2 -and ($bytes[1] -eq 0 -or $bytes[0] -eq 0)) {
+    $encoding = if ($bytes[1] -eq 0) { [Text.Encoding]::Unicode } else { [Text.Encoding]::BigEndianUnicode }
+    $text = $encoding.GetString($bytes)
+  } else {
+    $text = [Text.Encoding]::UTF8.GetString($bytes)
+  }
+  return $text.Replace([string][char]0, '').TrimStart([char]0xFEFF)
+}
+function Write-BoundedDiagnosticStreams {
+  param([string]$Label, $Result)
+  foreach ($stream in @(@('stdout', $Result.Stdout), @('stderr', $Result.Stderr))) {
+    $text = Read-DiagnosticText -Path $stream[1]
+    if (-not $text) { continue }
+    $lines = $text -split "`r?`n"
+    Write-Host "--- $Label $($stream[0]) ($($lines.Count) normalized lines; full raw stream retained at $($stream[1]))"
+    if ($text.Length -le 65536) {
+      foreach ($line in $lines) { Write-Host $line }
+    } else {
+      foreach ($line in ($lines | Select-Object -First 120)) { Write-Host $line.Substring(0, [Math]::Min(2000, $line.Length)) }
+      Write-Host '... stream excerpt truncated; see retained raw stream ...'
+      foreach ($line in ($lines | Select-Object -Last 40)) { Write-Host $line.Substring(0, [Math]::Min(2000, $line.Length)) }
+    }
+  }
+}
+function Get-WSLRegistrationSnapshot {
+  $lxssKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
+  try {
+    $root = Get-ItemProperty -LiteralPath $lxssKey -ErrorAction Stop
+  } catch {
+    if ($_.CategoryInfo.Category -eq 'ObjectNotFound') {
+      return [pscustomobject]@{ RootExists = $false; DefaultExists = $false; DefaultDistribution = $null; Rows = @() }
+    }
+    throw
+  }
+  $defaultProperty = $root.PSObject.Properties['DefaultDistribution']
+  $defaultValue = if ($null -ne $defaultProperty) { [string]$defaultProperty.Value } else { $null }
+  $defaultExists = -not [string]::IsNullOrWhiteSpace($defaultValue)
+  $rows = @()
+  foreach ($key in @(Get-ChildItem -LiteralPath $lxssKey -ErrorAction Stop)) {
+    $entry = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction Stop
+    $nameProperty = $entry.PSObject.Properties['DistributionName']
+    $baseProperty = $entry.PSObject.Properties['BasePath']
+    if ($null -eq $nameProperty -or $null -eq $baseProperty -or [string]::IsNullOrWhiteSpace([string]$nameProperty.Value) -or [string]::IsNullOrWhiteSpace([string]$baseProperty.Value)) {
+      throw 'WSL registration is missing DistributionName or BasePath; refusing probe ownership decisions.'
+    }
+    $rows += [pscustomobject]@{ DistributionName = [string]$nameProperty.Value; BasePath = [string]$baseProperty.Value }
+  }
+  return [pscustomobject]@{ RootExists = $true; DefaultExists = $defaultExists; DefaultDistribution = $defaultValue; Rows = @($rows) }
+}
+function Write-WSLRegistrationSnapshot {
+  param([string]$Label, $Snapshot)
+  $default = if ($Snapshot.DefaultExists) { $Snapshot.DefaultDistribution } else { '(absent)' }
+  Write-Host "WSL registration snapshot $Label; Lxss key exists=$($Snapshot.RootExists); default=$default"
+  foreach ($row in $Snapshot.Rows) { Write-Host "WSL registered distro $($row.DistributionName); BasePath=$($row.BasePath)" }
+}
+function Get-NormalizedWSLPath {
+  param([string]$Path)
+  if ($Path.StartsWith('\\?\')) { $Path = $Path.Substring(4) }
+  return [IO.Path]::GetFullPath($Path).TrimEnd('\')
+}
+# BEGIN Invoke-WSL2UtilityVmProbe
+function Invoke-WSL2UtilityVmProbe {
+  $probeName = "probation-wsl2-probe-$([guid]::NewGuid().ToString('N'))"
+  $probeDirectory = Join-Path $env:RUNNER_TEMP $probeName
+  $probeResult = [ordered]@{ Outcome = 'not-run'; ProbeName = $probeName; ProbeDirectory = $probeDirectory; ImportExitCode = $null; TimedOut = $false; Cleanup = 'not-needed' }
+  $before = $null
+  $afterImport = $null
+  $afterCleanup = $null
+  $wslExe = $null
+  $directoryCreated = $false
+  $importAttempted = $false
+  $importProcessStopped = $true
+  $importResult = $null
+  $registrationReadable = $false
+  try {
+    $wslCommand = Get-Command wsl.exe -ErrorAction SilentlyContinue
+    if ($null -eq $wslCommand) { throw 'wsl.exe is unavailable; direct utility-VM probe not run.' }
+    $wslExe = $wslCommand.Source
+    Write-Host "WSL VM probe executable: $wslExe"
+    if ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) { throw 'RUNNER_TEMP is unavailable; refusing to create a probe directory outside the runner temp root.' }
+    $runnerTemp = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\')
+    $probeDirectory = Join-Path $runnerTemp $probeName
+    $probeResult.ProbeDirectory = $probeDirectory
+    if (Test-Path -LiteralPath $probeDirectory) { throw 'GUID probe directory already exists; refusing to reuse it.' }
+
+    $version = Invoke-BoundedDockerDiagnostic -Label "$probeName-wsl-version" -Executable $wslExe -Arguments '--version' -TimeoutMilliseconds 30000
+    if ($null -eq $version) { throw 'wsl.exe --version could not be started.' }
+    Write-BoundedDiagnosticStreams -Label 'wsl --version' -Result $version
+    $versionText = (Read-DiagnosticText $version.Stdout) + (Read-DiagnosticText $version.Stderr)
+    if ($version.TimedOut -or $version.ExitCode -ne 0 -or $versionText -notmatch '(?im)^\s*WSL version:\s*2\.6\.3(?:\.0)?\s*$') {
+      throw "Pinned WSL version check failed; expected 2.6.3. Exit=$($version.ExitCode); timeout=$($version.TimedOut)."
+    }
+
+    $before = Get-WSLRegistrationSnapshot
+    $registrationReadable = $true
+    Write-WSLRegistrationSnapshot -Label 'before probe' -Snapshot $before
+    if (@($before.Rows | Where-Object { $_.DistributionName -ceq $probeName }).Count -gt 0) { throw 'Generated probe name is already registered; refusing import.' }
+    $existingPathOwners = @($before.Rows | Where-Object {
+      try { [StringComparer]::OrdinalIgnoreCase.Equals((Get-NormalizedWSLPath $_.BasePath), (Get-NormalizedWSLPath $probeDirectory)) } catch { $false }
+    })
+    if ($existingPathOwners.Count -gt 0) { throw 'Generated probe path is already registered; refusing import.' }
+    $desktopRoot = [IO.Path]::GetFullPath((Join-Path $env:ProgramFiles 'Docker/Docker')).TrimEnd('\')
+    $resourcesRoot = Join-Path $desktopRoot 'resources/wsl'
+    $bootstrap = Join-Path $resourcesRoot 'wsl-bootstrap.tar'
+    if (-not (Test-Path -LiteralPath $bootstrap -PathType Leaf)) {
+      Write-Host "Bootstrap artifact gap: expected regular file $bootstrap"
+      if (Test-Path -LiteralPath $resourcesRoot) {
+        foreach ($entry in @(Get-ChildItem -LiteralPath $resourcesRoot -File -ErrorAction SilentlyContinue | Select-Object -First 50)) {
+          Write-Host "resources/wsl entry: $($entry.Name) | $($entry.Length) bytes"
+        }
+      } else { Write-Host "Bootstrap resource directory missing: $resourcesRoot" }
+      $probeResult.Outcome = 'bootstrap-artifact-missing'
+    } else {
+      $bootstrapItem = Get-Item -LiteralPath $bootstrap -ErrorAction Stop
+      $bootstrapFullPath = [IO.Path]::GetFullPath($bootstrapItem.FullName)
+      $desktopPrefix = $desktopRoot + [IO.Path]::DirectorySeparatorChar
+      if ($bootstrapItem.PSIsContainer -or $bootstrapItem.Length -le 0 -or -not $bootstrapFullPath.StartsWith($desktopPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Bootstrap file is empty, not regular, or outside the installed Docker Desktop root.'
+      }
+      $bootstrapHash = (Get-FileHash -LiteralPath $bootstrapFullPath -Algorithm SHA256 -ErrorAction Stop).Hash
+      Write-Host "Verified existing Desktop bootstrap artifact: $bootstrapFullPath; size=$($bootstrapItem.Length); SHA256=$bootstrapHash"
+      if (Test-Path -LiteralPath $probeDirectory) { throw 'GUID probe directory appeared before creation; refusing to use it.' }
+      New-Item -ItemType Directory -Path $probeDirectory -ErrorAction Stop | Out-Null
+      $directoryCreated = $true
+      $quotedDirectory = '"' + $probeDirectory + '"'
+      $quotedBootstrap = '"' + $bootstrapFullPath + '"'
+      $importArguments = '--import {0} {1} {2} --version 2' -f $probeName, $quotedDirectory, $quotedBootstrap
+      Write-Host "WSL VM probe command: `"$wslExe`" $importArguments (timeout 120000 ms)"
+      $importAttempted = $true
+      $importResult = Invoke-BoundedDockerDiagnostic -Label "$probeName-wsl-import" -Executable $wslExe -Arguments $importArguments -TimeoutMilliseconds 120000 -KillWaitMilliseconds 5000
+      if ($null -eq $importResult) {
+        $probeResult.Outcome = 'import-process-start-failed'
+        $importProcessStopped = $false
+      } else {
+        $probeResult.ImportExitCode = $importResult.ExitCode
+        $probeResult.TimedOut = $importResult.TimedOut
+        $importProcessStopped = $importResult.ProcessStopped
+        Write-BoundedDiagnosticStreams -Label 'WSL version-2 tar import' -Result $importResult
+        if ($importResult.TimedOut) { $probeResult.Outcome = 'import-timeout-unresolved' }
+        elseif ($null -eq $importResult.ExitCode) { $probeResult.Outcome = 'import-exit-code-unavailable' }
+        elseif ($importResult.ExitCode -eq 0) { $probeResult.Outcome = 'utility-vm-started' }
+        else { $probeResult.Outcome = 'import-failed' }
+      }
+    }
+  } catch {
+    Write-Host "WSL VM probe diagnostic error: $($_.Exception.Message)"
+    if ($probeResult.Outcome -eq 'not-run') { $probeResult.Outcome = 'probe-precondition-failed' }
+  } finally {
+    if ($importAttempted -and $registrationReadable -and $null -ne $importResult -and $null -ne $importResult.ExitCode -and -not $importResult.TimedOut) {
+      try {
+        $afterImport = Get-WSLRegistrationSnapshot
+        Write-WSLRegistrationSnapshot -Label 'after import attempt' -Snapshot $afterImport
+        $matching = @($afterImport.Rows | Where-Object { $_.DistributionName -ceq $probeName })
+        $matchingPathRows = @($afterImport.Rows | Where-Object {
+          try { [StringComparer]::OrdinalIgnoreCase.Equals((Get-NormalizedWSLPath $_.BasePath), (Get-NormalizedWSLPath $probeDirectory)) } catch { $false }
+        })
+        if (-not $importProcessStopped) {
+          $probeResult.Cleanup = 'retained-import-process-stop-unconfirmed'
+          Write-Host "Probe cleanup refused: import process stop not confirmed; retaining $probeDirectory"
+        } elseif ($matching.Count -gt 1) {
+          $probeResult.Cleanup = 'retained-ambiguous-registration'
+          Write-Host 'Probe cleanup refused: multiple registrations use the GUID name.'
+        } elseif ($matching.Count -eq 1) {
+          $registeredPath = Get-NormalizedWSLPath ([string]$matching[0].BasePath)
+          $expectedPath = Get-NormalizedWSLPath $probeDirectory
+          if (-not [StringComparer]::OrdinalIgnoreCase.Equals($registeredPath, $expectedPath)) {
+            $probeResult.Cleanup = 'retained-unexpected-basepath'
+            Write-Host "Probe cleanup refused: exact GUID registration has unexpected BasePath '$registeredPath'; expected '$expectedPath'."
+          } elseif ($matchingPathRows.Count -ne 1) {
+            $probeResult.Cleanup = 'retained-ambiguous-basepath-ownership'
+            Write-Host "Probe cleanup refused: $($matchingPathRows.Count) registrations use the generated BasePath."
+          } else {
+            $unregister = Invoke-BoundedDockerDiagnostic -Label "$probeName-wsl-unregister" -Executable $wslExe -Arguments "--unregister $probeName" -TimeoutMilliseconds 30000 -KillWaitMilliseconds 5000
+            if ($null -ne $unregister) { Write-BoundedDiagnosticStreams -Label 'WSL probe unregister' -Result $unregister }
+            if ($null -eq $unregister -or $unregister.TimedOut -or $unregister.ExitCode -ne 0) { $probeResult.Cleanup = 'retained-unregister-failed' }
+            else { $probeResult.Cleanup = 'unregistered-owned-probe' }
+          }
+        } elseif ($matchingPathRows.Count -gt 0) {
+          $probeResult.Cleanup = 'retained-basepath-owned-by-other-registration'
+          Write-Host 'Probe cleanup refused: another WSL registration uses the probe directory.'
+        } else {
+          $probeResult.Cleanup = 'no-probe-registration'
+          Write-Host 'WSL probe registration absent after import; no foreign registration owns the probe path.'
+        }
+      } catch {
+        $probeResult.Cleanup = 'retained-registry-query-failed'
+        Write-Host "Probe cleanup refused because ownership could not be verified: $($_.Exception.Message)"
+      }
+    }
+    if ($directoryCreated) { Write-Host "Probe directory retained for disposable runner teardown: $probeDirectory" }
+    if ($registrationReadable) {
+      try {
+        $afterCleanup = Get-WSLRegistrationSnapshot
+        Write-WSLRegistrationSnapshot -Label 'after cleanup' -Snapshot $afterCleanup
+        $defaultsMatch = ($before.DefaultExists -eq $afterCleanup.DefaultExists) -and [StringComparer]::OrdinalIgnoreCase.Equals([string]$before.DefaultDistribution, [string]$afterCleanup.DefaultDistribution)
+        if (-not $defaultsMatch) {
+          $probeResult.Cleanup = 'default-distribution-changed'
+          Write-Host "WSL default distribution changed during probe; before='$($before.DefaultDistribution)' after='$($afterCleanup.DefaultDistribution)'. No unrelated registry value was modified."
+        }
+      } catch {
+        $probeResult.Cleanup = 'final-registry-query-failed'
+        Write-Host "Final WSL registration/default comparison unavailable: $($_.Exception.Message)"
+      }
+    }
+  }
+  Write-Host "WSL utility VM probe outcome: $($probeResult.Outcome); cleanup: $($probeResult.Cleanup); diagnostic only, no Desktop/OCI admission."
+  return [pscustomobject]$probeResult
+}
+# END Invoke-WSL2UtilityVmProbe
 if (-not (Test-Path -LiteralPath $dockerExe)) {
   Write-Output 'Docker CLI unavailable for native Desktop log query.'
 } else {
-  $help = Invoke-BoundedDockerDiagnostic -Label 'logs-help' -Arguments @('desktop', 'logs', '--help')
+  $help = Invoke-BoundedDockerDiagnostic -Label 'logs-help' -Arguments 'desktop logs --help'
   if ($null -ne $help) {
     $helpText = (Get-Content -LiteralPath $help.Stdout -Raw -ErrorAction SilentlyContinue) + (Get-Content -LiteralPath $help.Stderr -Raw -ErrorAction SilentlyContinue)
     Write-Output 'docker desktop logs --help excerpt (first 40 lines):'
@@ -164,7 +387,7 @@ if (-not (Test-Path -LiteralPath $dockerExe)) {
     Write-DockerDiagnosticExcerpt -Path $help.Stderr -First 40 -Last 0
     if ($help.ExitCode -eq 0 -and $helpText -match '--boot' -and $helpText -match '--priority') {
       Write-Output 'Pinned Docker CLI help supports --boot and --priority; collecting the current boot logs.'
-      $logs = Invoke-BoundedDockerDiagnostic -Label 'logs' -Arguments @('desktop', 'logs', '--boot', '0', '--priority', '0')
+      $logs = Invoke-BoundedDockerDiagnostic -Label 'logs' -Arguments 'desktop logs --boot 0 --priority 0'
       if ($null -ne $logs) {
         Write-Output 'docker desktop logs output (first 80 and last 40 lines; full output retained locally):'
         Write-DockerDiagnosticExcerpt -Path $logs.Stdout -First 80 -Last 40
@@ -175,8 +398,11 @@ if (-not (Test-Path -LiteralPath $dockerExe)) {
     }
   }
 }
+if ($env:DOCKER_DESKTOP_FAILURE_CONTEXT -eq 'startup-timeout') {
+  try { Invoke-WSL2UtilityVmProbe | Out-Null } catch { Write-Host "WSL utility VM probe failed nonfatally: $($_.Exception.Message)" }
+}
 POWERSHELL
-    powershell.exe -NoProfile -Command "$ps_script" || true
+    DOCKER_DESKTOP_FAILURE_CONTEXT="${2:-}" powershell.exe -NoProfile -Command "$ps_script" || true
     local log log_count=0 vm_init_log
     for log in "$LOCALAPPDATA"/Docker/log/host/*.log*; do
       [ -f "$log" ] || continue
@@ -258,7 +484,7 @@ install_desktop() {
   deadline=$((SECONDS + timeout))
   until docker info >/dev/null 2>&1; do
     if [ "$SECONDS" -ge "$deadline" ]; then
-      diagnose "$os"
+      diagnose "$os" startup-timeout
       fail "Docker Desktop $PIN did not answer docker info within ${timeout}s on this runner (the evidence is in the log above)"
     fi
     sleep 5

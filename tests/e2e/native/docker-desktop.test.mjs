@@ -154,6 +154,105 @@ try {
   assert.match(diagnostic.stdout, /VM init log[\s\S]*VM_INIT_LOG_MARKER/);
 
   const shell = readFileSync(join(repo, "tests/e2e/native/docker-desktop.sh"), "utf8");
+  const probeStart = shell.indexOf("# BEGIN Invoke-WSL2UtilityVmProbe");
+  const probeEnd = shell.indexOf("# END Invoke-WSL2UtilityVmProbe", probeStart);
+  assert.ok(probeStart >= 0 && probeEnd > probeStart, "bounded WSL VM probe has an extraction boundary");
+  const probe = shell.slice(probeStart, probeEnd);
+  assert.match(probe, /resources\/wsl/);
+  assert.match(probe, /wsl-bootstrap\.tar/);
+  assert.match(probe, /--version 2/);
+  assert.match(probe, /TimeoutMilliseconds 120000/);
+  assert.match(probe, /\$null -eq \$importResult\.ExitCode/);
+  assert.match(probe, /\$null -ne \$importResult\.ExitCode -and -not \$importResult\.TimedOut/);
+  assert.doesNotMatch(probe, /Remove-Item|--terminate/);
+  assert.match(shell, /DOCKER_DESKTOP_FAILURE_CONTEXT="\$\{2:-\}" powershell\.exe/);
+  assert.match(shell, /DOCKER_DESKTOP_FAILURE_CONTEXT -eq 'startup-timeout'/);
+  const probeHelpers = ["function Read-DiagnosticText {", "function Write-BoundedDiagnosticStreams {", "function Get-NormalizedWSLPath {"].map((start) => {
+    const at = shell.indexOf(start);
+    if (at < 0) throw new Error(`missing production PowerShell helper ${start}`);
+    const next = shell.indexOf("\nfunction ", at + 10);
+    return shell.slice(at, next < 0 ? undefined : next);
+  }).join("\n");
+  const probeModelPath = join(dir, "wsl-vm-probe-model.ps1");
+  const powershell = platform() === "win32" ? "powershell.exe" : "pwsh";
+  const psQuote = (value) => `'${value.replaceAll("'", "''")}'`;
+  const probeModel = [
+    "$ErrorActionPreference = 'Stop'",
+    `$env:RUNNER_TEMP = ${psQuote(join(dir, "runner temp with spaces"))}`,
+    `$env:ProgramFiles = ${psQuote(join(dir, "Program Files"))}`,
+    "$diagnosticDir = $env:RUNNER_TEMP",
+    "$script:case = ''",
+    "$script:snapshotCount = 0",
+    "$script:unregisterCount = 0",
+    "$script:importCount = 0",
+    "$script:importArguments = ''",
+    "$script:importTimeout = 0",
+    "function Get-Command { param($Name, $ErrorAction); if ($Name -eq 'wsl.exe') { return [pscustomobject]@{ Source = 'mock-wsl.exe' } }; return $null }",
+    "function Write-WSLRegistrationSnapshot { param($Label, $Snapshot) }",
+    "function Get-WSLRegistrationSnapshot {",
+    "  $script:snapshotCount++",
+    "  if ($script:case -eq 'registry-unreadable' -and $script:snapshotCount -eq 1) { throw 'fixture registry read failure' }",
+    "  $rows = @()",
+    "  if ($script:snapshotCount -eq 1 -and $script:case -eq 'foreign-path-before') { $rows = @([pscustomobject]@{ DistributionName = 'foreign-before'; BasePath = $probeDirectory }) }",
+    "  if ($script:snapshotCount -ge 2) {",
+    "    if ($script:case -in @('owned-failure', 'success', 'foreign-shared-path', 'unexpected-path')) {",
+    "      $path = if ($script:case -eq 'unexpected-path') { Join-Path $env:RUNNER_TEMP 'foreign-base' } else { $probeDirectory }",
+    "      $rows += [pscustomobject]@{ DistributionName = $probeName; BasePath = $path }",
+    "      if ($script:case -eq 'foreign-shared-path') { $rows += [pscustomobject]@{ DistributionName = 'foreign-after'; BasePath = $probeDirectory } }",
+    "    }",
+    "  }",
+    "  return [pscustomobject]@{ RootExists = $true; DefaultExists = $false; DefaultDistribution = $null; Rows = @($rows) }",
+    "}",
+    "function Invoke-BoundedDockerDiagnostic {",
+    "  param([string]$Label, [string]$Arguments, [string]$Executable, [int]$TimeoutMilliseconds, [int]$KillWaitMilliseconds)",
+    "  $stdout = Join-Path $diagnosticDir ($Label + '.out')",
+    "  $stderr = Join-Path $diagnosticDir ($Label + '.err')",
+    "  [IO.Directory]::CreateDirectory($diagnosticDir) | Out-Null",
+    "  $exit = 0; $timedOut = $false; $stopped = $true",
+    "  if ($Label -like '*wsl-version') { [IO.File]::WriteAllBytes($stdout, [Text.Encoding]::Unicode.GetBytes('WSL version: 2.6.3.0')) }",
+    "  elseif ($Label -like '*wsl-import') {",
+    "    $script:importCount++",
+    "    $script:importArguments = $Arguments; $script:importTimeout = $TimeoutMilliseconds",
+    "    if ($script:case -eq 'owned-failure') { $exit = 1; [IO.File]::WriteAllText($stderr, 'HCS_E_HYPERV_FAILURE') }",
+    "    elseif ($script:case -eq 'timeout') { $exit = $null; $timedOut = $true; $stopped = $false }",
+    "    elseif ($script:case -eq 'null-exit') { $exit = $null }",
+    "  } elseif ($Label -like '*wsl-unregister') { $script:unregisterCount++ }",
+    "  return [pscustomobject]@{ ExitCode = $exit; TimedOut = $timedOut; ProcessStopped = $stopped; Stdout = $stdout; Stderr = $stderr }",
+    "}",
+    probeHelpers,
+    probe,
+    "function Assert-Case {",
+    "  param([string]$Name, [string]$ExpectedOutcome, [int]$ExpectedImports, [int]$ExpectedUnregisters, [string]$ExpectedEvidence = '')",
+    "  $script:case = $Name; $script:snapshotCount = 0; $script:unregisterCount = 0; $script:importCount = 0; $script:importArguments = ''; $script:importTimeout = 0",
+    "  $tar = Join-Path $env:ProgramFiles 'Docker/Docker/resources/wsl/wsl-bootstrap.tar'",
+    "  [IO.Directory]::CreateDirectory((Split-Path -Parent $tar)) | Out-Null",
+    "  if ($Name -eq 'missing-tar') { if (Test-Path $tar) { Remove-Item -LiteralPath $tar -Force } } else { [IO.File]::WriteAllText($tar, 'fixture tar bytes') }",
+    "  $result = Invoke-WSL2UtilityVmProbe",
+    "  if ($result.Outcome -ne $ExpectedOutcome) { throw \"$Name outcome '$($result.Outcome)' != '$ExpectedOutcome'\" }",
+    "  if ($script:importCount -ne $ExpectedImports) { throw \"$Name imports=$script:importCount expected=$ExpectedImports\" }",
+    "  if ($script:unregisterCount -ne $ExpectedUnregisters) { throw \"$Name unregisters=$script:unregisterCount expected=$ExpectedUnregisters\" }",
+    "  if ($script:importCount -gt 0 -and ($script:importTimeout -ne 120000 -or $script:importArguments -notmatch '^--import probation-wsl2-probe-[0-9a-f]{32} \\\".+\\\" \\\".+\\\" --version 2$')) { throw \"$Name import arguments/timeout were not the bounded version-2 tar import: $script:importArguments ($script:importTimeout)\" }",
+    "  if ($ExpectedEvidence) { $evidenceFile = Get-ChildItem -LiteralPath $diagnosticDir -Filter '*-wsl-import.err' | Select-Object -Last 1; if ($null -eq $evidenceFile -or -not (Get-Content -LiteralPath $evidenceFile.FullName -Raw | Select-String -SimpleMatch $ExpectedEvidence)) { throw \"$Name raw diagnostic evidence missing\" } }",
+    "  if ($Name -eq 'owned-failure' -and -not (Test-Path -LiteralPath $tar)) { throw 'probe modified the vendor tar' }",
+    "  Write-Output (\"CASE_OK:{0}:{1}:{2}\" -f $Name, $result.Outcome, $result.Cleanup)",
+    "}",
+    "Assert-Case 'missing-tar' 'bootstrap-artifact-missing' 0 0",
+    "Assert-Case 'owned-failure' 'import-failed' 1 1 'HCS_E_HYPERV_FAILURE'",
+    "Assert-Case 'success' 'utility-vm-started' 1 1",
+    "Assert-Case 'timeout' 'import-timeout-unresolved' 1 0",
+    "Assert-Case 'null-exit' 'import-exit-code-unavailable' 1 0",
+    "Assert-Case 'foreign-shared-path' 'utility-vm-started' 1 0",
+    "Assert-Case 'unexpected-path' 'utility-vm-started' 1 0",
+    "Assert-Case 'foreign-path-before' 'probe-precondition-failed' 0 0",
+    "Assert-Case 'registry-unreadable' 'probe-precondition-failed' 0 0",
+    "Write-Output 'WSL_PROBE_MODEL_OK'",
+  ].join("\n");
+  writeFileSync(probeModelPath, probeModel);
+  const probeModeled = spawnSync(powershell, ["-NoProfile", "-File", probeModelPath], { encoding: "utf8", timeout: 30000 });
+  if (probeModeled.error?.code === "ENOENT") throw new Error(`${powershell} is required to run the WSL probe scenario model`);
+  if (probeModeled.status !== 0 || !probeModeled.stdout.includes("WSL_PROBE_MODEL_OK")) {
+    throw new Error(`WSL probe scenario model failed (${probeModeled.status}): ${probeModeled.stderr}\n${probeModeled.stdout}`);
+  }
   const boundedStart = shell.indexOf("function Invoke-BoundedDockerDiagnostic {");
   const boundedEnd = shell.indexOf("\nfunction Write-DockerDiagnosticExcerpt", boundedStart);
   if (boundedStart < 0 || boundedEnd < 0) throw new Error("could not extract the existing bounded Docker diagnostic process function");
@@ -165,21 +264,26 @@ try {
     "$dockerExe = 'mock-docker.exe'",
     "$script:handleWasRead = $false",
     "$script:waitMillis = 0",
+    "$script:mockExitCode = 0",
     "$mockProcess = [pscustomobject]@{}",
     "$mockProcess | Add-Member -MemberType ScriptProperty -Name Handle -Value { $script:handleWasRead = $true; 1 }",
     "$mockProcess | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($milliseconds); if (-not $script:handleWasRead) { throw 'waited before process handle was opened' }; $script:waitMillis = $milliseconds; $true }",
-    "$mockProcess | Add-Member -MemberType ScriptProperty -Name ExitCode -Value { if ($script:handleWasRead) { 0 } else { $null } }",
+    "$mockProcess | Add-Member -MemberType ScriptProperty -Name ExitCode -Value { if ($script:handleWasRead) { $script:mockExitCode } else { $null } }",
     "function Start-Process { [CmdletBinding()] param([string]$FilePath, [string[]]$ArgumentList, [switch]$PassThru, [switch]$NoNewWindow, [string]$RedirectStandardOutput, [string]$RedirectStandardError); $script:mockProcess }",
     boundedFunction,
     "$result = Invoke-BoundedDockerDiagnostic -Label 'handle-model' -Arguments @('desktop', 'logs', '--help')",
     "if (-not $script:handleWasRead) { throw 'process handle was not acquired before waiting' }",
     "if ($script:waitMillis -ne 30000) { throw \"wrong process timeout: $script:waitMillis\" }",
     "if ($result.ExitCode -ne 0) { throw \"mock process ExitCode was not available after handle acquisition: '$($result.ExitCode)'\" }",
+    "$script:mockExitCode = $null",
+    "$script:handleWasRead = $false",
+    "$unknownExit = Invoke-BoundedDockerDiagnostic -Label 'handle-model-null-exit' -Arguments 'desktop logs --help'",
+    "if (-not $script:handleWasRead -or $script:waitMillis -ne 30000) { throw 'null-exit model did not wait with a process handle' }",
+    "if ($null -ne $unknownExit.ExitCode) { throw \"null process ExitCode was converted to '$($unknownExit.ExitCode)'\" }",
     "Write-Output 'HANDLE_MODEL_OK'",
   ].join("\n");
   const modelPath = join(dir, "bounded-diagnostic-handle-model.ps1");
   writeFileSync(modelPath, processModel);
-  const powershell = platform() === "win32" ? "powershell.exe" : "pwsh";
   const modeled = spawnSync(powershell, ["-NoProfile", "-File", modelPath], { encoding: "utf8", timeout: 10000 });
   if (modeled.error?.code === "ENOENT") throw new Error(`${powershell} is required to run the bounded diagnostic handle model`);
   if (modeled.status !== 0 || !modeled.stdout.includes("HANDLE_MODEL_OK")) {

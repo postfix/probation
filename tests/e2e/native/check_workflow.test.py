@@ -805,6 +805,35 @@ for name, release_text in release_mutations.items():
     elif "FAIL " not in out or "Traceback" in out:
         failed.append(name)
         print(f"CRASH (not a clean FAIL): {name}: {out[-300:]}")
+# Windows Desktop diagnostics must keep their bounded process, query, and WSL probe contracts.
+good_desktop_script = (here / "docker-desktop.sh").read_text(encoding="utf-8")
+def check_desktop_script(script_text):
+    with tempfile.TemporaryDirectory(dir=scratch) as d:
+        path = pathlib.Path(d) / "docker-desktop.sh"
+        path.write_text(script_text, encoding="utf-8")
+        return run_checker_in_process([str(checker), "--docker-desktop-script", str(path)])
+
+desktop_result = check_desktop_script(good_desktop_script)
+assert desktop_result.returncode == 0, f"known-good bounded Windows Desktop diagnostics must pass: {desktop_result.stdout}"
+desktop_probe_mutations = {
+    "Windows process and import timeout bounds reject oversized numeric prefixes": (good_desktop_script.replace("[int]$TimeoutMilliseconds = 30000", "[int]$TimeoutMilliseconds = 300000", 1).replace("TimeoutMilliseconds 120000", "TimeoutMilliseconds 1200000", 1), ("30-second default process bound", "bounded 120-second import")),
+    "Windows diagnostic process wait is unbounded": (good_desktop_script.replace("$process.WaitForExit($TimeoutMilliseconds)", "$process.WaitForExit()", 1), "bounded wait uses the selected timeout"),
+    "WSL probe failure gate no longer means startup timeout": (good_desktop_script.replace("$env:DOCKER_DESKTOP_FAILURE_CONTEXT -eq 'startup-timeout'", "$env:DOCKER_DESKTOP_FAILURE_CONTEXT -eq 'installer-failure'", 1), "gate the WSL probe to a startup timeout"),
+    "WSL cleanup permits shared foreign BasePath": (good_desktop_script.replace("} elseif ($matchingPathRows.Count -ne 1) {\n            $probeResult.Cleanup = 'retained-ambiguous-basepath-ownership'\n            Write-Host \"Probe cleanup refused: $($matchingPathRows.Count) registrations use the generated BasePath.\"\n          } else {", "} else {", 1), "unique generated BasePath owner"),
+    "native Docker Desktop log query missing priority flag": (good_desktop_script.replace("-Arguments 'desktop logs --boot 0 --priority 0'", "-Arguments 'desktop logs --boot 0'", 1), "-Arguments 'desktop logs --boot 0 --priority 0'"),
+}
+for name, (desktop_script, expected_reason) in desktop_probe_mutations.items():
+    assert desktop_script != good_desktop_script, f"{name}: mutation changed nothing"
+    extra_checks.append(name)
+    result = check_desktop_script(desktop_script)
+    expected_reasons = expected_reason if isinstance(expected_reason, tuple) else (expected_reason,)
+    if result.returncode == 0:
+        failed.append(name)
+        print(f"BYPASS (checker passed): {name}")
+    elif "FAIL " not in result.stdout or any(reason not in result.stdout for reason in expected_reasons) or "Traceback" in result.stdout:
+        failed.append(name)
+        print(f"CRASH (not a clean FAIL): {name}: {result.stdout[-300:]}")
+
 # Finish sweep item 4: the flipped-byte refusal and the proof that the verification ran live in published-install.py, which the checker reads.
 good_script = (here / "published-install.py").read_text(encoding="utf-8")
 script_mutations = {
