@@ -270,30 +270,61 @@ function Invoke-WSL2UtilityVmProbe {
     if ($existingPathOwners.Count -gt 0) { throw 'Generated probe path is already registered; refusing import.' }
     $desktopRoot = [IO.Path]::GetFullPath((Join-Path $env:ProgramFiles 'Docker/Docker')).TrimEnd('\')
     $resourcesRoot = Join-Path $desktopRoot 'resources/wsl'
-    $bootstrap = Join-Path $resourcesRoot 'wsl-bootstrap.tar'
-    if (-not (Test-Path -LiteralPath $bootstrap -PathType Leaf)) {
-      Write-Host "Bootstrap artifact gap: expected regular file $bootstrap"
+    $archive = Join-Path $resourcesRoot 'wsl-data.tar'
+    if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) {
+      Write-Host "Desktop WSL archive gap: expected regular file $archive"
       if (Test-Path -LiteralPath $resourcesRoot) {
         foreach ($entry in @(Get-ChildItem -LiteralPath $resourcesRoot -File -ErrorAction SilentlyContinue | Select-Object -First 50)) {
           Write-Host "resources/wsl entry: $($entry.Name) | $($entry.Length) bytes"
         }
       } else { Write-Host "Bootstrap resource directory missing: $resourcesRoot" }
-      $probeResult.Outcome = 'bootstrap-artifact-missing'
+      $probeResult.Outcome = 'archive-artifact-missing'
     } else {
-      $bootstrapItem = Get-Item -LiteralPath $bootstrap -ErrorAction Stop
-      $bootstrapFullPath = [IO.Path]::GetFullPath($bootstrapItem.FullName)
-      $desktopPrefix = $desktopRoot + [IO.Path]::DirectorySeparatorChar
-      if ($bootstrapItem.PSIsContainer -or $bootstrapItem.Length -le 0 -or -not $bootstrapFullPath.StartsWith($desktopPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-        throw 'Bootstrap file is empty, not regular, or outside the installed Docker Desktop root.'
+      $archiveItem = Get-Item -LiteralPath $archive -ErrorAction Stop
+      $archiveFullPath = [IO.Path]::GetFullPath($archiveItem.FullName)
+      $resourcesPrefix = [IO.Path]::GetFullPath($resourcesRoot) + [IO.Path]::DirectorySeparatorChar
+      if ($archiveItem.PSIsContainer -or $archiveItem.Length -le 0 -or ($archiveItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or -not $archiveFullPath.StartsWith($resourcesPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Desktop WSL archive is empty, not regular, a reparse point, or outside the installed resources/wsl directory.'
       }
-      $bootstrapHash = (Get-FileHash -LiteralPath $bootstrapFullPath -Algorithm SHA256 -ErrorAction Stop).Hash
-      Write-Host "Verified existing Desktop bootstrap artifact: $bootstrapFullPath; size=$($bootstrapItem.Length); SHA256=$bootstrapHash"
+      $archiveHash = (Get-FileHash -LiteralPath $archiveFullPath -Algorithm SHA256 -ErrorAction Stop).Hash
+      Write-Host "Verified existing Desktop WSL archive: $archiveFullPath; size=$($archiveItem.Length); SHA256=$archiveHash"
+      $tarExe = Join-Path $env:SystemRoot 'System32/tar.exe'
+      if (-not (Test-Path -LiteralPath $tarExe -PathType Leaf)) {
+        $probeResult.Outcome = 'archive-listing-tool-unavailable'
+        throw "Read-only archive validation requires the built-in system tar.exe at $tarExe."
+      }
+      $tarArguments = '-tf "' + $archiveFullPath + '"'
+      Write-Host "Validating installed WSL archive members with `"$tarExe`" $tarArguments (timeout 30000 ms)"
+      $listing = Invoke-BoundedDockerDiagnostic -Label "$probeName-tar-list" -Executable $tarExe -Arguments $tarArguments -TimeoutMilliseconds 30000
+      if ($null -eq $listing) {
+        $probeResult.Outcome = 'archive-listing-process-start-failed'
+        throw 'Built-in tar.exe could not list the installed WSL archive.'
+      }
+      Write-BoundedDiagnosticStreams -Label 'Desktop WSL archive listing' -Result $listing
+      $listingText = Read-DiagnosticText $listing.Stdout
+      $members = @($listingText -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+      if ($listing.TimedOut) {
+        $probeResult.Outcome = 'archive-listing-timeout'
+        throw 'Built-in tar.exe did not list the installed WSL archive within 30 seconds.'
+      } elseif ($null -eq $listing.ExitCode) {
+        $probeResult.Outcome = 'archive-listing-exit-code-unavailable'
+        throw 'Built-in tar.exe finished without a numeric exit code; refusing WSL import.'
+      } elseif ($listing.ExitCode -ne 0) {
+        $probeResult.Outcome = 'archive-listing-failed'
+        throw "Built-in tar.exe rejected the installed WSL archive (exit $($listing.ExitCode)); refusing WSL import."
+      } elseif ($members.Count -eq 0) {
+        $probeResult.Outcome = 'archive-listing-empty'
+        throw 'Built-in tar.exe returned no archive members; refusing WSL import.'
+      }
+      Write-Host "Read-only archive listing accepted $($members.Count) member names; first 20 follow."
+      foreach ($member in ($members | Select-Object -First 20)) { Write-Host $member.Substring(0, [Math]::Min(1000, $member.Length)) }
+
       if (Test-Path -LiteralPath $probeDirectory) { throw 'GUID probe directory appeared before creation; refusing to use it.' }
       New-Item -ItemType Directory -Path $probeDirectory -ErrorAction Stop | Out-Null
       $directoryCreated = $true
       $quotedDirectory = '"' + $probeDirectory + '"'
-      $quotedBootstrap = '"' + $bootstrapFullPath + '"'
-      $importArguments = '--import {0} {1} {2} --version 2' -f $probeName, $quotedDirectory, $quotedBootstrap
+      $quotedArchive = '"' + $archiveFullPath + '"'
+      $importArguments = '--import {0} {1} {2} --version 2' -f $probeName, $quotedDirectory, $quotedArchive
       Write-Host "WSL VM probe command: `"$wslExe`" $importArguments (timeout 120000 ms)"
       $importAttempted = $true
       $importResult = Invoke-BoundedDockerDiagnostic -Label "$probeName-wsl-import" -Executable $wslExe -Arguments $importArguments -TimeoutMilliseconds 120000 -KillWaitMilliseconds 5000
