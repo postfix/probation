@@ -19,8 +19,6 @@ on:
       - tests/node_scripts.rs
       - .github/workflows/cluster.yml
       - docs/operations.md
-  schedule:
-    - cron: "37 3 * * *"
   workflow_dispatch:
 
 permissions:

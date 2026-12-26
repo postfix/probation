@@ -262,11 +262,11 @@ A product defect a run finds becomes a fixed sequence in `scenarios/pbt-regressi
 | Suite | When | Clients | Blocks |
 |---|---|---|---|
 | `pr` | every pull request (`.github/workflows/e2e.yml`, 20 min) | PR clients | the merge |
-| `nightly` | nightly on main (90 min) | all | opens an issue |
-| `canary` | nightly, live registries (`canary.yml`) | PR clients | nothing; opens an issue |
+| `nightly` | by hand: `gh workflow run E2E -f suite=nightly` (90 min) | all | nothing; the run fails |
+| `canary` | by hand (`-f suite=canary`), live registries | PR clients | nothing; the run fails |
 | `release` | on a tag (`release.yml`, 2 h), before anything is published | all | the release and the image push (D7) |
-| `pbt` | nightly, a job and stacks of its own (30 min) | PR clients | opens an issue |
-| `pbt-weekly` | Sundays (150 min) | PR clients | opens an issue |
+| `pbt` | by hand (`-f suite=pbt`), a job and stacks of its own (30 min) | PR clients | nothing; the run fails |
+| `pbt-weekly` | by hand (`-f suite=pbt-weekly`), larger (150 min) | PR clients | nothing; the run fails |
 
 ### Image builds in CI
 
