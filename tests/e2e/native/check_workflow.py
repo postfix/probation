@@ -189,7 +189,7 @@ def same_steps(actual, expected, label):
 need(set(wf) == {"name", True, "permissions", "concurrency", "jobs"}, f"unexpected top-level keys {sorted(map(str, wf))}")
 need(wf.get("permissions") == {"contents": "read", "actions": "read"}, "top-level permissions must be exactly contents: read and actions: read (the handshake is read from this run's artifacts)")
 on = wf.get(True, {})
-BASE_TRIGGERS = {"workflow_call", "workflow_dispatch", "schedule"}
+BASE_TRIGGERS = {"workflow_call", "workflow_dispatch"}
 need(set(on) == BASE_TRIGGERS, f"unexpected triggers {sorted(on)} (no push trigger of any form)")
 need(same(on.get("workflow_call"), {"secrets": {"CLOUDFLARE_TUNNEL_TOKEN": {"required": False}}}), f"workflow_call must declare exactly the optional secret CLOUDFLARE_TUNNEL_TOKEN and no inputs: {on.get('workflow_call')!r}")
 # D33: two connectors on one named tunnel split its traffic, so the runs that use it queue (never cancel one another, never replace the pending one);
@@ -204,7 +204,6 @@ need(sorted(re.findall(r"\bvars\b\S*", text)) == ["vars.NATIVE_TUNNEL_HOSTNAME"]
 need(not re.search(r"\$\{\{[^}]*\bsecrets\b[^}]*\}\}", "\n".join(str(st.get("run", "")) for j in (wf.get("jobs") or {}).values() for st in (j.get("steps") or []))), "a secret must reach a step through env:, never interpolated into a run script (it would be in argv)")
 need("--token" not in text, "the tunnel token must not be passed as a --token argument")
 need(on.get("workflow_dispatch") in ({}, None), "workflow_dispatch must declare no inputs")
-need(on.get("schedule") == [{"cron": "23 4 * * *"}], "unexpected schedule")
 jobs = wf.get("jobs", {})
 need(set(jobs) == {"native-clients", "linux-managed", "real-server"}, f"unexpected jobs {sorted(jobs)}")
 
@@ -322,11 +321,21 @@ need(release.get("native-service", {}).get("uses") == "./.github/workflows/nativ
 for gated in ("release", "publish", "images"):
     need("native-service" in needed(gated), f"release.yml's {gated} job must transitively need native-service (needs: {sorted(needed(gated))})")
 
+# User decision 2026-12-26: every test and check runs on release, and nothing runs on a timer. The cluster lanes, the property-based portal
+# tests and the live-registry canary are calls with nothing conditional, and everything that publishes waits for them.
+RELEASE_CALLS = {"cluster": {"needs": "test", "uses": "./.github/workflows/cluster.yml"},
+                 "e2e-extra": {"needs": "test", "uses": "./.github/workflows/e2e.yml", "with": {"suite": "release-checks"}}}
+for call_name, call in RELEASE_CALLS.items():
+    need(same(release.get(call_name), call), f"release.yml's {call_name} job must be exactly {call} (no if, secrets or permissions), found {release.get(call_name)}")
+    need(call_name in (release.get("release", {}).get("needs") or []), f"release.yml's release job must need {call_name} directly")
+    for gated in ("publish", "images", "publish-release"):
+        need(call_name in needed(gated), f"release.yml's {gated} job must transitively need {call_name}")
+
 # D30: release.yml and rust.yml can be dispatched by hand, and a dispatch publishes and attests nothing. `tag-guard` fails on any ref that is not a
 # v*.*.* tag and on a workflow_dispatch of any ref, a tag included (its script is run below with a branch and a tag), and every job that writes outside the run, holds id-token or attestations, uses an
 # environment or a secret, or calls the attesting native-service workflow needs it directly. The jobs that publish nothing must not need it.
 need(set(release_wf.get(True) or {}) == {"push", "workflow_dispatch"} and (release_wf.get(True) or {}).get("push") == {"tags": ["v*.*.*"]}, f"release.yml triggers must be exactly a v*.*.* tag push and workflow_dispatch (D30), found {release_wf.get(True)!r}")
-TAG_GUARD_FREE = ("test", "build-images", "e2e", "native", "codeql", "build", "build-windows")
+TAG_GUARD_FREE = ("test", "build-images", "e2e", "cluster", "e2e-extra", "native", "codeql", "build", "build-windows")
 guard = release.get("tag-guard") or {}
 guard_steps = guard.get("steps") or []
 need(bool(guard) and set(guard) == {"runs-on", "steps"} and len(guard_steps) == 1 and "run" in guard_steps[0] and guard_steps[0].get("shell") == "bash", "release.yml must have a job tag-guard of one bash run step (no needs, if or permissions) (D30)")
@@ -396,7 +405,7 @@ attesters_compile_nothing = bool(token_holders) and all(steps_only(job) for job 
 CONDITIONAL = re.compile(r"(^|[;&|({]|\bthen|\bdo|\belse)\s*(if|elif|while|until)\b", re.M)
 BACKGROUND = re.compile(r"(?<![&>|<])&(?![&>])")
 # security-6-1, security-6-3: release.yml is exactly these jobs, each with exactly these permissions (None: inherits the top-level contents: read).
-RELEASE_JOB_PERMS = {"tag-guard": None, "test": None, "build-images": {"contents": "read"}, "e2e": None, "native": {"contents": "read", "actions": "read"},
+RELEASE_JOB_PERMS = {"tag-guard": None, "test": None, "build-images": {"contents": "read"}, "e2e": None, "cluster": None, "e2e-extra": None, "native": {"contents": "read", "actions": "read"},
                      "native-service": ATTEST_PERMS, "codeql": {"contents": "read", "security-events": "write"}, "build": None, "build-windows": None,
                      "release": {"contents": "write", "id-token": "write"}, "attest": ATTEST_PERMS, "publish-release": {"contents": "write"}, "publish": None,
                      "install-published": {"contents": "read", "attestations": "read"}, "images": {"contents": "read", "packages": "write"}}
@@ -1071,7 +1080,7 @@ for problem in requirement_findings(option("--native-requirements", root / "test
 # tests" step): the wrapper must discover them all, and judge them by behaviour.
 wrapper = option("--run-tests", root / "tests/e2e/native/run_tests.py").read_text(encoding="utf-8")
 # Floors the registry may not go below (F9): raise them with the tests, never lower them or drop an entry.
-MIN_FLOORS = {"assertions.test.mjs": 201, "ca-script.test.mjs": 3, "check_workflow.test.py": 590, "clients.test.mjs": 513, "cloudflared.test.mjs": 52, "crlf.test.py": 9, "docker-desktop.test.mjs": 45, "docker_desktop_facts.test.py": 64, "dockerfile.test.mjs": 5, "encoding.test.py": 2, "harness-engine.test.mjs": 3, "linux-exec.test.mjs": 3, "lockfile.test.mjs": 11, "openssl-setup.test.mjs": 48, "pf.test.mjs": 35, "rendezvous-cli.test.mjs": 102, "rendezvous.test.mjs": 100, "run-ids.test.mjs": 6, "run_tests.test.py": 11, "scope.test.mjs": 3, "service-lifecycle.test.mjs": 69, "snapshot-proxy.test.mjs": 74, "spawn-args.test.mjs": 38, "stack.test.mjs": 24, "systemd-engine.test.py": 55, "systemd_engine_facts.test.py": 64}
+MIN_FLOORS = {"assertions.test.mjs": 201, "ca-script.test.mjs": 3, "check_workflow.test.py": 604, "clients.test.mjs": 513, "cloudflared.test.mjs": 52, "crlf.test.py": 9, "docker-desktop.test.mjs": 45, "docker_desktop_facts.test.py": 64, "dockerfile.test.mjs": 5, "encoding.test.py": 2, "harness-engine.test.mjs": 3, "linux-exec.test.mjs": 3, "lockfile.test.mjs": 11, "openssl-setup.test.mjs": 48, "pf.test.mjs": 35, "rendezvous-cli.test.mjs": 102, "rendezvous.test.mjs": 100, "run-ids.test.mjs": 6, "run_tests.test.py": 11, "scope.test.mjs": 3, "service-lifecycle.test.mjs": 69, "snapshot-proxy.test.mjs": 74, "spawn-args.test.mjs": 38, "stack.test.mjs": 24, "systemd-engine.test.py": 55, "systemd_engine_facts.test.py": 64}
 SKIP_ON_LITERAL = '{"win32": {"clients.test.mjs", "rendezvous-cli.test.mjs", "systemd-engine.test.py"}, "darwin": {"systemd-engine.test.py"}}'
 expected_path = option("--expected", root / "tests/e2e/native/expected-asserts.json")
 registry = json.loads(expected_path.read_text(encoding="utf-8"))
@@ -1146,6 +1155,41 @@ for forbidden in ["continue-on-error", "client_cert", "TWINE_CERT", "TWINE_CLIEN
                   "NODE_TLS_REJECT_UNAUTHORIZED", "NATIVE_PINS_FILE", "curl ", "wget ", "Invoke-WebRequest", "releases/latest", "E2E_TUNNEL", "NATIVE_RENDEZVOUS", "NATIVE_E2E"]:
     need(forbidden not in text, f"workflow must not contain {forbidden}")
 
+# ---- No timers (user decision 2026-12-26): no workflow runs nightly, weekly or on any other schedule ----
+for wf_path in sorted(p_ for p_ in option("--workflows-dir", root / ".github/workflows").iterdir() if p_.suffix in (".yml", ".yaml")):
+    try:
+        any_wf = load_strict(wf_path.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as error:
+        any_wf = {}
+        need(False, f"{wf_path.name} is not plain YAML: {error}")
+    any_on = any_wf.get(True, any_wf.get("on"))
+    need("schedule" not in ([any_on] if isinstance(any_on, str) else (any_on or [])), f"{wf_path.name} must have no schedule trigger: tests run on pull requests, on release and by hand")
+
+# ---- e2e.yml: release.yml's e2e-extra job calls it with suite release-checks, which must run canary and pbt, neither skippable ----
+ewf = load_strict(option("--e2e", root / ".github/workflows/e2e.yml").read_text(encoding="utf-8"))
+etriggers = ewf.get(True) or {}
+need(set(etriggers) == {"pull_request", "workflow_call", "workflow_dispatch"}, f"e2e.yml triggers must be exactly pull_request, workflow_call and workflow_dispatch, found {sorted(map(str, etriggers))}")
+need(same(etriggers.get("workflow_call"), {"inputs": {"suite": {"type": "string", "required": True}}}), "e2e.yml workflow_call must declare exactly the required string input suite")
+need(ewf.get("permissions") == {"contents": "read"}, "e2e.yml: top-level permissions must be exactly contents: read")
+ejobs = ewf.get("jobs") or {}
+E2E_IFS = {"pr": "github.event_name == 'pull_request' || inputs.suite == 'pr'",
+           "canary": "inputs.suite == 'canary' || inputs.suite == 'release-checks'",
+           "pbt": "startsWith(inputs.suite, 'pbt') || inputs.suite == 'release-checks'"}
+need(set(ejobs) == set(E2E_IFS), f"e2e.yml jobs must be exactly {sorted(E2E_IFS)}, found {sorted(ejobs)}")
+for ename, econdition in E2E_IFS.items():
+    ejob = ejobs.get(ename) or {}
+    need(ejob.get("if") == econdition, f"e2e.yml job {ename}: if must be exactly {econdition!r}, found {ejob.get('if')!r}")
+    need("continue-on-error" not in json.dumps(ejob) and "permissions" not in ejob, f"e2e.yml job {ename}: no continue-on-error and no job-level permissions")
+    for st in ejob.get("steps") or []:
+        need("if" not in st or (st["if"] == "always()" and str(st.get("uses", "")).startswith("actions/upload-artifact@")), f"e2e.yml job {ename}: only the upload step may have an if")
+        need(not HIDES_FAILURE.search(str(st.get("run", ""))), f"e2e.yml job {ename}: a step hides a failure")
+    eruns = [str(st.get("run", "")).strip() for st in ejob.get("steps") or []]
+    esuite = '"$SUITE"' if ename == "pbt" else ename
+    need(f"node tests/e2e/harness/run.mjs --suite {esuite}" in eruns, f"e2e.yml job {ename}: must run exactly `node tests/e2e/harness/run.mjs --suite {esuite}`")
+need((ejobs.get("pbt") or {}).get("env") == {"SUITE": "${{ inputs.suite == 'pbt' && 'pbt' || 'pbt-weekly' }}"}, "e2e.yml job pbt: SUITE must be the large pbt-weekly budget except for a hand-run pbt")
+for u in uses_values(ewf):
+    need(re.search(r"@[0-9a-f]{40}$", u) is not None, f"e2e.yml: action not pinned to a commit SHA: {u}")
+
 # ---- cluster.yml (slice 26): a workflow of its own, held to the same rules as the pinned ones ----
 cluster_path = option("--cluster", root / ".github/workflows/cluster.yml")
 cluster_raw = cluster_path.read_bytes()
@@ -1159,7 +1203,7 @@ except yaml.YAMLError as error:
     cwf = {}
     need(False, f"cluster.yml is not plain YAML: {error}")
 ctriggers = cwf.get(True, cwf.get("on", {})) or {}
-need(set(ctriggers) == {"pull_request", "schedule", "workflow_dispatch"}, f"cluster.yml triggers must be exactly pull_request, schedule and workflow_dispatch, found {sorted(map(str, ctriggers))}")
+need(set(ctriggers) == {"pull_request", "workflow_call", "workflow_dispatch"} and not ctriggers.get("workflow_call"), f"cluster.yml triggers must be exactly pull_request, workflow_call (no inputs or secrets) and workflow_dispatch, found {sorted(map(str, ctriggers))}")
 need(bool((ctriggers.get("pull_request") or {}).get("paths")), "cluster.yml: the pull_request trigger must be path-filtered")
 need(cwf.get("permissions") == {"contents": "read"}, "cluster.yml: top-level permissions must be exactly contents: read")
 need("pipefail" in str(((cwf.get("defaults") or {}).get("run") or {}).get("shell", "")), "cluster.yml: defaults.run.shell must set pipefail")

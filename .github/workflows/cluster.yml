@@ -21,8 +21,8 @@ on:
       - tests/node_scripts.rs
       - .github/workflows/cluster.yml
       - docs/operations.md
-  schedule:
-    - cron: "37 3 * * *"
+  # release.yml's `cluster` job: nothing is released unless every lane here passes. No timer.
+  workflow_call:
   workflow_dispatch:
 
 permissions:

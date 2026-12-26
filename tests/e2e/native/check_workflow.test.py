@@ -308,16 +308,21 @@ release_mutations = {
         "e2e: the post-suite id check removed (security-5-7)": rel_edit("e2e", POST_CHECK, ""),
         "e2e: the post-suite id check moved after the upload (security-5-7)": rel_edit("e2e", POST_CHECK + UPLOAD_E2E, UPLOAD_E2E + POST_CHECK),
     }.items()},
+    "cluster call removed from release needs": good_release.replace("cluster, e2e-extra, e2e, native, native-service", "e2e-extra, e2e, native, native-service", 1),
+    "e2e-extra call removed from release needs": good_release.replace("cluster, e2e-extra, e2e, native, native-service", "cluster, e2e, native, native-service", 1),
+    "cluster call with an if": rel_edit("cluster", "    needs: test\n", "    needs: test\n    if: github.ref_name == 'main'\n"),
+    "cluster call of another workflow": rel_edit("cluster", "./.github/workflows/cluster.yml", "./.github/workflows/rust.yml"),
+    "e2e-extra call with one suite only": rel_edit("e2e-extra", "suite: release-checks", "suite: canary"),
     "native job without the actions: read grant": good_release.replace("    permissions:\n      contents: read\n      actions: read\n    uses: ./.github/workflows/native-clients.yml\n", "    uses: ./.github/workflows/native-clients.yml\n", 1),
     "native job with actions: write": good_release.replace("      actions: read\n    uses: ./.github/workflows/native-clients.yml", "      actions: write\n    uses: ./.github/workflows/native-clients.yml", 1),
-    "if always() on release (D1)": good_release.replace("  release:\n    needs: [build, build-windows, e2e, native, native-service, tag-guard]\n", "  release:\n    needs: [build, build-windows, e2e, native, native-service, tag-guard]\n    if: always()\n", 1),
+    "if always() on release (D1)": good_release.replace("  release:\n    needs: [build, build-windows, cluster, e2e-extra, e2e, native, native-service, tag-guard]\n", "  release:\n    needs: [build, build-windows, cluster, e2e-extra, e2e, native, native-service, tag-guard]\n    if: always()\n", 1),
     "if !cancelled() on publish (D1)": good_release.replace("  publish:\n    needs: [release, e2e, native, tag-guard]\n", "  publish:\n    needs: [release, e2e, native, tag-guard]\n    if: ${{ !cancelled() }}\n", 1),
     "empty needs on the native job (D1)": good_release.replace("  native:\n    needs: test\n", "  native:\n    needs: []\n", 1),
     "if always() on the test job (D1)": good_release.replace("  test:\n    runs-on: ubuntu-latest\n", "  test:\n    if: always()\n    runs-on: ubuntu-latest\n", 1),
     "if always() under images (H1)": good_release.replace("  images:\n    needs: [release, e2e, build-images, tag-guard]\n", "  images:\n    needs: [release, e2e, build-images, tag-guard]\n    if: always()\n", 1),
     "images needs only e2e (H1)": good_release.replace("  images:\n    needs: [release, e2e, build-images, tag-guard]\n", "  images:\n    needs: [e2e, build-images, tag-guard]\n", 1),
     "continue-on-error on the e2e run.mjs step (H1)": good_release.replace("      - run: node tests/e2e/harness/run.mjs --suite release\n", "      - run: node tests/e2e/harness/run.mjs --suite release\n        continue-on-error: true\n", 1),
-    "release needs build and native only (H1)": good_release.replace("  release:\n    needs: [build, build-windows, e2e, native, native-service, tag-guard]\n", "  release:\n    needs: [build, build-windows, native, native-service, tag-guard]\n", 1),
+    "release needs build and native only (H1)": good_release.replace("  release:\n    needs: [build, build-windows, cluster, e2e-extra, e2e, native, native-service, tag-guard]\n", "  release:\n    needs: [build, build-windows, cluster, e2e-extra, native, native-service, tag-guard]\n", 1),
     "an extra job running cargo publish with no needs (H1)": good_release + "\n  stray:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo publish --workspace\n        env:\n          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}\n",
     "an extra job pushing images with no needs (H1)": good_release + "\n  stray:\n    runs-on: ubuntu-latest\n    steps:\n      - run: docker push ghcr.io/x/y:z\n",
     '|| echo in a release step (F5)': good_release.replace('      - run: cargo package --workspace --exclude probation-server --locked\n', '      - run: cargo package --workspace --exclude probation-server --locked || echo ignored\n', 1),
@@ -332,7 +337,7 @@ release_mutations = {
     "step if outside the upload-artifact exception (H1)": good_release.replace("      - run: cargo publish --workspace --locked --no-verify\n", "      - if: always()\n        run: cargo publish --workspace --locked --no-verify\n", 1),
     "continue-on-error on a job (H1)": good_release.replace("  codeql:\n    needs: test\n", "  codeql:\n    needs: test\n    continue-on-error: true\n", 1),
     "if always() on the e2e job (D1)": good_release.replace("  e2e:\n    needs: [test, build-images]\n", "  e2e:\n    needs: [test, build-images]\n    if: always()\n", 1),
-    "release job no longer needs native (C6)": good_release.replace("needs: [build, build-windows, e2e, native, native-service, tag-guard]", "needs: [build, build-windows, e2e, native-service, tag-guard]", 1),
+    "release job no longer needs native (C6)": good_release.replace("needs: [build, build-windows, cluster, e2e-extra, e2e, native, native-service, tag-guard]", "needs: [build, build-windows, cluster, e2e-extra, e2e, native-service, tag-guard]", 1),
     "publish job no longer needs native (C6)": good_release.replace("needs: [release, e2e, native, tag-guard]", "needs: [release, e2e, tag-guard]", 1),
     "job-level if on the native job (C6)": good_release.replace("  native:\n    needs: test\n", "  native:\n    needs: test\n    if: false\n", 1),
     "native job passes secrets (C6)": good_release.replace("    uses: ./.github/workflows/native-clients.yml\n", "    uses: ./.github/workflows/native-clients.yml\n    secrets: inherit\n", 1),
@@ -355,7 +360,7 @@ release_mutations = {
     "top-level permissions contents: write (F5r2)": good_release.replace("permissions:\n  contents: read\n\nenv:", "permissions:\n  contents: write\n\nenv:", 1),
     "test job with a write grant and no native/e2e chain (F5r2)": good_release.replace("  test:\n    runs-on: ubuntu-latest\n", "  test:\n    runs-on: ubuntu-latest\n    permissions:\n      packages: write\n", 1),
     "build job with id-token: write (F5r2)": good_release.replace("  build:\n    needs: [codeql, build-windows]\n", "  build:\n    needs: [codeql, build-windows]\n    permissions:\n      id-token: write\n", 1),
-    "release no longer gated by the native service lanes (slice 25)": good_release.replace("    needs: [build, build-windows, e2e, native, native-service, tag-guard]\n", "    needs: [build, build-windows, e2e, native, tag-guard]\n"),
+    "release no longer gated by the native service lanes (slice 25)": good_release.replace("    needs: [build, build-windows, cluster, e2e-extra, e2e, native, native-service, tag-guard]\n", "    needs: [build, build-windows, cluster, e2e-extra, e2e, native, tag-guard]\n"),
     "D30: workflow_dispatch removed from release.yml": good_release.replace("  workflow_dispatch:\n", "", 1),
     "D30: a branch push trigger added to release.yml": good_release.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n  pull_request:\n", 1),
     "D30: tag-guard job removed": good_release.replace(good_release[good_release.index("  # Fails unless this run is a push of a release tag"):good_release.index("  test:\n")], "", 1),
@@ -365,7 +370,7 @@ release_mutations = {
     "D30: tag-guard accepts any tag name": good_release.replace("refs/tags/v*.*.*) ;;", "refs/tags/*) ;;", 1),
     "D30: tag-guard never fails (exit 1 removed)": good_release.replace('echo "not a release tag: $GITHUB_REF"; exit 1 ;;', 'echo "not a release tag: $GITHUB_REF" ;;', 1),
     "D30: tag-guard has a job-level if": good_release.replace("  tag-guard:\n    runs-on: ubuntu-latest\n", "  tag-guard:\n    if: always()\n    runs-on: ubuntu-latest\n", 1),
-    "D30: release no longer needs tag-guard": good_release.replace("needs: [build, build-windows, e2e, native, native-service, tag-guard]", "needs: [build, build-windows, e2e, native, native-service]", 1),
+    "D30: release no longer needs tag-guard": good_release.replace("needs: [build, build-windows, cluster, e2e-extra, e2e, native, native-service, tag-guard]", "needs: [build, build-windows, cluster, e2e-extra, e2e, native, native-service]", 1),
     "D30: attest no longer needs tag-guard": good_release.replace("needs: [build, build-windows, e2e, native, release, tag-guard]", "needs: [build, build-windows, e2e, native, release]", 1),
     "D30: publish-release no longer needs tag-guard": good_release.replace("needs: [attest, e2e, native, tag-guard]", "needs: [attest, e2e, native]", 1),
     "D30: publish no longer needs tag-guard": good_release.replace("needs: [release, e2e, native, tag-guard]", "needs: [release, e2e, native]", 1),
@@ -388,7 +393,7 @@ release_mutations = {
     "security-2-1: the id guard accepts any number of ids": good_release.replace("{4}$", "{0,4}$", 1),
     "security-2-1: the id guard hides its failure": good_release.replace(GUARD_RUN, GUARD_RUN[:-1] + " || true'", 1),
     "security-2-1: attest no longer needs build-windows": good_release.replace("needs: [build, build-windows, e2e, native, release, tag-guard]", "needs: [build, e2e, native, release, tag-guard]", 1),
-    "security-2-1: release no longer needs build-windows": good_release.replace("needs: [build, build-windows, e2e, native, native-service, tag-guard]", "needs: [build, e2e, native, native-service, tag-guard]", 1),
+    "security-2-1: release no longer needs build-windows": good_release.replace("needs: [build, build-windows, cluster, e2e-extra, e2e, native, native-service, tag-guard]", "needs: [build, cluster, e2e-extra, e2e, native, native-service, tag-guard]", 1),
     "security-2-1: build outputs lack x86_64-apple-darwin": good_release.replace("      x86_64-apple-darwin: ${{ steps.ids.outputs.x86_64-apple-darwin }}\n", "", 1),
     "security-2-1: build-windows outputs removed": good_release.replace("    outputs:\n      x86_64-pc-windows-msvc: ${{ steps.upload.outputs.artifact-id }}\n", "", 1),
     "security-2-1: the build upload loses its id": good_release.replace("        id: upload\n        with:\n          name: probation-${{ matrix.target }}", "        with:\n          name: probation-${{ matrix.target }}", 1),
@@ -1047,6 +1052,34 @@ with tempfile.TemporaryDirectory(dir=scratch) as d:
     if code != 0:
         failed.append("the known-good cluster.yml")
         print(f"the known-good cluster.yml must pass: {out}")
+    # No timers, and the release checks of e2e.yml cannot be skipped (user decision 2026-12-26). Each is refused for its own reason.
+    good_e2e = (root / ".github/workflows/e2e.yml").read_text(encoding="utf-8")
+    def esub(old, new):
+        assert old in good_e2e, f"e2e mutation anchor missing: {old!r}"
+        return good_e2e.replace(old, new, 1)
+    for name, (text, reason) in {
+        "canary dropped from the release checks": (esub("inputs.suite == 'canary' || inputs.suite == 'release-checks'", "inputs.suite == 'canary'"), "job canary: if must be"),
+        "pbt dropped from the release checks": (esub("startsWith(inputs.suite, 'pbt') || inputs.suite == 'release-checks'", "startsWith(inputs.suite, 'pbt')"), "job pbt: if must be"),
+        "canary continue-on-error": (esub("  canary:\n", "  canary:\n    continue-on-error: true\n"), "job canary: no continue-on-error"),
+        "canary lists instead of running": (esub("--suite canary", "--suite canary --list"), "job canary: must run exactly"),
+        "the small pbt budget on release": (esub("inputs.suite == 'pbt' && 'pbt' || 'pbt-weekly'", "inputs.suite == 'pbt-weekly' && 'pbt-weekly' || 'pbt'"), "job pbt: SUITE must be"),
+        "no workflow_call": (esub("  workflow_call:\n    inputs:\n      suite:\n        type: string\n        required: true\n", ""), "e2e.yml triggers must be exactly"),
+    }.items():
+        extra_checks.append(f"e2e.yml: {name}")
+        (d / "e2e.yml").write_text(text, encoding="utf-8")
+        code, out = run_checker("--e2e", str(d / "e2e.yml"))
+        if code == 0 or reason not in out:
+            failed.append(f"e2e.yml: {name}")
+            print(f"BYPASS or wrong refusal: e2e.yml {name}: exit {code}: {out[-400:]}")
+    timers = d / "workflows"
+    timers.mkdir()
+    for name, trigger in {"a cron map": "on:\n  schedule:\n    - cron: \"17 2 * * *\"\n", "a trigger list": "on: [push, schedule]\n", "a quoted key": "\"on\":\n  \"schedule\":\n    - cron: \"47 3 * * 0\"\n"}.items():
+        extra_checks.append(f"a schedule trigger: {name}")
+        (timers / "other.yml").write_text(f"name: Other\n{trigger}jobs: {{}}\n", encoding="utf-8")
+        code, out = run_checker("--workflows-dir", str(timers))
+        if code == 0 or "other.yml must have no schedule trigger" not in out:
+            failed.append(f"a schedule trigger: {name}")
+            print(f"BYPASS or wrong refusal: a schedule trigger as {name}: exit {code}: {out[-400:]}")
     # G10: a scenario meta inside a block comment declares nothing.
     scenarios = d / "scenarios"
     scenarios.mkdir()

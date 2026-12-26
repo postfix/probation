@@ -163,6 +163,19 @@ jobs:
           path: target/e2e/out
           if-no-files-found: ignore
 
+  # Every test and check runs on release, and none on a timer. The cluster lanes (static, netns, the service cluster scenarios, kind
+  # with Calico and Cilium, the CRI node), then what e2e's release suite does not hold: the property-based portal tests at their large
+  # budget and the live-registry canary, so a public registry that is down or changed stops the release until it is run again.
+  cluster:
+    needs: test
+    uses: ./.github/workflows/cluster.yml
+
+  e2e-extra:
+    needs: test
+    uses: ./.github/workflows/e2e.yml
+    with:
+      suite: release-checks
+
   # Native npm/Python publishing acceptance on Linux, macOS and Windows with the pinned
   # clients (publishing-proxy Slice 5). Nothing is released unless every OS passes.
   native:
@@ -334,7 +347,7 @@ jobs:
             probation-*.zip.sha256
 
   release:
-    needs: [build, build-windows, e2e, native, native-service, tag-guard]
+    needs: [build, build-windows, cluster, e2e-extra, e2e, native, native-service, tag-guard]
     runs-on: ubuntu-latest
     permissions:
       contents: write

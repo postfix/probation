@@ -30,8 +30,6 @@ on:
       CLOUDFLARE_TUNNEL_TOKEN:
         required: false
   workflow_dispatch:
-  schedule:
-    - cron: "23 4 * * *"
 
 permissions:
   contents: read

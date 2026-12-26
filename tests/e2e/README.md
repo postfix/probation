@@ -429,7 +429,7 @@ digest before the file is named or made executable, and writes `CLOUDFLARED` to 
 - Locally: `E2E_TUNNEL=stub`, and `node tests/e2e/native/remote-sim.mjs <dir> [labels] [--skip-label X] [--no-native-request]` plays the
   native jobs and writes `release`.
 
-`native-clients.yml` runs nightly (`23 4 * * *`), on `workflow_dispatch`, and from `release.yml`'s `native` job, which the `release` job
+`native-clients.yml` runs on `workflow_dispatch` and from `release.yml`'s `native` job, which the `release` job
 needs. Its jobs: `native-clients` (matrix `linux-x64`, `darwin-arm64`, `win32-x64`, 100 min), `linux-managed` (120 min; the container
 harness for E2E-service-policy, E2E-publishing-npm-read, E2E-publishing-npm-actions, E2E-publishing-python-service,
 E2E-publishing-full-matrix and E2E-publishing-native-linux) and `real-server` (120 min). `native/check_workflow.py` pins the workflow's
@@ -447,14 +447,15 @@ wait is recorded as `hostNetworkSettles` in `harness-events.json`. A browser `ER
 | Suite | When | Clients | Blocks |
 |---|---|---|---|
 | `pr` | every pull request (`.github/workflows/e2e.yml`, 20 min) | PR clients | the merge |
-| `nightly` | nightly on main (90 min) | all | opens an issue |
-| `canary` | nightly, live registries (the `canary` job of `e2e.yml`, 30 min) | PR clients | nothing; `report` opens an issue |
+| `nightly` | no CI job of its own: every scenario of it is in `release`; run it locally | all | nothing |
+| `canary` | on release (`release.yml` job `e2e-extra`) and by hand, live registries (30 min) | PR clients | the release |
 | `release` | on a tag (`release.yml` job `e2e`, 180 min), before anything is published | all | the release and the image push (D7) |
 | `release-native` | the native service lifecycle and the pinned native clients, with `--client-host native`. No workflow runs the whole suite: `native-service.yml` runs `E2E-service-native` by id on Linux and the lifecycle alone (`service-lifecycle-run.mjs`) on macOS and Windows; `E2E-service-native-smoke` runs only by hand | native | the release (through `native-service`) |
-| (`native-clients.yml`) | nightly and from `release.yml` job `native`; see the remote lane above | native and container | the release |
-| `release-cluster` | the shared service behind a pinned containerd node (`cluster.yml` job `e2e-service-cluster`; needs `containerd`, `ctr` and `crictl` on the host) | container runtime | nothing automatically: the release runbook (docs/operations.md section 22) names it |
-| `pbt` | nightly, a job and stacks of its own (30 min) | PR clients | opens an issue |
-| `pbt-weekly` | Sundays (150 min) | PR clients | opens an issue |
+| (`native-clients.yml`) | by hand and from `release.yml` job `native`; see the remote lane above | native and container | the release |
+| `release-cluster` | the shared service behind a pinned containerd node (`cluster.yml` job `e2e-service-cluster`; needs `containerd`, `ctr` and `crictl` on the host) | container runtime | the release, through `release.yml` job `cluster` |
+| `pbt` | by hand, a job and stacks of its own (30 min) | PR clients | nothing |
+| `pbt-weekly` | on release (`release.yml` job `e2e-extra`) and by hand: the larger budget of `pbt` (150 min) | PR clients | the release |
+| (`cluster.yml`) | on release (`release.yml` job `cluster`), by hand, and on a pull request that touches its paths | its own lanes | the release |
 
 ### Image builds in CI
 
